@@ -114,6 +114,12 @@ message RaftLog {
     KeyDataDeleteInput key_data_delete = 3;
     KeyDataExpireInput key_data_expire = 4;
     string            string_entry    = 5;
+    // MEMBERSHIP Stage 1 (2026-11-27, OQ-2 = (a)): the replicated membership
+    // entry — join/leave of one named member. Modeled on string_entry 5 as an
+    // explicit typed variant (an entry the state machine applies) rather than
+    // a typed hole; the payload carries the operation itself (ClusterJoinRequest),
+    // so one payload serves both carriers (the 21 client verb and this entry).
+    ClusterJoinRequest cluster_join_request = 6;
   }
 }
 
@@ -279,6 +285,31 @@ message CacheReadResponse {
 }
 
 // ---------------------------------------------------------------------------
+// cluster membership verb (MEMBERSHIP Stage 1)
+// ---------------------------------------------------------------------------
+
+// The half of a membership change a cluster_join_request performs. OQ-1 = (b)
+// keeps changes to a single config-change member at a time — the payload
+// names exactly one member, so one verb + this discriminator replaces any
+// separate join/leave frames.
+enum ClusterOperation {
+  CLUSTER_OPERATION_UNSPECIFIED = 0;   // zero value; a well-formed frame always sets one of below
+  CLUSTER_OPERATION_JOIN        = 1;   // add the named member (its address must ride with the frame)
+  CLUSTER_OPERATION_LEAVE       = 2;   // remove the named member from the cluster
+}
+
+// The client-facing join/leave verb (OQ-4: the hand-written
+// ClusterJoinRequest POJO, extended in place — its nodeId plus the member's
+// address and the operation). It rides as the WireMessage variant 21, and —
+// when committed to the log — as the RaftLog entry variant 6 (OQ-2 = (a)):
+// one payload, both carriers.
+message ClusterJoinRequest {
+  string           node_id      = 1;   // the member this operation names (the joiner / the leaver)
+  NodeAddress      node_address = 2;   // the member's reachable address (a JOIN needs it; a LEAVE may omit it)
+  ClusterOperation operation    = 3;   // JOIN or LEAVE (UNSPECIFIED is malformed)
+}
+
+// ---------------------------------------------------------------------------
 // channel-level frames (the same 4-byte-BE length-prefixed frames carry these;
 // they cross the codec seam like the raft messages because
 // SocketChannelMiddleware serializes/deserializes them with the same
@@ -319,8 +350,9 @@ message Acknowledgement {
 // them.
 //
 // Field numbers 1–14 are FROZEN (compatibility rule 1); 15–20 were appended by
-// B1 following the same rule. To add a new wire message later: append a new
-// variant with the next unused number (15–20 are already allocated).
+// B1 following the same rule; 21 (cluster_join_request) by MEMBERSHIP Stage 1
+// (2026-11-27). To add a new wire message later: append a new variant with the
+// next unused number (1–21 are already allocated).
 message WireMessage {
   oneof message {
     AcknowledgeEntries        acknowledge_entries         = 1;
@@ -346,5 +378,9 @@ message WireMessage {
     CacheReadRequest          cache_read_request          = 18;
     CacheReadResponse         cache_read_response         = 19;
     CacheWriteResponse        cache_write_response        = 20;
+    // MEMBERSHIP Stage 1 (2026-11-27): the cluster membership verb (join/leave
+    // of one named member) — the next unused number after the B1 appends, per
+    // the same append-only rule.
+    ClusterJoinRequest        cluster_join_request        = 21;
   }
 }

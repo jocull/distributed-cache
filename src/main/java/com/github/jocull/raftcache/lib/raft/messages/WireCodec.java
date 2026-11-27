@@ -9,6 +9,7 @@ import com.github.jocull.raftcache.lib.raft.middleware.Acknowledgement;
 import com.github.jocull.raftcache.lib.raft.middleware.Handshake;
 import com.github.jocull.raftcache.lib.topology.NodeAddress;
 import com.github.jocull.raftcache.lib.raft.messages.proto.WireMessage;
+import com.github.jocull.raftcache.proto.raft.communication.ClusterJoinRequest;
 import com.google.protobuf.ByteString;
 
 import java.time.Duration;
@@ -32,7 +33,7 @@ import java.util.UUID;
  * cross-language property the remote client (Task 2) needs.
  *
  * <h2>Closed set</h2>
- * Exactly 20 types ride the wire as frames:
+ * Exactly 21 types ride the wire as frames:
  * {@link Introduction}, {@link AnnounceClusterTopology}, {@link StateRequest},
  * {@link StateResponse}, {@link VoteRequest}, {@link VoteResponse},
  * {@link PreVoteRequest}, {@link PreVoteResponse}, {@link AppendEntries},
@@ -40,7 +41,9 @@ import java.util.UUID;
  * {@link Handshake}, {@link Acknowledgement} — and, since client B step B1
  * (2026-11-25, B §3.1), the six client cache verbs: {@link CachePutRequest},
  * {@link CacheDeleteRequest}, {@link CacheExpireRequest}, {@link CacheReadRequest},
- * {@link CacheWriteResponse}, {@link CacheReadResponse}.
+ * {@link CacheWriteResponse}, {@link CacheReadResponse} — and, since MEMBERSHIP
+ * Stage 1 (2026-11-27), the membership verb {@link ClusterJoinRequest} (join/leave
+ * of one named member; the same payload also rides as a {@code RaftLog} entry).
  * Value types ({@link TermIndex}, both {@code NodeIdentifier}s, {@link NodeAddress})
  * and the {@code KeyData*} payloads are NOT frame types — they travel as nested
  * fields of the messages that carry them ({@code RaftLog.oneof entry} and
@@ -55,10 +58,10 @@ import java.util.UUID;
  *       ({@code NodeRequests#completeRequest}), so the id is reconstructed via the
  *       package-private {@code Request(UUID)} factories, not re-drawn.</li>
  *   <li>{@link AppendEntries.RaftLog#getEntry()} is typed {@code Object}; the codec
- *       dispatches on the four entry types the state machine applies
+ *       dispatches on the five entry types the state machine applies
  *       ({@link KeyDataInput} / {@link KeyDataDeleteInput} / {@link KeyDataExpireInput}
- *       / {@link String}) — the same closed set as the proto {@code RaftLog} oneof —
- *       and preserves the nested-class identity of the entry.</li>
+ *       / {@link String} / {@link ClusterJoinRequest}) — the same closed set as the
+ *       proto {@code RaftLog} oneof — and preserves the nested-class identity of the entry.</li>
  *   <li>{@link InstallSnapshot#getPayload()} must be a {@code byte[]} chunk on the
  *       way out (it is the leader's serialized state-machine capture) and comes
  *       back byte-for-byte.</li>
@@ -71,13 +74,13 @@ import java.util.UUID;
  * package-private wire-reconstruction factories on {@code Request}/{@code StateRequest}.
  */
 public final class WireCodec {
-    private static final int FRAME_VARIANTS = 20;
+    private static final int FRAME_VARIANTS = 21;
 
     private WireCodec() {
     }
 
     /**
-     * Encode one wire frame (one of the 20 frame types) to its protocol-buffers bytes.
+     * Encode one wire frame (one of the 21 frame types) to its protocol-buffers bytes.
      *
      * @param message a wire message — one of the closed set above, or one of the
      *                {@code KeyData*} payloads (for the read response, B §3.2)
@@ -146,6 +149,9 @@ public final class WireCodec {
         if (message instanceof CacheReadResponse) {
             return WireMessage.newBuilder().setCacheReadResponse(toProto((CacheReadResponse) message)).build().toByteArray();
         }
+        if (message instanceof ClusterJoinRequest) {
+            return WireMessage.newBuilder().setClusterJoinRequest(toProto((ClusterJoinRequest) message)).build().toByteArray();
+        }
         if (message instanceof KeyDataOutput) {
             // The read response (B §3.2) — a payload, not a frame: no envelope variant,
             // so the raw protocol-buffers bytes are the wire form. The transport
@@ -210,6 +216,8 @@ public final class WireCodec {
                 return fromProto(message.getCacheWriteResponse());
             case CACHE_READ_RESPONSE:
                 return fromProto(message.getCacheReadResponse());
+            case CLUSTER_JOIN_REQUEST:
+                return fromProto(message.getClusterJoinRequest());
             case MESSAGE_NOT_SET:
             default:
                 throw new com.google.protobuf.InvalidProtocolBufferException(
@@ -301,11 +309,14 @@ public final class WireCodec {
             builder.setKeyDataExpire(toProto((KeyDataExpireInput) value));
         } else if (value instanceof String) {
             builder.setStringEntry((String) value);
+        } else if (value instanceof ClusterJoinRequest) {
+            // MEMBERSHIP Stage 1 (OQ-2 = (a)): the replicated membership entry.
+            builder.setClusterJoinRequest(toProto((ClusterJoinRequest) value));
         } else {
             throw new IllegalArgumentException(
                     "Unsupported RaftLog entry type: " + value.getClass().getName()
                             + " — the state machine applies KeyDataInput / KeyDataDeleteInput /"
-                            + " KeyDataExpireInput / String entries only (see wire.proto RaftLog.oneof entry)");
+                            + " KeyDataExpireInput / String / ClusterJoinRequest entries only (see wire.proto RaftLog.oneof entry)");
         }
         return builder.build();
     }
@@ -592,6 +603,47 @@ public final class WireCodec {
                 response.hasValue() ? fromProto(response.getValue()) : null);
     }
 
+    // MEMBERSHIP Stage 1 (2026-11-27): the membership verb frame + its op discriminator.
+
+    private static com.github.jocull.raftcache.lib.raft.messages.proto.ClusterOperation toProto(ClusterOperation operation) {
+        return switch (operation) {
+            case UNSPECIFIED -> com.github.jocull.raftcache.lib.raft.messages.proto.ClusterOperation.CLUSTER_OPERATION_UNSPECIFIED;
+            case JOIN -> com.github.jocull.raftcache.lib.raft.messages.proto.ClusterOperation.CLUSTER_OPERATION_JOIN;
+            case LEAVE -> com.github.jocull.raftcache.lib.raft.messages.proto.ClusterOperation.CLUSTER_OPERATION_LEAVE;
+        };
+    }
+
+    private static com.github.jocull.raftcache.lib.raft.messages.proto.ClusterJoinRequest toProto(ClusterJoinRequest request) {
+        com.github.jocull.raftcache.lib.raft.messages.proto.ClusterJoinRequest.Builder builder =
+                com.github.jocull.raftcache.lib.raft.messages.proto.ClusterJoinRequest.newBuilder()
+                        .setNodeId(request.nodeId())
+                        .setOperation(toProto(request.operation()));
+        if (request.nodeAddress() != null) {
+            builder.setNodeAddress(toProto(request.nodeAddress()));
+        }
+        return builder.build();
+    }
+
+    private static ClusterOperation fromProto(com.github.jocull.raftcache.lib.raft.messages.proto.ClusterOperation operation) {
+        return switch (operation) {
+            case CLUSTER_OPERATION_UNSPECIFIED -> ClusterOperation.UNSPECIFIED;
+            case CLUSTER_OPERATION_JOIN -> ClusterOperation.JOIN;
+            case CLUSTER_OPERATION_LEAVE -> ClusterOperation.LEAVE;
+            default -> throw new IllegalArgumentException(
+                    "Unknown membership operation on the wire: " + operation + " — a well-formed ClusterJoinRequest carries UNSPECIFIED/JOIN/LEAVE");
+        };
+    }
+
+    private static ClusterJoinRequest fromProto(com.github.jocull.raftcache.lib.raft.messages.proto.ClusterJoinRequest request) {
+        ClusterJoinRequest frame = new ClusterJoinRequest();
+        frame.setNodeId(request.getNodeId());
+        if (request.hasNodeAddress()) {
+            frame.setNodeAddress(fromProto(request.getNodeAddress()));
+        }
+        frame.setOperation(fromProto(request.getOperation()));
+        return frame;
+    }
+
     private static VoteRequest fromProto(com.github.jocull.raftcache.lib.raft.messages.proto.VoteRequest vote) {
         return new VoteRequest(vote.getTerm(), vote.getCandidateId(), fromProto(vote.getLastLogTermIndex()));
     }
@@ -628,6 +680,9 @@ public final class WireCodec {
                 break;
             case STRING_ENTRY:
                 value = entry.getStringEntry();
+                break;
+            case CLUSTER_JOIN_REQUEST:
+                value = fromProto(entry.getClusterJoinRequest());
                 break;
             case ENTRY_NOT_SET:
             default:

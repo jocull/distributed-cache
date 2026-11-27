@@ -15,6 +15,7 @@ import com.github.jocull.raftcache.lib.raft.messages.CacheReadRequest;
 import com.github.jocull.raftcache.lib.raft.messages.CacheReadResponse;
 import com.github.jocull.raftcache.lib.raft.messages.CacheStatus;
 import com.github.jocull.raftcache.lib.raft.messages.CacheWriteResponse;
+import com.github.jocull.raftcache.lib.raft.messages.ClusterOperation;
 import com.github.jocull.raftcache.lib.raft.messages.InstallSnapshot;
 import com.github.jocull.raftcache.lib.raft.messages.InstallSnapshotResponse;
 import com.github.jocull.raftcache.lib.raft.messages.Introduction;
@@ -33,12 +34,18 @@ import com.github.jocull.raftcache.lib.raft.middleware.Handshake;
 import com.github.jocull.raftcache.lib.data.DataVersion;
 import com.github.jocull.raftcache.lib.data.Snapshot;
 import com.github.jocull.raftcache.lib.topology.NodeAddress;
+import com.github.jocull.raftcache.proto.raft.communication.ClusterJoinRequest;
 import com.google.protobuf.CodedOutputStream;
+import com.google.protobuf.DescriptorProtos;
+import com.google.protobuf.Descriptors;
+import com.google.protobuf.DynamicMessage;
+import com.google.protobuf.InvalidProtocolBufferException;
 import org.junit.jupiter.api.Test;
 
 import java.io.ByteArrayOutputStream;
 import java.io.IOException;
 import java.time.Duration;
+import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 import java.util.UUID;
@@ -269,6 +276,31 @@ class WireSerializationTest {
         assertEquals(expire, roundTripEntry(new AppendEntries.RaftLog(new TermIndex(1, 3), expire)));
     }
 
+    @Test
+    void membershipChangeRoundTripsAsRaftLogEntry() throws Exception {
+        // MEMBERSHIP Stage 1 (OQ-2 = (a)): a membership entry rides as an explicit
+        // typed RaftLog oneof variant (string_entry's sibling), applied by the state
+        // machine. One payload, both carriers — the same frame the wire sends.
+        ClusterJoinRequest join = new ClusterJoinRequest()
+                .setNodeId("member-2")
+                .setNodeAddress(new NodeAddress("127.0.0.1:7002"))
+                .setOperation(ClusterOperation.JOIN);
+        ClusterJoinRequest joinBack = (ClusterJoinRequest) roundTripEntry(new AppendEntries.RaftLog(new TermIndex(4, 30), join));
+        assertEquals("member-2", joinBack.nodeId());
+        assertEquals(new NodeAddress("127.0.0.1:7002"), joinBack.nodeAddress());
+        assertEquals(ClusterOperation.JOIN, joinBack.operation());
+
+        // LEAVE: the member's address is not required to ride with it — an absent
+        // address must stay absent (has-bit on the wire), not materialize as "".
+        ClusterJoinRequest leave = new ClusterJoinRequest()
+                .setNodeId("member-2")
+                .setOperation(ClusterOperation.LEAVE);
+        ClusterJoinRequest leaveBack = (ClusterJoinRequest) roundTripEntry(new AppendEntries.RaftLog(new TermIndex(4, 31), leave));
+        assertEquals("member-2", leaveBack.nodeId());
+        assertEquals(ClusterOperation.LEAVE, leaveBack.operation());
+        assertEquals(null, leaveBack.nodeAddress(), "an absent member address must not materialize");
+    }
+
     private static Object roundTripEntry(AppendEntries.RaftLog entry) throws Exception {
         AppendEntries ae = roundTrip(new AppendEntries(1, new TermIndex(1, 0), new TermIndex(1, 0), List.of(entry)));
         assertEquals(1, ae.getEntries().size());
@@ -397,11 +429,11 @@ class WireSerializationTest {
 
     @Test
     void closedWireSetMatchesTheEnvelopeVariants() throws Exception {
-        // (1) The envelope is a closed set of exactly 20 variants, field numbers 1..20 —
+        // (1) The envelope is a closed set of exactly 21 variants, field numbers 1..21 —
         // this pin freezes the numbering a cross-language sender (the Task 2 client)
         // would rely on.
         WireMessage.MessageCase[] variants = WireMessage.MessageCase.values();
-        assertEquals(21, variants.length, "MESSAGE_NOT_SET + 20 frozen variants");
+        assertEquals(22, variants.length, "MESSAGE_NOT_SET + 21 frozen variants");
         Map<WireMessage.MessageCase, Integer> expected = new java.util.EnumMap<>(WireMessage.MessageCase.class);
         expected.put(WireMessage.MessageCase.ACKNOWLEDGE_ENTRIES, 1);
         expected.put(WireMessage.MessageCase.ANNOUNCE_CLUSTER_TOPOLOGY, 2);
@@ -423,7 +455,8 @@ class WireSerializationTest {
         expected.put(WireMessage.MessageCase.CACHE_READ_REQUEST, 18);
         expected.put(WireMessage.MessageCase.CACHE_READ_RESPONSE, 19);
         expected.put(WireMessage.MessageCase.CACHE_WRITE_RESPONSE, 20);
-        assertEquals(20, expected.size());
+        expected.put(WireMessage.MessageCase.CLUSTER_JOIN_REQUEST, 21);
+        assertEquals(21, expected.size());
         for (WireMessage.MessageCase variant : variants) {
             if (variant == WireMessage.MessageCase.MESSAGE_NOT_SET) {
                 continue;
@@ -432,7 +465,7 @@ class WireSerializationTest {
                     "frozen field number for " + variant.name() + " drifted");
         }
 
-        // (2) Every one of the 20 POJO frame types round-trips to its exact class through
+        // (2) Every one of the 21 POJO frame types round-trips to its exact class through
         // the codec (the receiver's instanceof dispatch chain).
         for (Object frame : List.of(
                 new Introduction("n1", new NodeAddress("127.0.0.1:1"), new TermIndex(1, 1)),
@@ -464,13 +497,19 @@ class WireSerializationTest {
                 new CacheWriteResponse(new StateRequest(), CacheStatus.NOT_LEADER, null),
                 new CacheReadResponse(new StateRequest(), true,
                         new KeyDataOutput("k", Map.of("f", new byte[]{1}), 7L)),
-                new CacheReadResponse(new StateRequest(), false, null))) {
+                new CacheReadResponse(new StateRequest(), false, null),
+                // MEMBERSHIP Stage 1 (2026-11-27): the membership verb (one frame, both
+                // halves — JOIN carries the member's address; LEAVE may omit it).
+                new ClusterJoinRequest().setNodeId("node-2")
+                        .setNodeAddress(new NodeAddress("127.0.0.1:7002"))
+                        .setOperation(ClusterOperation.JOIN),
+                new ClusterJoinRequest().setNodeId("node-3").setOperation(ClusterOperation.LEAVE))) {
             Object back = WireCodec.deserialize(WireCodec.serialize(frame));
             assertEquals(frame.getClass(), back.getClass(),
                     frame.getClass().getName() + " must round-trip to its exact class");
-            // The envelope's type tag must be a valid frozen variant (no drift outside 1..20).
+            // The envelope's type tag must be a valid frozen variant (no drift outside 1..21).
             int number = WireMessage.parseFrom(WireCodec.serialize(frame)).getMessageCase().getNumber();
-            assertTrue(number >= 1 && number <= 20,
+            assertTrue(number >= 1 && number <= 21,
                     frame.getClass().getName() + " must carry a valid envelope tag, got " + number);
         }
         // The 1:1 wire value mapping pins (field values, not just the class): the request's
@@ -509,6 +548,26 @@ class WireSerializationTest {
             CacheWriteResponse unspecifiedBack = (CacheWriteResponse) WireCodec.deserialize(WireCodec.serialize(unspecified));
             assertEquals(CacheStatus.UNSPECIFIED, unspecifiedBack.getStatus());
             assertEquals(null, unspecifiedBack.getLeaderHint());
+
+            // MEMBERSHIP Stage 1 (2026-11-27): the membership frame round-trips its value
+            // fields 1:1 — JOIN names the member and its address; LEAVE's absent
+            // address must stay absent (has-bit is the discriminator), not turn into "".
+            ClusterJoinRequest join = new ClusterJoinRequest()
+                    .setNodeId("member-2")
+                    .setNodeAddress(new NodeAddress("127.0.0.1:7002"))
+                    .setOperation(ClusterOperation.JOIN);
+            ClusterJoinRequest joinBack = (ClusterJoinRequest) WireCodec.deserialize(WireCodec.serialize(join));
+            assertEquals("member-2", joinBack.nodeId());
+            assertEquals(new NodeAddress("127.0.0.1:7002"), joinBack.nodeAddress());
+            assertEquals(ClusterOperation.JOIN, joinBack.operation());
+
+            ClusterJoinRequest leave = new ClusterJoinRequest()
+                    .setNodeId("member-2")
+                    .setOperation(ClusterOperation.LEAVE);
+            ClusterJoinRequest leaveBack = (ClusterJoinRequest) WireCodec.deserialize(WireCodec.serialize(leave));
+            assertEquals("member-2", leaveBack.nodeId());
+            assertEquals(ClusterOperation.LEAVE, leaveBack.operation());
+            assertEquals(null, leaveBack.nodeAddress(), "an absent member address must not materialize");
         }
 
         // (3) Anything OUTSIDE the closed set is rejected with a clear error — including the
@@ -522,5 +581,73 @@ class WireSerializationTest {
                 "KeyDataInput rides inside an AppendEntries entry, not as an envelope variant");
         assertThrows(IllegalArgumentException.class, () -> WireCodec.serialize(new Snapshot(1, 1, Map.of())),
                 "a state-machine type never rides a raw wire frame");
+    }
+
+    // ---------------------------------------------------------------------------
+    // OQ-6 = (i): the mixed-version boundary, pinned as behavior. A pre-MEMBERSHIP
+    // binary's envelope knows variants 1..20 only — it cannot name variant 21, so
+    // a membership frame parses under its definition as nothing-at-all. It is a
+    // loud refusal, not a guess; this test freezes both halves of that.
+    // ---------------------------------------------------------------------------
+
+    @Test
+    void aMembershipFrameIsInvisibleToAPreMembershipDefinition() throws Exception {
+        // (1) The current codec ships variant 21 — the frame carries the membership verb.
+        ClusterJoinRequest join = new ClusterJoinRequest()
+                .setNodeId("member-2")
+                .setNodeAddress(new NodeAddress("127.0.0.1:7002"))
+                .setOperation(ClusterOperation.JOIN);
+        byte[] frame = WireCodec.serialize(join);
+        WireMessage fresh = WireMessage.parseFrom(frame);
+        assertEquals(WireMessage.MessageCase.CLUSTER_JOIN_REQUEST, fresh.getMessageCase());
+        assertTrue(fresh.hasClusterJoinRequest());
+
+        // (2) The same bytes, decoded the way a 1..20-only envelope definition parses:
+        // field 21 exists only as an unknown field — the oneof stays empty
+        // (the MESSAGE_NOT_SET state), and nothing is invented for it.
+        Descriptors.Descriptor oldEnvelope = preMembershipFile()
+                .findMessageTypeByName("WireMessage");
+        Descriptors.OneofDescriptor oldMessageOneof = oldEnvelope.getOneofs().get(0);
+        assertEquals("message", oldMessageOneof.getName(), "the old envelope still declares its 'message' oneof");
+        DynamicMessage oldView = DynamicMessage.newBuilder(oldEnvelope).mergeFrom(frame).build();
+        assertFalse(oldView.hasOneof(oldMessageOneof),
+                "a 21-frame under the 1..20 definition leaves the oneof unset (MESSAGE_NOT_SET)");
+        assertTrue(oldView.getUnknownFields().hasField(21),
+                "the variant-21 payload really rides the wire — the old binary can only see it as unknown");
+
+        // (3) And the codec refuses a MESSAGE_NOT_SET envelope loudly — that is the
+        // decided boundary (OQ-6 = (i)): throw, never guess which frame was meant.
+        byte[] emptyEnvelope = WireMessage.getDefaultInstance().toByteArray();
+        InvalidProtocolBufferException refusal = assertThrows(InvalidProtocolBufferException.class,
+                () -> WireCodec.deserialize(emptyEnvelope));
+        assertTrue(refusal.getMessage().contains("MESSAGE_NOT_SET"),
+                "the refusal must say which variant is missing, got: " + refusal.getMessage());
+    }
+
+    /**
+     * The wire's own file descriptor, rebuilt exactly as a pre-MEMBERSHIP binary
+     * carries it: the same {@code WireMessage} envelope, minus the
+     * {@code cluster_join_request} field (variant 21) — so its number is unknown
+     * to it and it parses out as an unknown field.
+     */
+    private static Descriptors.FileDescriptor preMembershipFile() throws Exception {
+        Descriptors.FileDescriptor current = WireMessage.getDescriptor().getFile();
+        DescriptorProtos.FileDescriptorProto.Builder file = current.toProto().toBuilder();
+        for (int i = 0; i < file.getMessageTypeCount(); i++) {
+            DescriptorProtos.DescriptorProto type = file.getMessageType(i);
+            if (!type.getName().equals("WireMessage")) {
+                continue;
+            }
+            ArrayList<DescriptorProtos.FieldDescriptorProto> kept = new ArrayList<>();
+            for (DescriptorProtos.FieldDescriptorProto field : type.getFieldList()) {
+                if (field.getNumber() != 21) {
+                    kept.add(field);
+                }
+            }
+            file.setMessageType(i, type.toBuilder().clearField().addAllField(kept));
+        }
+        Descriptors.FileDescriptor[] dependencies =
+                current.getDependencies().toArray(new Descriptors.FileDescriptor[0]);
+        return Descriptors.FileDescriptor.buildFrom(file.build(), dependencies);
     }
 }

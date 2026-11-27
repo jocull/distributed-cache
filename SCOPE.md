@@ -469,11 +469,16 @@ which stay the detailed record.
    clock-deterministic bridge tests (deadline boundary, absent-key no-op, no late resurrection,
    second-EXPIRE-extends), map-level sweep/event tests, input validation, and e2e EXPIRE on the
    3-node and single-node clusters sharing one `MutableClock`.
-4. **Fixed cluster topology** *(user-deferred)* — membership is fixed at startup; changing it
-   today means taking the cluster down and rolling it over. No join/leave protocol, no joint
-   consensus, no member transitions. (`disconnectFrom`, Decision #3, has since been implemented
-   as a link-level operation — it tears down individual live links, which composes with a fixed
-   topology — but consensus-driven join/leave remains deferred under this entry.)
+4. **Fixed cluster topology** *(in flight — the cluster join/leave track; Stage 1
+   (wire + codec) landed 2026-11-27)* — membership is still fixed at startup operationally;
+   changing it today means taking the cluster down and rolling it over. The wire carrier is
+   in place: the join/leave frame (`ClusterJoinRequest`, `WireMessage` variant 21) is the same
+   payload as the replicated log entry the state machine applies (`RaftLog` variant 6) — one
+   payload, both carriers; single-member changes serialize, no joint consensus by decision.
+   The consensus-driven join/leave itself (log-derived topology, admission, restart, severing)
+   still lands as the remaining engine stages under this entry. (`disconnectFrom`, Decision #3,
+   has since been implemented as a link-level operation — it tears down individual live links,
+   which composes with a fixed topology.)
 5. **Snapshots / log compaction** — **done 2026-11-23** *(investigated 2026-11-21; item 4 first delivered as the design document `SNAPSHOTS.md`, then all implementation stages landed 2026-11-23, commits `47d9f9f` → `stage 6(b)`)* — Decisions #2, design in `SNAPSHOTS.md`. Ground truth: committed entries are **never** compacted (only the uncommitted tail is trimmed, `RaftLogs.rollback()`), no snapshot message / follower install / leader trigger exists, and `PartitionMap.getSnapshot()` — the exact state a snapshot must capture — is already implemented but never called. Remaining work is the staged plan (`SNAPSHOTS.md` §4): Stage 1 state capture + `replaceState`/`adopt`; Stage 2 `RaftLogs` snapshot boundary + `compact()` (closing the `containsStartPoint` TODOs); Stage 3 `InstallSnapshot`/`Response` messages (sketch-shaped: term, leaderId, lastIncluded index/term, payload, offset/done); Stage 4 follower install behind the S2 progress-only guard; Stage 5 leader laggard detection + send + compaction trigger behind the S1 bound. Stages 1–2 are isolated and testable without protocol risk. `InstallSnapshotExample` / `proto/raft/*` remain the working notes (do not delete, see Decisions #2). The staged plan has since been implemented in full (stages 1→6(b), 2026-11-23, commits `47d9f9f` → `stage 6(b)`; per-stage evidence in `SNAPSHOTS.md`'s header table and §7; final suite 320 green, 0 failed, 1 pre-existing skip) — this follow-up is closed.
 6. **Election up-to-date rule** *(done in this branch)* — Decisions #1. The candidate's
    `VoteRequest` now reports the last log entry's term/index per Raft §5.4.1 (commit
