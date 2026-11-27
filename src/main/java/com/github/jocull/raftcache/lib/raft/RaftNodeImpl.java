@@ -53,6 +53,10 @@ class RaftNodeImpl implements RaftNode {
     final TopologyDiscovery topologyDiscovery;
     final ChannelMiddleware channelMiddleware;
     final ClusterTopology clusterTopology;
+    // MEMBERSHIP.md stage 2: the fold that applies committed membership entries to
+    // clusterTopology. Node-lifetime: constructed once in the ctor (after self-register)
+    // and closed exactly once in stopInternal.
+    final MembershipTopologyFold membershipFold;
     final List<NodeConnectionOutbound> activeConnections = new ArrayList<>();
 
     // Log management
@@ -103,6 +107,11 @@ class RaftNodeImpl implements RaftNode {
         // Each node has its own view of cluster topology and self registers with it
         this.clusterTopology = new ClusterTopology();
         this.clusterTopology.register(new NodeIdentifier(id, nodeAddress));
+        // MEMBERSHIP.md stage 2 (OQ-3): subscribe the membership fold to the shared bus
+        // AFTER self-register, so the map it folds into already holds this node. It is
+        // folded by LogsCommitted only (committed entries) and replayed from the log at
+        // startup (startInternal), before the follower behavior begins replicating.
+        this.membershipFold = new MembershipTopologyFold(eventBus, clusterTopology);
     }
 
     private void startInternal() {
@@ -118,6 +127,11 @@ class RaftNodeImpl implements RaftNode {
         // are lost. Runs on the node executor (start() schedules us there), before the
         // follower behavior is constructed, so no replay has started yet.
         seedFromSnapshotStore();
+
+        // MEMBERSHIP.md stage 2 (restart discriminator): reconstruct the membership map
+        // from the committed log before any behavior starts replicating, so a restarted
+        // node arrives with exactly the map a running node has.
+        membershipFold.replay(this.logs, this.clusterTopology);
 
         behavior = new RaftNodeBehaviorFollower(this, 0);
     }
@@ -165,6 +179,9 @@ class RaftNodeImpl implements RaftNode {
         // Stopping the node stops any timers and resets the term back to a beginning state
         behavior.close();
         behavior = new RaftNodeBehaviorFollowerInitial(this);
+        // MEMBERSHIP.md stage 2: unsubscribe the fold before the executor dies (ordering
+        // vs. bus publishers on other nodes), without touching the shutdown block above.
+        membershipFold.close();
         nodeExecutor.shutdownNow(); // TODO: MEGA WEIRD!!!
     }
 

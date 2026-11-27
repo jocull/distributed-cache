@@ -106,6 +106,22 @@ abstract class RaftNodeBehavior implements NodeCommunicationReceiver {
             return;
         }
 
+        // MEMBERSHIP.md stage 2 (the OQ-5 realization of learning one is gone): an
+        // announce naming a member a committed LEAVE removed is stale -- check it BEFORE
+        // registering anything, 6(k) whole-refusal style, so neither the departed entry
+        // nor the rest of the announce list is admitted and the sender stays unbound.
+        // (A member re-admitted by a later committed JOIN clears its departed record in
+        // the fold, so its announces pass again.)
+        final boolean departedAnnounced = announced.stream()
+                .anyMatch(i -> self.membershipFold.isDeparted(i.getId()));
+        if (departedAnnounced) {
+            LOGGER.warn("{} AnnounceClusterTopology from {} names member(s) removed by a committed LEAVE "
+                            + "({}) - refusing; nothing is registered and the sender stays unbound",
+                    self.getId(), sender.getRemoteNodeId(),
+                    announced.stream().map(i -> i.getId()).toList());
+            return;
+        }
+
         // When the topology has been received we can update our local view of the world
         self.clusterTopology.register(announced.stream()
                 .map(i -> new NodeIdentifier(
