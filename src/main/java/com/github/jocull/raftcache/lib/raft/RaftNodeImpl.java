@@ -182,7 +182,26 @@ class RaftNodeImpl implements RaftNode {
         // MEMBERSHIP.md stage 2: unsubscribe the fold before the executor dies (ordering
         // vs. bus publishers on other nodes), without touching the shutdown block above.
         membershipFold.close();
-        nodeExecutor.shutdownNow(); // TODO: MEGA WEIRD!!!
+        // Close the channels THIS node owns before its executor dies. A node-initiated close
+        // lands the peer's reader in the loop's "shutdown, not failure" path
+        // (SocketChannelMiddleware: EOF / SocketException), so channel recycling no longer
+        // depends on a dispatch into a dying executor throwing RejectedExecutionException at
+        // the delivering reader thread (the former "MEGA WEIRD" teardown path). This runs on
+        // the very task about to shut the pool down, but disconnectFromInternal is idempotent,
+        // swallows close failures, and close() touches only the channel -- not the executor --
+        // so it is safe here while the executor is still alive.
+        final List<NodeConnectionOutbound> connections;
+        synchronized (activeConnections) {
+            connections = List.copyOf(activeConnections);
+        }
+        for (NodeConnectionOutbound connection : connections) {
+            disconnectFromInternal(connection);
+        }
+        // stop is TERMINAL: nodeExecutor is created once in the constructor as a one-shot pool,
+        // so after this any later start() re-submits into a shut-down executor and fails. A node
+        // cannot be restarted once stopped -- that is an accepted, deliberate constraint, now
+        // stated here instead of flagged as "MEGA WEIRD".
+        nodeExecutor.shutdownNow();
     }
 
     /* package-private-for-test */ List<NodeConnectionOutbound> getActiveConnections() {
