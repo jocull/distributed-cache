@@ -346,7 +346,25 @@ class RaftNodeBehaviorLeader extends RaftNodeBehavior {
     private void updateCommittedIndex() {
         final List<TermIndex> currentIndices;
         synchronized (self.getActiveConnections()) {
+            // MEMBERSHIP.md stage 3 gate (b): a not-yet-admitted joiner must not count
+            // toward the pre-change config's quorum (OQ-3): its join entry is appended
+            // but uncommitted, so it is not a member yet, and one premature replica
+            // witness is exactly the margin that could let it commit its own
+            // admission. Excluded BEFORE the term/index projection, so the list is one
+            // witness per connection. The exclusion reuses gate (a)'s scope rule
+            // verbatim -- unregistered id AND a pending join in the uncommitted tail --
+            // so legitimate unregistered peers (stub links, pre-admission links) keep
+            // counting, exactly as before stage 3.
             currentIndices = self.getActiveConnections().stream()
+                    .filter(c -> {
+                        final String witnessId = c.getRemoteNodeId();
+                        if (witnessId == null || !isPendingJoinNotAdmitted(witnessId)) {
+                            return true;
+                        }
+                        LOGGER.warn("{} Witness {} is a joiner awaiting admission (join uncommitted) - excluding from quorum",
+                                self.getId(), witnessId);
+                        return false;
+                    })
                     .map(NodeConnectionOutbound::getTermIndex)
                     .sorted(Comparator.reverseOrder())
                     .collect(Collectors.toList());

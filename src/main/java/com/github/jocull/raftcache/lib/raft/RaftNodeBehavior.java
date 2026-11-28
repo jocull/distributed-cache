@@ -53,6 +53,21 @@ abstract class RaftNodeBehavior implements NodeCommunicationReceiver {
             return;
         }
 
+        // MEMBERSHIP.md stage 3 gate (a): an introducing node that is NOT yet in the
+        // topology map is admitted only when no membership decision is still in flight
+        // for it -- a commit-pending JOIN for that id means the newcomer's link must
+        // wait for the fold (the RaftManager link bridge creates it on commit), so
+        // refuse BEFORE binding: no setRemoteNodeId, no registration, no announce
+        // reply. Scoped refusal (not "unknown id -> refuse": a rogue naming itself is
+        // still admitted, the stage-2 contrast).
+        final String introSender = resolveGateSenderIdentity(sender, introduction.getId());
+        if (isPendingJoinNotAdmitted(introSender)) {
+            LOGGER.warn("{} Introduction from {} (id {}) names a member a pending join has not yet "
+                            + "committed ({}) - refusing; the connection stays unbound",
+                    self.getId(), sender.getRemoteNodeAddress(), introSender, introduction);
+            return;
+        }
+
         // Mark the connection with the identifying node
         sender.setRemoteNodeId(introduction.getId());
 
@@ -119,6 +134,20 @@ abstract class RaftNodeBehavior implements NodeCommunicationReceiver {
                             + "({}) - refusing; nothing is registered and the sender stays unbound",
                     self.getId(), sender.getRemoteNodeId(),
                     announced.stream().map(i -> i.getId()).toList());
+            return;
+        }
+
+        // MEMBERSHIP.md stage 3 gate (a): same refusal as onIntroduction, for the
+        // announce direction -- a sender not yet in the map with a pending join for it
+        // must not push its topology in before the fold runs either. Resolved from the
+        // binding, the map (address), or the announced self-entry (a node announces
+        // itself); unresolvable skips the gate, the 6(k) whole-refusal family already
+        // handled the null shapes above.
+        final String announceSender = resolveGateSenderIdentity(sender, announcedSelfId(announced, sender.getRemoteNodeAddress()));
+        if (isPendingJoinNotAdmitted(announceSender)) {
+            LOGGER.warn("{} AnnounceClusterTopology from {} (id {}) names a member a pending join has not yet "
+                            + "committed ({}) - refusing; nothing is registered and the sender stays unbound",
+                    self.getId(), sender.getRemoteNodeAddress(), announceSender, announceClusterTopology);
             return;
         }
 
@@ -192,6 +221,64 @@ abstract class RaftNodeBehavior implements NodeCommunicationReceiver {
                             && address.getAddress().equals(i.getNodeAddress().getAddress()));
         }
         return hit;
+    }
+
+    /**
+     * MEMBERSHIP.md stage 3 gate (a): the identity the refusal is scoped against --
+     * what the binding already carries, else what the topology map holds for the
+     * sender's address, else the announced self-entry (a node announces itself, so its
+     * own view name-lists its own address). Null-safe throughout: an unresolvable
+     * sender yields null and the gate skips.
+     */
+    private String resolveGateSenderIdentity(NodeConnectionOutbound sender, String announcedSelf) {
+        if (sender != null) {
+            if (sender.getRemoteNodeId() != null) {
+                return sender.getRemoteNodeId();
+            }
+            final NodeAddress address = sender.getRemoteNodeAddress();
+            if (address != null) {
+                final java.util.Optional<String> byAddress = self.clusterTopology.locate(address)
+                        .map(com.github.jocull.raftcache.lib.topology.NodeIdentifier::getId);
+                if (byAddress.isPresent()) {
+                    return byAddress.get();
+                }
+            }
+        }
+        return announcedSelf;
+    }
+
+    /**
+     * MEMBERSHIP.md stage 3 gate (a): is the announced list naming the sender itself?
+     * Matched on the exact address string -- the same comparison {@link #canResolveAddress}
+     * uses -- so the self-entry is the one a node carries for itself in the view it
+     * announces. Null-safe.
+     */
+    private String announcedSelfId(List<com.github.jocull.raftcache.lib.raft.messages.NodeIdentifier> announced, NodeAddress senderAddress) {
+        if (announced == null || senderAddress == null) {
+            return null;
+        }
+        return announced.stream()
+                .filter(i -> i != null && i.getId() != null
+                        && i.getNodeAddress() != null
+                        && senderAddress.getAddress().equals(i.getNodeAddress().getAddress()))
+                .map(com.github.jocull.raftcache.lib.raft.messages.NodeIdentifier::getId)
+                .findFirst()
+                .orElse(null);
+    }
+
+    /**
+     * MEMBERSHIP.md stage 3 scope rule -- the load-bearing part, shared by gate (a)
+     * (announce refusal) and gate (b) (quorum-witness exclusion in
+     * {@link RaftNodeBehaviorLeader#updateCommittedIndex}): an identity is a
+     * not-yet-admitted joiner only when BOTH (i) the topology map does not yet hold
+     * it AND (ii) the uncommitted log tail still carries a join for it. One condition
+     * alone is not enough: an unknown non-join id (a stage-2 rogue) stays admitted,
+     * and a known member with a stale pending entry is already a member.
+     */
+    boolean isPendingJoinNotAdmitted(String nodeId) {
+        return nodeId != null
+                && self.clusterTopology.getTopology().stream().noneMatch(i -> nodeId.equals(i.getId()))
+                && self.membershipFold.isJoinPending(self.logs, nodeId);
     }
 
     /**

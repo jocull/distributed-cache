@@ -136,6 +136,45 @@ class MembershipTopologyFold extends EventSubscriber implements AutoCloseable {
         return nodeId != null && departed.contains(nodeId);
     }
 
+    /**
+     * @return true when the uncommitted tail of the log (the records after the
+     * committed position, exactly what {@code getLogRange(committed, MAX)} serves)
+     * carries a pending membership decision for {@code nodeId} that ends in a
+     * JOIN: the last entry addressing that id in log order wins, so [JOIN, LEAVE]
+     * cancels out and a later LEAVE for an already-committed member un-pends it.
+     *
+     * <p>This is the load-bearing scope rule for the gate-(a) refusals in
+     * {@link RaftNodeBehavior}: a sender the map does not yet hold is refused only
+     * when a join is actually pending for it -- never for every unknown id (a stage-2
+     * rogue announcing itself must still be admitted exactly as before). Malformed
+     * shapes (null id/operation, non-membership entries) are skipped, the same
+     * shape checks {@link #applyMembership(Object)} applies.
+     */
+    boolean isJoinPending(RaftLogs logs, String nodeId) {
+        if (nodeId == null) {
+            return false;
+        }
+        boolean pending = false;
+        for (RaftLog<?> raftLog : logs.getLogRange(logs.getCommittedTermIndex(), Integer.MAX_VALUE)) {
+            if (raftLog == null || raftLog.getEntry() == null || raftLog.getTermIndex() == null) {
+                continue;
+            }
+            if (!(raftLog.getEntry() instanceof ClusterJoinRequest req)
+                    || req.nodeId() == null || req.operation() == null) {
+                continue;
+            }
+            if (!req.nodeId().equals(nodeId)) {
+                continue;
+            }
+            switch (req.operation()) {
+                case JOIN -> pending = true;
+                case LEAVE -> pending = false;
+                default -> { /* UNSPECIFIED: not a membership decision; leave the scan as-is. */ }
+            }
+        }
+        return pending;
+    }
+
     Set<String> getDeparted() {
         return Set.copyOf(departed);
     }
