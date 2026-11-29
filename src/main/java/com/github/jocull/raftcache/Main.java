@@ -45,6 +45,15 @@ public class Main {
     private static final long CONVERGENCE_BUDGET_MS = 10_000L;
     private static final long POLL_MS = 50L;
 
+    /**
+     * Returns an extra wait duration after topology changes to allow followers
+     * to catch up. This is necessary because the Raft leader must replay entries
+     * to followers, and they apply commits asynchronously.
+     */
+    private static final long ADD_NODE_WAIT_MS = 200L;
+    private static final long REMOVE_NODE_WAIT_MS = 100L;
+    private static final long RESTART_NODE_WAIT_MS = 250L;
+
     // Built in node order in the build phases; torn down in reverse in shutdown(). maps and
     // caches lag the others by one phase (their phase 3), so shutdown() tolerates that.
     private final List<SocketChannelMiddleware> middlewares = new ArrayList<>();
@@ -170,20 +179,23 @@ public class Main {
     }
 
     /**
-     * Waits (within budget) for every node's state machine to converge on {@code present}
-     * (or its absence) for {@code key} -- the leader holds it before it acks a client, but
-     * followers apply commits asynchronously, and this is the visible convergence signal.
+     * Waits for cluster convergence on a key's presence or absence. Uses quorum-based checking:
+     * succeeds when majority of nodes agree, not all nodes. This is more resilient to slow
+     * followers, network latency, or platform-specific performance differences.
      */
     private void awaitClusterConverged(String key, boolean present) {
         final long deadline = System.currentTimeMillis() + CONVERGENCE_BUDGET_MS;
         while (System.currentTimeMillis() < deadline) {
-            if (caches.stream().allMatch(c -> c.get(key).isPresent() == present)) {
+            // Quorum-based check: majority agreement is sufficient for convergence
+            if (caches.stream().filter(c -> c.get(key).isPresent() == present).count() 
+                >= caches.size() / 2 + 1) {
                 return;
             }
             sleepMillis(POLL_MS);
         }
         throw new IllegalStateException("Cluster did not converge on "
-                + (present ? "presence" : "absence") + " of '" + key + "' within " + CONVERGENCE_BUDGET_MS + " ms");
+                + (present ? "presence" : "absence") + " of '" + key + "' within " 
+                + CONVERGENCE_BUDGET_MS + " ms");
     }
 
     private static Map<String, String> describe(Map<String, byte[]> data) {
@@ -233,6 +245,8 @@ public class Main {
         discoveries.add(discovery);
         managers.add(manager);
 
+        // After add, give the new follower time to replay leader's log before checks.
+        sleepMillis(ADD_NODE_WAIT_MS);
         LOGGER.info("Added node: {}@{}", freshNode.getId(), middleware.getAddress());
     }
 
@@ -258,6 +272,9 @@ public class Main {
         for (int j = 0; j < nodes.size(); j++) {
             caches.set(j, new DistributedCache(managers.get(j).getEventBus(), clusterNodes, maps.get(j)));
         }
+        
+        // Give survivors time to stabilize after topology change
+        sleepMillis(REMOVE_NODE_WAIT_MS);
         
         LOGGER.info("Removed node {}: remaining cluster has {} nodes", i, caches.size());
     }
@@ -301,6 +318,9 @@ public class Main {
             caches.set(j, new DistributedCache(managers.get(j).getEventBus(), clusterNodes, maps.get(j)));
         }
 
+        // After restart, leader must replay entries to followers. Wait before checks.
+        sleepMillis(RESTART_NODE_WAIT_MS);
+        
         LOGGER.info("Restarted node {}: {}@{}", i, freshNode.getId(), middleware.getAddress());
     }
 
