@@ -1,9 +1,11 @@
 # Option B — Client RPC on the wire (the CHOSEN design)
 
-> **Status:** ✅ **The CHOSEN design — the spec to implement** (decision 2026-11-24). Not yet
-> implemented. A was considered and is **rejected & archived** — `design/REMOTE-CLIENT-A-EMBEDDED-SHIM.md`
-> keeps the record and the why; C is **deferred** — the open forward-vs-redirect (Redis-style)
-> decision for non-leader writes, in `design/REMOTE-CLIENT-C-LEADER-FORWARDING.md`. Under-
+> **Status:** ✅ **The CHOSEN design — IMPLEMENTED** (decision 2026-11-24; stages B1→B4 landed
+> 2026-11-25, commits `5efb315` → `528e226` → `50f899b` → `9f84a39`; acceptance green and the
+> floor are recorded in `SCOPE.md`'s Test evidence). A was considered and is **rejected & archived** — `design/REMOTE-CLIENT-A-EMBEDDED-SHIM.md`
+> keeps the record and the why; C is **DECIDED 2026-11-25** (Redirect, variant 2 — Forward
+> deferred) and **implemented** (C3, commit `23e8f20`) — the full record is in
+> `design/REMOTE-CLIENT-C-LEADER-FORWARDING.md`. Under-
 > specified where implementation will discover detail; concrete where the code already fixes the
 > answer. Parent: `design/REMOTE-CLIENT.md`.
 >

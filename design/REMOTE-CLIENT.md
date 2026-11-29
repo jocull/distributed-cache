@@ -1,13 +1,15 @@
-# Remote Client Access — Orientation & Options (B chosen / A rejected / C deferred)
+# Remote Client Access — Orientation & Options (B chosen & implemented / A rejected / C decided (redirect) & implemented)
 
-> **Status:** design/spike only. Nothing in this folder is implemented. These are hand-off
-> designs for later sessions. They are deliberately *under-specified* where implementation
-> is likely to discover details, and *concrete* where the answer is already fixed by the code.
-> **State of the choice (2026-11-24):** **B is the chosen design — the spec to implement.**
-> A was considered and is **rejected (archived)**. C is **deferred**, and is really a pending
-> *decision*: when a client write lands on a non-leader node, should the cluster **forward** it
-> in-cluster to the leader, or **redirect** — reply with a typed "not leader — leader is X" error
-> and let the client re-target and retry (Redis-style)? **Neither is chosen.**
+> **Status:** B is **implemented** (stages B1→B4, commits `5efb315` → `9f84a39`, 2026-11-25;
+> acceptance green — `SCOPE.md` Test evidence) and C is **decided & implemented** (Redirect,
+> variant 2 — commit `23e8f20`; the C spec keeps the full record). These specs remain as the
+> design record, deliberately *under-specified* where implementation discovered details and
+> *concrete* where the answer was already fixed by the code.
+> **State of the choice:** **B is the chosen design — implemented.**
+> A was considered and is **rejected (archived).** C was **decided 2026-11-25**: when a client
+> write lands on a non-leader node, the cluster **redirects** — it replies with a typed
+> "not leader — leader is X" error and the client re-targets and retries (Redis-style; variant
+> in-cluster **forward** deferred).
 > Read this file first; it links the three option specs and lays out the shared ground truth.
 
 ---
@@ -94,7 +96,7 @@ These are facts about the current tree, not proposals. Cite them when implementi
 
 | | **A — Embedded shim** | **B — Client RPC on the wire** | **C — Non-leader writes: forward or redirect?** |
 |---|---|---|---|
-| **Status** | ⛔ **REJECTED — archived.** Not being pursued; the file remains as the record of *why* there is no central "cache server" JVM. | ✅ **CHOSEN — the spec to implement.** | ⏸ **DEFERRED — a pending decision.** Not part of B's first cut; both variants specified in the C spec; neither is chosen. |
+| **Status** | ⛔ **REJECTED — archived.** Not being pursued; the file remains as the record of *why* there is no central "cache server" JVM. | ✅ **CHOSEN — IMPLEMENTED** (B1→B4, commits `5efb315` → `9f84a39`). | ✅ **DECIDED — IMPLEMENTED** (2026-11-25: variant 2, redirect/fast-path — commit `23e8f20`; variant 1, in-cluster forward, deferred). |
 | What | Run the cluster in one "cache server" JVM; add a thin outer API (HTTP/JSON or JDK-socket) that delegates to the in-JVM `DistributedCache` | Add cache-client message types to the existing wire protocol + a thin `RemoteCacheClient` that discovers the leader and routes ops; any node accepts clients | What a **non-leader** node does with a received client write: **forward** the entry to the current leader in-cluster and relay the leader's commit result back (variant 1), or reply with a typed **"not leader — leader is X"** error and let the client re-target its connection and retry (variant 2, Redis-style) |
 | Why that state | A central write entry point: if the server JVM dies, external writes are down **even when** the Raft quorum is alive elsewhere. B achieves the same goal without the center of gravity. | It *is* the stated goal: the cluster as a genuinely externally-reachable distributed service; zero new dependencies; any surviving node is a valid entry point. | B is **correct without C** (client re-discovers the leader and retries). C is the later decision of *who fixes* that second hop — the cluster (forward) or the client (redirect) — and should be made once B is running, when the first-cut error cost is measurable. |
 | Effort / risk (had it proceeded) | **Low** / low (isolated) | **High** / medium-high (touches dispatch chain) | Variant 1: **Low–medium** (one message pair + two handlers, acyclicity guard). Variant 2: **low** (one typed error on B's wire + a client re-target loop) |

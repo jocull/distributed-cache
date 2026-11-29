@@ -213,4 +213,6 @@ https://web.stanford.edu/~ouster/cgi-bin/papers/OngaroPhD.pdf
 4. Remaining choice: (a) implement Pre-Vote in `src/main` (protocol change — needs
    sign-off), (b) re-scope the affected test to what the basic algorithm guarantees
    (A+B must still be able to commit while C is slow) and document the limitation, or
-   (c) both.
+   (c) both. **Addendum (post-dating this note):** (a) was chosen and shipped — Pre-Vote
+   landed in this branch as commit `f35e60d` (user sign-off 2026-11-20, delivered with
+   `RaftNodeBehaviorPreVoteTest`; recorded in `SCOPE.md`'s work-plan close-out).
