@@ -61,7 +61,7 @@ implementation), both written against the committed code cited in-tree:
 | # | Deliverable | Doc | Status |
 |---|---|---|---|
 | 1 | **Client process-boundary spec** (Option B confirmed): D1 fixed-port `SocketChannelMiddleware(String,int)` ctor (exact code + contract), D2 flag grammar, D3 `NodeMain` object graph (cites `Main` phases 1–4 + `awaitLeader` + shutdown), D4 `ClientMain` flag/verb/exit-code table against the verified `RemoteCacheClient` API, shared main-scope `WorkloadDriver` (§2.5), offline launch / run commands (verified classpath, six-jar closure), 4-stage acceptance plan with concrete test names, deferrals + risks | `design/REMOTE-CLIENT-D-PROCESS-BOUNDARY.md` | ✅ **SIGNED OFF 2026-11-29** — approved for implementation (no code landed yet; work order below) |
-| 2 | **Stress/chaos test spec** — generalized `ClusterKit` → `StressCluster`; concurrent `WorkloadDriver` (deterministic values, seeded, phase-shaped load); `DurabilityLedger` + verification layer (durability of ACKed ops, no impossible values, read-after-write, convergence, one-leader-per-term, quorum discipline); scenarios S0–S6 (S7 slow-leader **deferred per user — horizon with H**, H = disk durability **blocked on Follow-up #2**); driver `WorkloadDriver`/`DriverOptions` in **main scope** (shared with `ClientMain bench`, one parser); SLO table; in-suite automation under `mvn -o -B test` (~3–4 min budget) with seed-reproducible chaos | `design/STRESS-CHAOS.md` | ✅ **SIGNED OFF 2026-11-29** — approved for implementation per the suite conditions in decision #4 (no code landed yet; work order below) |
+| 2 | **Stress/chaos test spec** — generalized `ClusterKit` → `StressCluster`; concurrent `WorkloadDriver` (deterministic values, seeded, phase-shaped load); `DurabilityLedger` + verification layer (durability of ACKed ops, no impossible values, read-after-write, convergence, one-leader-per-term, quorum discipline); scenarios S0–S6 (S7 slow-leader **deferred per user — horizon with H**, H = disk durability **blocked on Follow-up #2**); driver `WorkloadDriver`/`DriverOptions` in **main scope** (shared with `ClientMain bench`, one parser); SLO table; in-suite automation under `mvn -o -B test` (~3–4 min budget) with seed-reproducible chaos | `design/STRESS-CHAOS.md` | ✅ **SIGNED OFF 2026-11-29** — approved for implementation per the suite conditions in decision #4. **Stage 1 LANDED 2026-11-29** (`0dc44ba` → `ec2f68d` → `b2f120f`; S0 green as specced, full suite 502 / 0 failed / 1 skip, wall 03:16 = baseline + 30 s) — stages 2–4 per the work order below |
 
 Invariants this track preserves: **Phase 5/6 remain untouched roadmap items**; **Follow-up #2
 (durable store) stays user-deferred** — the harness asserts *Raft-committed* durability only
@@ -94,7 +94,16 @@ Invariants this track preserves: **Phase 5/6 remain untouched roadmap items**; *
      `ClusterKit`); the **main-scope** `WorkloadDriver` + `DriverOptions` in the
      `lib/client` package (D spec §2.5 — the one parser shared by `ClientMain bench` and the
      harness); `DurabilityLedger` + verifier; scenario **S0**: 30 s mixed workload,
-     100% byte-exact fold, convergence, read-after-write.
+     100% byte-exact fold, convergence, read-after-write. **✅ done 2026-11-29** —
+      commit `0dc44ba` (`StressCluster` kit; `ClusterKit` thinned to a N=3 subclass, its 7
+      consumers untouched and green), `ec2f68d` (driver in `lib/client`: `Verb`,
+      `DriverOptions` with the shared flag grammar, `WorkloadDriver`), `b2f120f`
+      (test-scope `DurabilityLedger` + `StressVerifier` + scenario S0): full suite
+      **502 tests, 0 failed, 1 pre-existing skip** (baseline 501 + S0), wall **03:16** vs
+      02:46 baseline (+30 s, inside the +1 min stage-1 gate); S0 itself: 6,412 writes
+      resolved, **zero abandoned, zero impossible values**, the 2,623-key fold byte-exact
+      on all 3 nodes, converged to the leader's applied index, p99 11.0 ms — soft SLO
+      MET (reported, not gated, decision #4). **D stage 1 (parallel item) is not started.**
 3. **Gate for every landing:** `mvn -o -B test` green (Maven **offline** — always `-o -B`);
    existing suite untouched (B4 acceptance, flaky/slow-node property); stage-1 suite growth
    ≤ **+1 min**; correctness assertions **hard-fail** the suite with a structured dump;
