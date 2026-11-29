@@ -42,4 +42,12 @@ public interface NodeCommunicationSender {
     void sendCacheWriteResponse(CacheWriteResponse response);
 
     void sendCacheReadResponse(CacheReadResponse response);
+
+    /**
+     * Closes this communication channel. Called during node shutdown to clean up
+     * resources and prevent resource leaks. Package-private for internal use only.
+     */
+    default void close() {
+        // Default no-op implementation; subclasses must override if they manage resources
+    }
 }
