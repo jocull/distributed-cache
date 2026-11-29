@@ -45,3 +45,25 @@ Development phases
     - Avoids any work to live repartition the data because it's complicated
 6. Partitioned distributed cache with the ability to repartition
     - Complete the above with the ability to finally add and remove shards from the cluster
+
+---
+
+## Running the Demo
+
+To run a default 3-node cluster:
+
+```bash
+mvn exec:java
+```
+
+To specify node count (e.g., 5 nodes):
+
+```bash
+mvn exec:java -Dexec.args="5"
+```
+
+The demo will:
+- Spin up a Raft cluster on loopback sockets
+- Perform smoke tests with dynamic joins/leaves
+- Demonstrate cache put/get/expire/delete operations
+- Clean shutdown when complete

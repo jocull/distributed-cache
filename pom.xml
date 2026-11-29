@@ -108,4 +108,9 @@
         </extensions>
     </build>
 
+    <!-- Default run target: 3-node cluster on default ports -->
+    <exec>
+        <mainClass>com.github.jocull.raftcache.Main</mainClass>
+    </exec>
+
 </project>
