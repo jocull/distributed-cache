@@ -284,25 +284,33 @@ class RaftNodeBehaviorLeader extends RaftNodeBehavior {
             }
 
             final List<AppendEntries.RaftLog> entries = self.logs.getLogRange(c.getTermIndex(), 200, this::transformLog);
-            if (entries.isEmpty() && trigger == AppendEntriesTrigger.CONTINUATION) {
-                // Continuations only send them if there's entries to send, otherwise they stay quiet
-                LOGGER.debug("{} No logs remaining to send on continuation to {}", self.getId(), c.getRemoteNodeId());
-                return;
-            }
-
+            
             if (!entries.isEmpty()) {
+                // There are log entries to replicate - proceed normally
                 final com.github.jocull.raftcache.lib.raft.messages.TermIndex newEndTermIndex = entries.get(entries.size() - 1).getTermIndex();
                 LOGGER.debug("{} Appending entries to {} setting index {} -> {} with {} entries @ term {}", self.getId(), c.getRemoteNodeId(), c.getTermIndex(), newEndTermIndex, entries.size(), term);
-            } else {
-                LOGGER.debug("{} Sending heartbeat to {}", self.getId(), c.getRemoteNodeId());
-            }
 
-            c.sendAppendEntries(new AppendEntries(
-                    term,
-                    new com.github.jocull.raftcache.lib.raft.messages.TermIndex(c.getTermIndex().getTerm(), c.getTermIndex().getIndex()),
-                    committedTermIndexMessage,
-                    entries));
-            c.setLastEntriesSent(Instant.now());
+                c.sendAppendEntries(new AppendEntries(
+                        term,
+                        new com.github.jocull.raftcache.lib.raft.messages.TermIndex(c.getTermIndex().getTerm(), c.getTermIndex().getIndex()),
+                        committedTermIndexMessage,
+                        entries));
+                c.setLastEntriesSent(Instant.now());
+            } else if (trigger == AppendEntriesTrigger.CONTINUATION) {
+                // No logs to replicate - just send a heartbeat and update the sent time so pacing works correctly
+                LOGGER.debug("{} Sending heartbeat to {}", self.getId(), c.getRemoteNodeId());
+                c.sendAppendEntries(new AppendEntries(
+                        term,
+                        new com.github.jocull.raftcache.lib.raft.messages.TermIndex(c.getTermIndex().getTerm(), c.getTermIndex().getIndex()),
+                        committedTermIndexMessage,
+                        entries)); // empty list - still sends a heartbeat to keep connections alive
+                c.setLastEntriesSent(Instant.now()); // MUST update sent time to avoid pacing deadlock on heartbeat-only sends
+            } else {
+                // Non-continuation trigger (INITIAL/NEW_LOG) with no entries - should not happen normally
+                // but handle gracefully by updating the timestamp anyway
+                LOGGER.trace("{} No entries to send on trigger {} but updating sent time", self.getId(), trigger);
+                c.setLastEntriesSent(Instant.now());
+            }
         });
 
         // A single node has no replicas to sync with: nothing would ever acknowledge the
