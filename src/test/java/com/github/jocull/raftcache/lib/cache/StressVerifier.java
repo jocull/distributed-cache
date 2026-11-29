@@ -1,0 +1,190 @@
+package com.github.jocull.raftcache.lib.cache;
+
+import com.github.jocull.raftcache.lib.client.DriverOptions;
+import com.github.jocull.raftcache.lib.client.WorkloadDriver;
+import com.github.jocull.raftcache.lib.communication.KeyDataOutput;
+import com.github.jocull.raftcache.lib.raft.RaftNode;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
+
+import java.io.IOException;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.time.Instant;
+import java.util.ArrayList;
+import java.util.List;
+import java.util.Map;
+import java.util.concurrent.TimeUnit;
+
+/**
+ * Test-scope post-scenario verifier of {@code STRESS-CHAOS.md} §5 — the hard bars every
+ * scenario must pass (SLOs stay reported, never gated, {@code SCOPE.md} #4):
+ *
+ * <ol>
+ *   <li><b>at-most-one-leader-per-term</b> — re-asserted on the cluster's current node
+ *       states ({@link StressCluster#assertAtMostOneLeaderPerTerm()});</li>
+ *   <li><b>convergence</b> — wait for a single leader, take its applied index, and wait
+ *       for <em>every</em> node's state machine to have applied it (followers apply
+ *       commits asynchronously, so this is the "state settled" signal);</li>
+ *   <li><b>durability + correctness</b> — the {@code DurabilityLedger} fold (last-wins per
+ *       key: PUT sets the value, DELETE removes it, EXPIRE changes nothing) is the
+ *       <em>expected final state</em>: each live node's local view must agree for the
+ *       <b>entire key space</b> ({@code k-0} .. {@code k-K-1}) — byte-exact, no sampling —
+ *       which in one pass covers the durable fold (ack-ordered resolved ops), convergence
+ *       (identical view across live nodes), and never-touched keys being absent everywhere.</li>
+ * </ol>
+ *
+ * <p>On any bar failure: a structured dump lands in {@code target/chaos-dump-&lt;scenario&gt;.txt}
+ * (scenario, options/report, ledger counters + bounded samples of abandons and impossible
+ * values, the mismatch lines), a WARN is logged, and an {@link AssertionError} carries the
+ * first few mismatch lines so the JUnit output is self-contained.
+ */
+public final class StressVerifier {
+    private static final Logger LOGGER = LoggerFactory.getLogger(StressVerifier.class);
+
+    /** Leader/convergence wait budget: generous — this is verification, not the scenario's clock. */
+    private static final long WAIT_SECONDS = 30;
+
+    /** Mismatch lines carried in the AssertionError and the dump (first N). */
+    private static final int FAILURE_CAP = 50;
+
+    private final Path dumpDir;
+
+    /** Dumps land next to the Maven build output ({@code target/}). */
+    public StressVerifier() {
+        this(Path.of("target"));
+    }
+
+    public StressVerifier(Path dumpDir) {
+        this.dumpDir = dumpDir;
+    }
+
+    /**
+     * Runs the §5 bars against a scenario that just finished.
+     *
+     * @throws AssertionError on any bar failure (after the dump is written) — including one
+     *         thrown from within {@link StressCluster} on a split-brain sample
+     */
+    public void verify(StressCluster cluster, DurabilityLedger ledger,
+                       DriverOptions options, WorkloadDriver.RunReport report, String scenario) {
+        // Bar 1 — Raft safety, on the cluster's current states (throw on the bad sample).
+        cluster.assertAtMostOneLeaderPerTerm();
+
+        // Bar 2 — convergence: one live leader, every node applied up to its index.
+        final RaftNode leader = cluster.awaitLeader(
+                scenario + ": no leader elected before verification", WAIT_SECONDS, TimeUnit.SECONDS);
+        final int leaderIndex = cluster.indexOf(leader);
+        final long appliedIndex = cluster.cache(leaderIndex).getLastAppliedIndex();
+        cluster.awaitAppliedAll(appliedIndex,
+                scenario + ": cluster not converged to leader's applied index " + appliedIndex,
+                WAIT_SECONDS, TimeUnit.SECONDS);
+
+        // Bar 3 — the byte-exact fold across the whole key space, every live node.
+        final Map<String, byte[]> expected = ledger.expectedValues();
+        final List<String> failures = new ArrayList<>();
+        final int nodes = cluster.nodeCount();
+        final int keys = options.keySpace();
+        outer:
+        for (int i = 0; i < nodes; i++) {
+            for (int k = 0; k < keys; k++) {
+                final String key = "k-" + k;
+                final byte[] want = expected.get(key);
+                if (cluster.localHas(i, key)) {
+                    if (want == null) {
+                        failures.add("node " + i + ": key " + key + " present, but the fold says ABSENT "
+                                + "(no live resolved put, or last resolved op was delete)");
+                    } else {
+                        final KeyDataOutput view = cluster.localViewOf(i, key);
+                        final byte[] got = view.getData() == null ? null : view.getData().get(WorkloadDriver.VALUE_FIELD);
+                        if (got == null) {
+                            failures.add("node " + i + ": key " + key + " present but has no '"
+                                    + WorkloadDriver.VALUE_FIELD + "' field");
+                        } else if (!java.util.Arrays.equals(want, got)) {
+                            failures.add("node " + i + ": key " + key + " wrong value — want "
+                                    + want.length + " bytes '" + shortHex(want) + "', got "
+                                    + got.length + " bytes '" + shortHex(got) + "'");
+                        }
+                    }
+                } else if (want != null) {
+                    failures.add("node " + i + ": key " + key + " absent, but the fold expects "
+                            + want.length + " bytes '" + shortHex(want) + "'");
+                }
+                if (failures.size() >= FAILURE_CAP) {
+                    break outer;
+                }
+            }
+        }
+
+        if (failures.isEmpty()) {
+            LOGGER.info("{} VERIFIED — ledger fold of {} keys byte-exact on all {} nodes; {} resolved writes, "
+                            + "{} retries, {} abandoned, {} impossible values; leader applied index {}",
+                    scenario, expected.size(), nodes, ledger.resolvedWrites(), ledger.retries(),
+                    ledger.abandoned(), ledger.rawViolations(), appliedIndex);
+            return;
+        }
+
+        final String dump = dump(scenario, options, report, ledger, failures);
+        try {
+            Files.createDirectories(dumpDir);
+        } catch (IOException e) {
+            LOGGER.warn("{}: could not create dump dir {}: {}", scenario, dumpDir, e);
+        }
+        Path dumpPath = dumpDir.resolve("chaos-dump-" + scenario + ".txt");
+        try {
+            Files.writeString(dumpPath, dump, StandardCharsets.UTF_8);
+        } catch (IOException e) {
+            LOGGER.warn("{}: could not write failure dump {}: {}", scenario, dumpPath, e);
+            dumpPath = Path.of("(write failed: " + e.getMessage() + ")");
+        }
+        LOGGER.warn("{} FAILED the §5 bars — {} local-view mismatch(es) (first {} shown); "
+                        + "abandoned={}, rawViolations={}; dump: {}",
+                scenario, failures.size(), Math.min(failures.size(), FAILURE_CAP),
+                ledger.abandoned(), ledger.rawViolations(), dumpPath);
+        final String head = String.join("\n", failures.subList(0, Math.min(5, failures.size())));
+        throw new AssertionError(scenario + " verification failed (" + failures.size()
+                + " mismatch(es); first 5:\n" + head + "\nfull dump: " + dumpPath);
+    }
+
+    private String dump(String scenario, DriverOptions options, WorkloadDriver.RunReport report,
+                        DurabilityLedger ledger, List<String> failures) {
+        final StringBuilder sb = new StringBuilder(4096);
+        sb.append("STRESS-CHAOS failure dump — scenario ").append(scenario)
+                .append(" @ ").append(Instant.now()).append('\n');
+        sb.append("--- options ---\n").append(options).append('\n');
+        if (report != null) {
+            sb.append("--- report ---\n").append(report).append('\n');
+        }
+        sb.append("--- ledger ---\n")
+                .append("resolvedWrites=").append(ledger.resolvedWrites())
+                .append(" retries=").append(ledger.retries())
+                .append(" abandoned=").append(ledger.abandoned())
+                .append(" rawViolations=").append(ledger.rawViolations())
+                .append(" distinctKeys=").append(ledger.distinctKeys())
+                .append('\n');
+        if (!ledger.violationSamples().isEmpty()) {
+            sb.append("impossible-value samples (bounded):\n");
+            ledger.violationSamples().forEach(s -> sb.append("  ").append(s).append('\n'));
+        }
+        if (!ledger.abandonedSamples().isEmpty()) {
+            sb.append("abandoned-write samples (bounded):\n");
+            ledger.abandonedSamples().forEach(s -> sb.append("  ").append(s).append('\n'));
+        }
+        sb.append("--- local-view mismatches (bounded to ").append(Math.min(failures.size(), FAILURE_CAP))
+                .append(" of ").append(failures.size()).append(") ---\n");
+        failures.stream().limit(FAILURE_CAP).forEach(s -> sb.append("  ").append(s).append('\n'));
+        return sb.toString();
+    }
+
+    private static String shortHex(byte[] bytes) {
+        final StringBuilder sb = new StringBuilder();
+        final int limit = Math.min(bytes.length, 16);
+        for (int i = 0; i < limit; i++) {
+            sb.append(String.format("%02x", bytes[i]));
+        }
+        if (bytes.length > limit) {
+            sb.append("...");
+        }
+        return sb.toString();
+    }
+}
