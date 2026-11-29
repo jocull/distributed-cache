@@ -57,7 +57,55 @@ public class Main {
         new Main().run(args);
     }
 
+    /**
+     * Optional diagnostic sampler: with {@code -Ddumpstacks=10}, a daemon thread logs every
+     * thread's stack (INFO-prefixed {@code [stack@...]} line) to the regular log at the given
+     * interval. Used to catch sub-second stalls on the node executor threads; off unless set.
+     */
+    private static void startStackSamplerIfRequested() {
+        final String interval = System.getProperty("dumpstacks");
+        if (interval == null) {
+            return;
+        }
+        final long ms;
+        try {
+            ms = Math.max(1, Long.parseLong(interval));
+        } catch (NumberFormatException e) {
+            LOGGER.warn("Invalid -Ddumpstacks={} (expected ms); sampler disabled", interval);
+            return;
+        }
+        final Thread sampler = new Thread(() -> {
+            final java.time.format.DateTimeFormatter fmt =
+                    java.time.format.DateTimeFormatter.ofPattern("HH:mm:ss.SSS");
+            while (!Thread.currentThread().isInterrupted()) {
+                final String stamp = java.time.LocalTime.now().format(fmt);
+                final StringBuilder sb = new StringBuilder("[stack@").append(stamp).append("]");
+                for (Map.Entry<Thread, StackTraceElement[]> e : Thread.getAllStackTraces().entrySet()) {
+                    final Thread t = e.getKey();
+                    if (t == Thread.currentThread()) {
+                        continue;
+                    }
+                    sb.append('\n').append("  ").append(t.getName()).append(' ').append(t.getState());
+                    for (StackTraceElement f : e.getValue()) {
+                        sb.append('\n').append("     at ").append(f);
+                    }
+                }
+                LOGGER.info(sb.toString());
+                try {
+                    Thread.sleep(ms);
+                } catch (InterruptedException ex) {
+                    Thread.currentThread().interrupt();
+                    return;
+                }
+            }
+        }, "stack-sampler");
+        sampler.setDaemon(true);
+        sampler.start();
+        LOGGER.info("Stack sampler started (interval {} ms)", ms);
+    }
+
     private void run(String... args) {
+        startStackSamplerIfRequested();
         try {
             final int nodeCount = nodeCountFrom(args);
             buildCluster(nodeCount);
