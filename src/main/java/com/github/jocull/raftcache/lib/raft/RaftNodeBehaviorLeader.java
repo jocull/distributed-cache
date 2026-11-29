@@ -110,7 +110,11 @@ class RaftNodeBehaviorLeader extends RaftNodeBehavior {
         return out.toByteArray();
     }
 
-    private CompletableFuture<?> heartbeatTimeout;
+    // Written from the node executor (the onHeartbeatTimeout null-erase, the reschedule below)
+    // and read from whatever thread drives appendEntries / closeInternal. Every use must
+    // capture the reference in a LOCAL before any check-then-deref: a concurrent null write
+    // can land between a field read and the use and would NPE (see the local-snapshot sites).
+    private volatile CompletableFuture<?> heartbeatTimeout;
 
     private final EventSubscriber entriesSubscriber;
 
@@ -144,8 +148,12 @@ class RaftNodeBehaviorLeader extends RaftNodeBehavior {
     @Override
     void closeInternal() {
         self.eventBus.unsubscribe(entriesSubscriber);
-        if (heartbeatTimeout != null) {
-            heartbeatTimeout.cancel(false);
+        // Snapshot the reference once: onHeartbeatTimeout's null-erase can race this close, and
+        // a second field read after a passing null check would NPE on null.cancel (the user's
+        // » NullPointer red at appendEntries:318 — same shared field, same defect).
+        final CompletableFuture<?> scheduledHeartbeat = heartbeatTimeout;
+        if (scheduledHeartbeat != null) {
+            scheduledHeartbeat.cancel(false);
             heartbeatTimeout = null;
         }
     }
@@ -315,9 +323,15 @@ class RaftNodeBehaviorLeader extends RaftNodeBehavior {
             return;
         }
 
-        // After appending, reset the next heartbeat
-        if (heartbeatTimeout != null && !heartbeatTimeout.isDone()) {
-            heartbeatTimeout.cancel(false);
+        // After appending, reset the next heartbeat. Snapshot the reference ONCE: a racing
+        // drive's onHeartbeatTimeout can null the field between a passing null check and the
+        // dereference, which NPEs (Captured 2026-11-28: NPE in cancel(boolean) on a null
+        // this.heartbeatTimeout, thrown into the test thread from test:318 — the second field
+        // read saw the concurrent null write). The captured local keeps the check and the cancel
+        // acting on one reference; a stale or null read now just skips the cancel.
+        final CompletableFuture<?> scheduledHeartbeat = heartbeatTimeout;
+        if (scheduledHeartbeat != null && !scheduledHeartbeat.isDone()) {
+            scheduledHeartbeat.cancel(false);
         }
 
         // What should the next timeout be anyway? Find the lowest common denominator.
