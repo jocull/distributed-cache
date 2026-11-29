@@ -80,6 +80,87 @@ public final class WireCodec {
     }
 
     /**
+     * Force one serialize + deserialize round-trip of every closed-set frame type (plus
+     * the raw {@code KeyDataOutput} payload), purely to pay the one-time cost of the
+     * protocol-buffers machinery: the generated message classes are lazily initialized,
+     * so the FIRST call that touches any of them pays for class loading and the
+     * descriptor-pool bootstrap — a few hundred ms on a cold JVM (incident 2026-11-29:
+     * the leader's first KeyData-bearing send stalled ~190 ms on the node executor
+     * thread, heartbeats halted, a healthy peer elected a new leader mid-replication
+     * and the in-flight client write failed with
+     * "Stepped down from leader before entry was committed").
+     *
+     * <p>Moves that cost to whichever thread runs it — {@code SocketChannelMiddleware}'s
+     * static initializer calls it on setup, before the first wire frame can be encoded —
+     * so no hot-path thread ever pays it. Idempotent (class-initialization is
+     * once-per-classloader): on a warm JVM it is a handful of trivial round-trips.
+     * A failure here is a codec regression (self-produced frames always round-trip), so
+     * it fails fast on setup rather than inheriting the cost mid-replication later.
+     */
+    public static void warmUp() {
+        try {
+            warmUpOrThrow();
+        } catch (com.google.protobuf.InvalidProtocolBufferException e) {
+            throw new IllegalStateException("WireCodec warm-up round-trip failed", e);
+        }
+    }
+
+    private static void warmUpOrThrow() throws com.google.protobuf.InvalidProtocolBufferException {
+        roundTrip(new Introduction("warm", new NodeAddress("loopback:1"), new TermIndex(0, 0L)));
+        roundTrip(new AnnounceClusterTopology(
+                List.of(new NodeIdentifier("warm", new NodeAddress("loopback:1")))));
+        roundTrip(new StateRequest());
+        roundTrip(new StateResponse(new Request(), "warm", new NodeAddress("loopback:1"),
+                NodeStates.LEADER, 1, new TermIndex(1, 1L), new TermIndex(1, 1L),
+                List.of(new NodeAddress("loopback:1"))));
+        roundTrip(new VoteRequest(1, "warm", new TermIndex(0, 0L)));
+        roundTrip(new VoteResponse(1, new TermIndex(1, 1L), true));
+        roundTrip(new PreVoteRequest(2, "warm", new TermIndex(0, 0L)));
+        roundTrip(new PreVoteResponse(2, true));
+        roundTrip(new AcknowledgeEntries(1, true, new TermIndex(1, 1L)));
+        // The replication frame is the hot path that paid the cold cost — exercise it with
+        // ALL five RaftLog entry variants so every nested type (KeyData* payloads, String,
+        // membership) is class-loaded, not just the one the cluster happens to send first.
+        roundTrip(new AppendEntries(1, new TermIndex(0, 0L), new TermIndex(1, 1L), List.of(
+                new AppendEntries.RaftLog(new TermIndex(1, 1L),
+                        new KeyDataInput("warm", Map.of("d", new byte[]{1}))),
+                new AppendEntries.RaftLog(new TermIndex(1, 2L),
+                        new KeyDataDeleteInput("warm")),
+                new AppendEntries.RaftLog(new TermIndex(1, 3L),
+                        new KeyDataExpireInput("warm", Duration.ofMillis(1))),
+                new AppendEntries.RaftLog(new TermIndex(1, 4L), "warm-string-entry"),
+                new AppendEntries.RaftLog(new TermIndex(1, 5L),
+                        clusterJoinSample()))));
+        roundTrip(new InstallSnapshot(1, "warm", 1L, 1, 0L, new byte[]{1, 2, 3}, true));
+        roundTrip(new InstallSnapshotResponse(1, 1L, 0L));
+        roundTrip(new Handshake(new NodeAddress("loopback:1"), new NodeAddress("loopback:2")));
+        roundTrip(new Acknowledgement());
+        roundTrip(new CachePutRequest(new KeyDataInput("warm", Map.of("d", new byte[]{1}))));
+        roundTrip(new CacheDeleteRequest(new KeyDataDeleteInput("warm")));
+        roundTrip(new CacheExpireRequest(new KeyDataExpireInput("warm", Duration.ofMillis(1))));
+        roundTrip(new CacheReadRequest("warm"));
+        roundTrip(new CacheWriteResponse(new Request(), CacheStatus.OK, new NodeAddress("loopback:1")));
+        roundTrip(new CacheReadResponse(new Request(), true,
+                new KeyDataOutput("warm", Map.of("d", new byte[]{1}), 1L)));
+        roundTrip(clusterJoinSample());
+        // The read payload is not a frame variant — it crosses as raw bytes (B §3.2),
+        // so round-trip it through its own pair.
+        decodeKeyDataOutput(serialize(new KeyDataOutput("warm", Map.of("d", new byte[]{1}), 1L)));
+    }
+
+    private static ClusterJoinRequest clusterJoinSample() {
+        ClusterJoinRequest request = new ClusterJoinRequest();
+        request.setNodeId("warm");
+        request.setNodeAddress(new NodeAddress("loopback:1"));
+        request.setOperation(ClusterOperation.JOIN);
+        return request;
+    }
+
+    private static void roundTrip(Object message) throws com.google.protobuf.InvalidProtocolBufferException {
+        deserialize(serialize(message));
+    }
+
+    /**
      * Encode one wire frame (one of the 21 frame types) to its protocol-buffers bytes.
      *
      * @param message a wire message — one of the closed set above, or one of the

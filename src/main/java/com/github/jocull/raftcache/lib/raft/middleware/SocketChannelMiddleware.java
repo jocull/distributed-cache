@@ -79,6 +79,19 @@ public class SocketChannelMiddleware implements ChannelMiddleware, AutoCloseable
     private volatile boolean closed = false;
 
     /**
+     * Pay the codec's one-time protocol-buffers class-initialization cost HERE, on the setup
+     * thread, before the first wire frame can be encoded (incident 2026-11-29): class
+     * loading + descriptor-pool bootstrap takes a few hundred ms, and if the first
+     * KeyData-bearing encode paid it on the node executor thread mid-send-pass, replication
+     * stalls long enough for a healthy peer to elect a new leader — failing the in-flight
+     * client write. Static init precedes every {@code serialize}, so no hot path ever
+     * inherits the cost. See {@link com.github.jocull.raftcache.lib.raft.messages.WireCodec#warmUp()}.
+     */
+    static {
+        com.github.jocull.raftcache.lib.raft.messages.WireCodec.warmUp();
+    }
+
+    /**
      * Bind an ephemeral port on {@code 127.0.0.1}. The bound address is the wire address this
      * middleware's node is reachable at; other nodes dial it with {@link #openChannel}.
      */

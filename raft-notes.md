@@ -216,3 +216,115 @@ https://web.stanford.edu/~ouster/cgi-bin/papers/OngaroPhD.pdf
    (c) both. **Addendum (post-dating this note):** (a) was chosen and shipped — Pre-Vote
    landed in this branch as commit `f35e60d` (user sign-off 2026-11-20, delivered with
    `RaftNodeBehaviorPreVoteTest`; recorded in `SCOPE.md`'s work-plan close-out).
+
+## Wire-codec cold start: in-flight write fails with "Stepped down from leader" (2026-11-29)
+
+### Symptom
+
+While repeatedly running the `Main.java` 3-node loopback smoke test, ~10 of 12 runs
+died during the first `PUT` with:
+
+```
+java.util.concurrent.CompletionException: java.lang.IllegalStateException:
+    Stepped down from leader before entry was committed
+```
+
+The failing client future was the *correct* liveness behavior of the in-flight write
+(a leader that steps down must not claim a write it never committed) — the defect was
+what made the healthy leader step down in the first place. On any given run the term-2
+winner was whichever peer was quickest, i.e. the stall was on the *original* leader.
+
+### Ruled out with evidence
+
+- **GC** — `-Xlog:gc*`: zero pauses in the stall window.
+- **Lock contention / executor starvation** — `jstack` polling (20 ms) and an in-JVM
+  stack sampler (15 ms, see Diagnostic below) caught the whole window; `raft-node-0`
+  was never `WAITING`, `TIMED_WAITING`, or `BLOCKED` in it.
+- **Socket write stall, DELAYED_EXECUTOR starvation, fault-injection paths,
+  `closeInternal`/`failUncommitted`** — none of them appear on the thread's stack in
+  any sample inside the window.
+
+### Root cause (decisive dynamic evidence)
+
+In a failure run with the in-JVM sampler at 15 ms, stall window
+`12:21:43.361 → 12:21:43.555` (~195 ms): in **every** sample of the window,
+`raft-node-0` is `RUNNABLE` inside JVM class loading, e.g. at `12:21:43.367`:
+
+```
+  raft-node-0 RUNNABLE
+     at java.base/java.lang.ClassLoader.defineClass1(Native Method)
+     ...
+     at com.github.jocull.raftcache.lib.raft.messages.proto.KeyDataInput.toBuilder(KeyDataInput.java:379)
+     at com.github.jocull.raftcache.lib.raft.messages.proto.KeyDataInput.newBuilder(KeyDataInput.java:371)
+     at com.github.jocull.raftcache.lib.raft.messages.WireCodec.toProto(WireCodec.java:270)
+     at com.github.jocull.raftcache.lib.raft.messages.WireCodec.toProto(WireCodec.java:305)
+     at com.github.jocull.raftcache.lib.raft.messages.WireCodec.toProto(WireCodec.java:406)
+     at com.github.jocull.raftcache.lib.raft.messages.WireCodec.serialize(WireCodec.java:120)
+     at ...SocketChannelMiddleware.writeFrame(...) / Connection.send(...)
+     at ...NodeConnectionOutboundImpl.sendAppendEntries(...)
+     at ...RaftNodeBehaviorLeader.appendEntries(...)
+```
+
+i.e. the thread was *working*, not blocked: the **first** wire encoding of any
+`KeyData*`-bearing message pays the one-time bootstrap of the protocol-buffers
+generated classes (class load + define + descriptor pooling) — here ~190 ms. Nothing
+had touched that class family before: the frames sent so far (Handshake,
+Acknowledgement, vote/pre-vote frames, heartbeats) belong to a different group of
+generated classes, so lazy init was still cold by the first PUT.
+
+The cost lands on the node's single executor thread, mid leader-send-pass:
+
+1. During the ~190 ms the leader's executor thread cannot send heartbeats or process
+   replies (one message per node, sequential executor).
+2. Peers' randomized election timeouts (150–300 ms) expire inside that window.
+3. A healthy peer wins term 2 and becomes leader.
+4. The stalled leader steps down on seeing the higher-term frames and fails its
+   still-in-flight append pass — the client's `CompletableFuture` is completed
+   exceptionally (`Stepped down from leader before entry was committed`). That is
+   the exception above.
+
+This is why it looked flaky yet reproduced reliably on a cold JVM: the one-time cost
+only exists the first time a class family is touched, and by construction it landed
+on the tightest window in the protocol — the first replicated write.
+
+### Fix
+
+Pay the one-time cost on the *setup* thread, before any wire frame can be encoded:
+
+- `WireCodec.warmUp()` (`lib/raft/messages/WireCodec.java`): one
+  serialize→deserialize round-trip of **every** closed-set frame type, and of the
+  `AppendEntries` frame carrying **all five** `RaftLog` entry variants
+  (KeyData PUT/DELETE/EXPIRE payloads, String entry, membership join), plus the raw
+  `KeyDataOutput` read-payload round-trip. A failure here is a codec regression
+  (self-produced frames always round-trip), so it fails fast on setup rather than
+  inheriting the cost mid-replication later. Idempotent — class init is
+  once-per-classloader; on a warm JVM this is a handful of trivial no-ops.
+- `SocketChannelMiddleware`'s static initializer
+  (`lib/raft/middleware/SocketChannelMiddleware.java`) calls `WireCodec.warmUp()`, so
+  the cost is paid on the thread that constructs the first middleware — the setup
+  thread — strictly before the first live `serialize` can happen.
+
+No protocol, state-machine, or scheduling change: the Raft behavior was already
+correct (this was the "don't pay one-time initialization on a liveness-critical
+thread" problem, not a Raft bug).
+
+### Verification
+
+30/30 clean verification runs (no samplers, plain `Main`), all exit 0 with zero
+`Stepped down` / zero ERROR lines in the logs, each covering cluster-up →
+PUT → EXPIRE(still served) → EXPIRE(absent) → DELETE(absent) → clean teardown:
+
+- N=3: 15/15 (`/tmp/opencode/verify_3_*.log`)
+- N=1: 5/5, N=2: 5/5, N=5: 5/5 (`/tmp/opencode/verify_{1,2,5}_*.log`)
+
+Before the fix the same N=3 loop failed ~10 of 12 runs (see `run1.log`, `run5.log`,
+`run16.log` in `/tmp/opencode`).
+
+### Diagnostic kept in the tree
+
+`Main.startStackSamplerIfRequested()` (`Main.java`): opt-in via
+`-Ddumpstacks=<ms>`; a daemon thread logs all thread stacks at that interval to the
+regular log. Off by default, zero effect in ordinary runs. It is what caught this
+bug: external `jstack` at a 20 ms poll missed the ~190 ms window (attach overhead),
+while the in-JVM sampler at 15 ms caught every sample of it. Kept for future
+sub-second stall investigations.
