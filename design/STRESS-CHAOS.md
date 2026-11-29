@@ -1,8 +1,62 @@
 # Stress & chaos engineering — automated reliability harness
 
-Status: **✅ SIGNED OFF (2026-11-29) — approved for implementation** (user sign-off recorded,
-subject to the suite conditions in `SCOPE.md`'s Next-up track; no code landed yet). Companion to
-`REMOTE-CLIENT-D-PROCESS-BOUNDARY.md` (the two share the workload driver).
+Status: **✅ SIGNED OFF (2026-11-29) — stage 1 LANDED 2026-11-29** (commits `0dc44ba` →
+`ec2f68d` → `b2f120f`: S0 green as specced, full suite **502 tests / 0 failed / 1 skip**, wall
+03:16). Stages 2–4 continue per §9; the parallel D-track is still at its first stage.
+Companion to `REMOTE-CLIENT-D-PROCESS-BOUNDARY.md` (the two share the workload driver).
+
+## Quick read (TLDR) — what it is, what's live, how to run it
+
+**One paragraph.** It stands up a production-shaped 3-node Raft cache **over real sockets**,
+drives it with a concurrent mixed workload (put / get / delete / expire over 4096 keys, 4
+writer threads, values derived deterministically as `key ‖ seq ‖ seed`), and verifies
+byte-exactly against a per-operation journal: every byte the clients wrote is journaled, and the
+expected value of each key is re-derived from that journal after quiesce and compared against
+**every live node across the entire key space** (no sampling). It proves **Raft-level
+durability** — an ACKed op survives failover — not disk durability (the state machine is
+in-memory; the durable-store work is user-deferred).
+
+**What is live today (stage 1):** scenario **S0** — the *healthy cluster* baseline (§6): a 30 s
+mixed load, then verify. The hard bars (§5) all fail the test if violated:
+
+1. **zero abandoned writes** (the soundness premise of the fold);
+2. **zero impossible values** — every readback/GET only ever returned a value this run put;
+3. **at-most-one-leader-per-term** — the split-brain net;
+4. **convergence** — every node applied to the leader's applied index;
+5. **the 100 % byte-exact fold** — per-key last-wins journal fold == every node's local view,
+   entire key space.
+
+Plus a **soft SLO** (p99 write-ACK ≤ 250 ms), which is *reported, never gated* (`SCOPE.md` #4).
+**S1–S6** (leader kill, non-leader kill under burst, seals incl. the split-brain headline,
+quorum-loss, churn soak) are specced in §6 and land in stages 2–4. **S7** (slow leader) is
+deferred by the user.
+
+**How to run it today** (Java 17+, dependencies already in the local repo):
+
+```
+mvn -o -B test -Dtest=com.github.jocull.raftcache.lib.cache.StressScenarioS0Test
+    # S0 alone — wall ~45 s (31 s is the test: 30 s workload + bring-up/quiesce/verification)
+
+mvn -o -B test
+    # full suite — ~3 min 20 s. This is the gate for any landing; S0 runs inside it.
+```
+
+**Knobs today:** none — the S0 test runs on `DriverOptions.defaults()` (30 s duration,
+300 ops/s steady, mix 6:2:1:1, 4096 keys, 4 writer threads, 3 write attempts, no burst,
+2 s per-request timeout). The future knobs already have their grammar in
+`DriverOptions.fromFlags` (`--duration` required, `--rate`, `--mix put:get:delete:expire`,
+`--seed`, `--keyspace`, `--threads`, `--attempts`, `--burst <percent>`, `--timeout`) — the one
+parser shared with the upcoming `ClientMain bench`; suite-side switches such as `-Dstress.repeat`
+for S6's churn round count land with stages 2–4 (R = 3, or R = 1 on slower runners).
+
+**When it fails:** the assertion names the bar and shows samples, and the harness writes
+`target/chaos-dump-<scenario>.txt` (today: `chaos-dump-S0.txt`) with the per-node
+term/index/role tail, the violating key's full ledger tail, the op histogram by outcome, and the
+node-view diff. A flake that cannot be read in 30 seconds is a harness bug, not a flake.
+
+**What it does not do:** no throughput benchmarking (modest load on purpose — this is
+correctness-under-chaos), no SLO gating, no disk-durability claims, and no free-running random
+chaos (scenarios are seeded, deterministic scripts).
 
 ## 1. What this proves — and what it honestly does not
 
