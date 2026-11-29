@@ -357,6 +357,35 @@ class RaftLogs {
     }
 
     /**
+     * Fail every uncommitted log with the given cause, removing nothing and moving no pointer.
+     *
+     * <p>The third client-completion path for client futures ({@link #notifyCommitted} completes
+     * them normally, {@link #rollback} cancels them): a leader that exits <em>without</em> a
+     * rollback (the leader-to-follower step-down for a higher-term vote,
+     * {@code RaftNodeImpl.convertToFollowerForVote}, omits the rollback on purpose per
+     * §5.4.1) would otherwise strand them — the records stay in the log awaiting a commit this
+     * node will no longer make, and no other node can commit them (an uncommitted entry is not
+     * at quorum, so the new leader has no copy to propose). The client's only sensible
+     * outcome is a fast, typed failure it can retry against whoever wins.
+     *
+     * <p>Same "beyond the committed point" predicate as {@link #rollback()}, and the apply-to-ack
+     * window (already committed, not yet notified) is left alone: those futures still complete
+     * through the normal path. Idempotent with both of those — a {@link CompletableFuture}
+     * completes exactly once, so whichever of fail/commit/rollback lands first wins.
+     */
+    public synchronized void failUncommitted(Throwable reason) {
+        for (CompletableRaftLog<?> log : logs) {
+            if (log == startSeed) {
+                // Position marker, never client content — the same exemption as rollback().
+                continue;
+            }
+            if (log.getTermIndex().compareTo(committedTermIndex) > 0) {
+                log.fail(reason);
+            }
+        }
+    }
+
+    /**
      * Move the commit index forward and return the newly-committed logs.
      *
      * <p>This deliberately does <em>not</em> acknowledge waiting clients: the caller must
@@ -449,6 +478,12 @@ class RaftLogs {
 
         public void commit() {
             future.completeAsync(() -> this, ForkJoinPool.commonPool());
+        }
+
+        public void fail(Throwable reason) {
+            // If the future already completed (committed, or rollback-cancelled) this is a
+            // no-op: a CompletableFuture completes exactly once.
+            ForkJoinPool.commonPool().execute(() -> future.completeExceptionally(reason));
         }
     }
 }

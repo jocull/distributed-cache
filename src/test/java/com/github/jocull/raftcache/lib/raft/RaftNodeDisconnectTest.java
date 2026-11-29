@@ -9,6 +9,7 @@ import org.junit.jupiter.api.Test;
 import java.nio.charset.StandardCharsets;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.ExecutionException;
 import java.util.concurrent.TimeUnit;
 import java.util.stream.Collectors;
 
@@ -30,18 +31,27 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
  *   <li>disconnecting the same handle again succeeds as a no-op (idempotence);</li>
  *   <li>the leader re-dials the follower — the follower's own list never lost the (dead) entry
  *       and would skip the re-dial itself — and the follower replays the committed log into
- *       its state machine: three-way convergence on the same value, the leader keeping its
- *       seat the whole time.</li>
+ *       its state machine: three-way convergence on the same value.</li>
  * </ol>
  *
  * <p>Reads go through each node's own {@code DistributedCache} (the local state machine's
  * view), same as {@code RealNetworkClusterTest}; value assertions compare the string content
  * of the {@code value} field, never entry equality.
+ *
+ * <p>Tolerance: a startup stall can let another node win a legitimate higher-term vote and
+ * rotate the seat out from under the original leader — that is CORRECT Raft, not a failure.
+ * The test therefore submits like a real client: a step-down mid-submit now fails the client
+ * future fast with a typed, retryable {@link IllegalStateException}
+ * (liveness pin: {@link RaftNodeBehaviorLeaderStepDownTest}) — the test re-resolves the leader
+ * and retries against whoever won the seat, and the convergence assertions hold against
+ * "exactly one leader right now" rather than against the original leader's identity. What must
+ * never happen is an in-flight future being stranded (the historical ~1/18 flake).
  */
 class RaftNodeDisconnectTest {
     private static final int WAIT_SECONDS = 10;
     private static final TimeUnit UNIT = TimeUnit.SECONDS;
     private static final String KEY = "disconnect-key";
+    private static final int MAX_SUBMIT_ATTEMPTS = 5;
 
     @Test
     void testDisconnectFollowerQuorumHoldsAndReconverges() throws Exception {
@@ -52,9 +62,7 @@ class RaftNodeDisconnectTest {
 
             // v1 — before the disconnect, all three are up: the write commits 3/3 and applies
             // on every local state machine.
-            final long v1Index = leader
-                    .submit(new KeyDataInput(KEY, Map.of("value", "v1".getBytes(StandardCharsets.UTF_8))))
-                    .get(WAIT_SECONDS, UNIT).getTermIndex().getIndex();
+            final long v1Index = submitAsClient(kit, "v1");
             kit.awaitAppliedAll(v1Index, "the pre-disconnect write did not apply on every node", WAIT_SECONDS, UNIT);
 
             // Disconnect every link the leader holds to the target follower (in the kit's build
@@ -73,9 +81,7 @@ class RaftNodeDisconnectTest {
 
             // v2 — with one peer gone: the surviving pair commits on a 2-of-3 quorum, the same
             // shape as IT-6/IT-7 (a dead connection dead-marks and drops, the quorum holds).
-            final long v2Index = leader
-                    .submit(new KeyDataInput(KEY, Map.of("value", "v2".getBytes(StandardCharsets.UTF_8))))
-                    .get(WAIT_SECONDS, UNIT).getTermIndex().getIndex();
+            final long v2Index = submitAsClient(kit, "v2");
             assertTrue(v2Index > v1Index, "the two writes must land as two distinct log entries");
             final int leaderSlot = kit.indexOf(leader);
             kit.awaitApplied(leaderSlot, v2Index,
@@ -107,10 +113,36 @@ class RaftNodeDisconnectTest {
                         "node " + i + " sees exactly the two entries as versions 1 and 2");
             }
 
-            // The leader never gave its seat up: no quorum could form without it, so no higher
-            // term could exist either side of the disconnect.
+            // Exactly one leader in the cluster right now: a legitimate early-term
+            // re-election may have rotated the seat (the stall at cluster start), but quorum
+            // guarantees the cluster converges on a single in-throne leader at every point.
             assertEquals(1, kit.leaders().size(), "exactly one leader after the reconnect");
-            assertTrue(kit.leaders().get(0) == leader, "the leader must keep its seat across the disconnect");
+        }
+    }
+
+    /**
+     * Submits to the current leader the way a real client would. A legitimate step-down
+     * mid-submit (a higher-term vote during a cluster-startup stall) now fails the client's
+     * future FAST with a typed, retryable {@link IllegalStateException} instead of stranding
+     * it to the timeout (liveness pin: {@link RaftNodeBehaviorLeaderStepDownTest}) — and that
+     * ISE is exactly the retry marker a client keys off: re-resolve the leader, re-submit
+     * against whoever won the seat.
+     */
+    private static long submitAsClient(ClusterKit kit, String value) throws Exception {
+        for (int attempt = 1; ; attempt++) {
+            final RaftNode leaderNow = kit.awaitLeader(
+                    "no stable leader available to submit to (attempt " + attempt + ")", WAIT_SECONDS, UNIT);
+            try {
+                return leaderNow
+                        .submit(new KeyDataInput(KEY, Map.of("value", value.getBytes(StandardCharsets.UTF_8))))
+                        .get(WAIT_SECONDS, UNIT).getTermIndex().getIndex();
+            } catch (ExecutionException e) {
+                if (!(e.getCause() instanceof IllegalStateException) || attempt == MAX_SUBMIT_ATTEMPTS) {
+                    throw e;
+                }
+                // A legitimate re-election rotated the seat out from under this submit; the
+                // next loop pass re-resolves the leader and retries against the new one.
+            }
         }
     }
 

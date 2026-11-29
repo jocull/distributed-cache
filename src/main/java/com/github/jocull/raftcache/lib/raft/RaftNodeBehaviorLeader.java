@@ -156,6 +156,14 @@ class RaftNodeBehaviorLeader extends RaftNodeBehavior {
             scheduledHeartbeat.cancel(false);
             heartbeatTimeout = null;
         }
+        // Liveness: fail the client futures still waiting on entries this node will no longer
+        // commit. The rollback paths (convertToFollower, convertToFollowerForNewLeader) already
+        // settle them via cancel, but the step-down for a higher-term vote (RaftNodeImpl
+        // L331) closes WITHOUT rolling back -- leaving every pending submit neither committed
+        // nor cancelled, a hang for the client. A typed IllegalStateException is the same
+        // family RaftNode#submit already refuses with when the node is not the leader, which
+        // is the marker a client's retry loop keys on. Idempotent: a future completes once.
+        self.logs.failUncommitted(new IllegalStateException("Stepped down from leader before entry was committed"));
     }
 
     private AppendEntries.RaftLog transformLog(RaftLog<?> r) {

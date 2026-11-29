@@ -70,6 +70,21 @@ public interface RaftNode {
 
     CompletableFuture<List<StateResponse>> getClusterNodeStates();
 
+    /**
+     * Appends {@code entry} to the log as a commit-awaiting client record and returns a
+     * future that completes with the written {@link RaftLog} once the entry is committed.
+     *
+     * <p>Typed, RETRYABLE failure surfaces — the caller may simply retry, re-resolving the
+     * leader each time (the same contract the wire verbs surface as {@code NOT_LEADER}):
+     * <ul>
+     *   <li>{@link IllegalStateException} when this node is not the leader at submit time;</li>
+     *   <li>{@link java.util.concurrent.CancellationException} when the entry is rolled
+     *       back before committing (a higher term takes the seat and discards it);</li>
+     *   <li>{@link IllegalStateException} when the node steps down from leader (e.g. a
+     *       higher-term vote request) before the entry commits — the client never hangs
+     *       on a commit the node will no longer make.</li>
+     * </ul>
+     */
     <T> CompletableFuture<RaftLog<T>> submit(T entry);
 
     /**
