@@ -44,6 +44,74 @@ to done (with commit refs), and the Test-evidence section gains the per-item run
 | 3 Pre-Vote | ✅ done — commit `f35e60d`, 242 tests green |
 | 4 Snapshots | ✅ done (2026-11-23) — investigated 2026-11-21 (`SNAPSHOTS.md`), then every stage implemented: `47d9f9f` → `e9102f1` → `d658475` → `3fd7e6c`/`9f0a705` → `35f4ec0` → `stage 6(b)` (stages 1–6(b)); suite at close: 320 green |
 
+## Next-up track (2026-11-29) — stress & chaos harness + client process boundary
+
+User direction (2026-11-29): *"I want to stress test the current cluster. I want to see a
+collection of servers that run and wait for connections; I want a stress testing app that
+will interact with the servers and write data. I want to ensure the data is durable, and
+that it's available in the servers at the time of use. This should be able to test the
+reliability of Raft by doing chaos engineering — taking servers offline, stopping the server
+from using the network, shaping the load, and so on. The servers need to be spun up in some
+automated fashion. I also want us to make a TODO document for the client side, and then we
+can start working on it."*
+
+Deliverables this step are **spec-first** (project convention: sign-off before
+implementation), both written against the committed code cited in-tree:
+
+| # | Deliverable | Doc | Status |
+|---|---|---|---|
+| 1 | **Client process-boundary spec** (Option B confirmed): D1 fixed-port `SocketChannelMiddleware(String,int)` ctor (exact code + contract), D2 flag grammar, D3 `NodeMain` object graph (cites `Main` phases 1–4 + `awaitLeader` + shutdown), D4 `ClientMain` flag/verb/exit-code table against the verified `RemoteCacheClient` API, shared main-scope `WorkloadDriver` (§2.5), offline launch / run commands (verified classpath, six-jar closure), 4-stage acceptance plan with concrete test names, deferrals + risks | `design/REMOTE-CLIENT-D-PROCESS-BOUNDARY.md` | ✅ **SIGNED OFF 2026-11-29** — approved for implementation (no code landed yet; work order below) |
+| 2 | **Stress/chaos test spec** — generalized `ClusterKit` → `StressCluster`; concurrent `WorkloadDriver` (deterministic values, seeded, phase-shaped load); `DurabilityLedger` + verification layer (durability of ACKed ops, no impossible values, read-after-write, convergence, one-leader-per-term, quorum discipline); scenarios S0–S6 (S7 slow-leader **deferred per user — horizon with H**, H = disk durability **blocked on Follow-up #2**); driver `WorkloadDriver`/`DriverOptions` in **main scope** (shared with `ClientMain bench`, one parser); SLO table; in-suite automation under `mvn -o -B test` (~3–4 min budget) with seed-reproducible chaos | `design/STRESS-CHAOS.md` | ✅ **SIGNED OFF 2026-11-29** — approved for implementation per the suite conditions in decision #4 (no code landed yet; work order below) |
+
+Invariants this track preserves: **Phase 5/6 remain untouched roadmap items**; **Follow-up #2
+(durable store) stays user-deferred** — the harness asserts *Raft-committed* durability only
+(explicitly, in both docs); the `finish` branch continues to **not be pushed**.
+
+**Responses (2026-11-29, on the four open decisions):**
+
+| # | Decision | Response |
+|---|---|---|
+| 1 | A vs B (client entry points) | ✅ **B confirmed** (2026-11-29): `NodeMain` + `ClientMain`, real OS processes, fixed known ports — spec deepened to buildable level in `design/REMOTE-CLIENT-D-PROCESS-BOUNDARY.md` and **signed off 2026-11-29**; **not a prerequisite for harness stage 1** (in-JVM) |
+| 2 | Node count | ✅ **3 default**, per user; 5 (one-line `StressCluster(5)`) only when a named scenario needs the regime 3 can't reach — specifically the "minority live but quorum-less" case (≥ 2 live nodes together without commit), only reachable at N ≥ 5 |
+| 3 | Slow-node socket latency knob (S7, the track's one `src/main` item) | ❌ **deferred** — per user, "leave it out for now"; S7 moves to horizon alongside H; flaky/slow property stays pinned at object level by the existing tests |
+| 4 | Stress scenarios in the default `mvn -o -B test` suite | ✅ **in default suite, conditional** — per user: only while (a) no substantial wall-time growth (stages 1–4 budget ≤ ~3–4 min stage-1 gate ≤ +1 min; `-Dstress.repeat` is the escape valve) and (b) the bar is "catches errors" sufficiency (correctness assertions hard-fail the suite — any durability/no-impossible-value/convergence/one-leader-per-term violation is a failure, with the structured dump; SLOs are reported, not gating) |
+
+**Work order (for the implementing agent, 2026-11-29):**
+
+1. **Read in this order:** `README` → `design/REMOTE-CLIENT-D-PROCESS-BOUNDARY.md` (buildable
+   depth; line-cited in-tree references to `Main`, `SocketChannelMiddleware`,
+   `RemoteCacheClient`, `DistributedCache`, `ClusterKit`) → `design/STRESS-CHAOS.md`
+   (§4 workload model is the canonical mix/retry/ledger policy). Follow the line citations
+   rather than re-deriving APIs; the two docs are cross-checked for parity (driver scope,
+   §4 mix `6:2:1:1`, retry/ledger policy).
+2. **First landing (parallel, both signed off):**
+   - **D stage 1** (D spec §4, stage 1): new `SocketChannelMiddleware(String host, int port)`
+     ctor per §2 D1 (existing two ctors byte-identical) + **`SocketChannelMiddlewareFixedPortTest`**
+     (port block `127.0.0.1:41811`/`41812`; conflict → `IllegalStateException` naming
+     `:41811`; close-and-rebind; plus port 0 / −1 / 70000 → `IllegalArgumentException` added to
+     `SocketChannelMiddlewareConstructionTest`). Zero diff to existing ctors/tests.
+   - **Harness stage 1** (STRESS-CHAOS §9, stage 1): `StressCluster` (generalized
+     `ClusterKit`); the **main-scope** `WorkloadDriver` + `DriverOptions` in the
+     `lib/client` package (D spec §2.5 — the one parser shared by `ClientMain bench` and the
+     harness); `DurabilityLedger` + verifier; scenario **S0**: 30 s mixed workload,
+     100% byte-exact fold, convergence, read-after-write.
+3. **Gate for every landing:** `mvn -o -B test` green (Maven **offline** — always `-o -B`);
+   existing suite untouched (B4 acceptance, flaky/slow-node property); stage-1 suite growth
+   ≤ **+1 min**; correctness assertions **hard-fail** the suite with a structured dump;
+   SLOs **reported, never gating** (decision #4).
+4. **Then, sequentially:** D stages 2 → 3 → 4 (D spec §4: `NodeMain` acceptance on
+   `127.0.0.1:42901–42903`; `ClientMain` on `127.0.0.1:42941` with the §5.3 exit-code
+   table; `bin/demo3nodes.sh` per §5.4) and harness stages 2 → 4 (STRESS-CHAOS §9:
+   S1/S2 leader-kill family, S3/S4/S5 seal family, S6 churn soak + SLO report printout).
+   The out-of-process chaos matrix (NodeMain × 3 + `ClientMain bench`) runs only after
+   D stages 1–3 have landed (STRESS-CHAOS §9, final paragraph).
+5. **Standing constraints:** test ports restricted to recorded loopback blocks 41xxx/42xxx
+   (no port scanning); demo base 9101 (disjoint by construction); "durability" means
+   **Raft-committed only** — disk durability is horizon H, blocked on user-deferred
+   Follow-up #2; S7 slow-leader **deferred**; Phase 5/6 remain unstarted roadmap items;
+   do **not** push the `finish` branch; `-Dstress.repeat` is the only wall-budget escape
+   valve (its meaning: repeat the last soak cycle).
+
 ## Phase status
 
 ### Phase 1 — Basic Raft protocol — ✅ done (with flagged deviations)

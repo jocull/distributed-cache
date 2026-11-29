@@ -151,8 +151,10 @@ These are **decisions, not code** — flag them, do not silently decide them in 
 
 ## 6. Links
 
-- **B — CHOSEN design (the spec to implement)** — `design/REMOTE-CLIENT-B-CLIENT-RPC.md`
+- **B — CHOSEN design (implemented)** — `design/REMOTE-CLIENT-B-CLIENT-RPC.md`
 - **A — REJECTED (archived record of the choice)** — `design/REMOTE-CLIENT-A-EMBEDDED-SHIM.md`
-- **C — DEFERRED (forward vs redirect, undecided)** — `design/REMOTE-CLIENT-C-LEADER-FORWARDING.md`
+- **C — DECIDED — implemented** (variant 2, redirect/fast-path; variant 1 deferred) — `design/REMOTE-CLIENT-C-LEADER-FORWARDING.md`
+- **D — process boundary & operational entry points (`NodeMain` / `ClientMain`) — ✅ SIGNED OFF 2026-11-29, implementation pending (see the work order in `SCOPE.md`) — `design/REMOTE-CLIENT-D-PROCESS-BOUNDARY.md`**
+- **Stress & chaos harness for the client track — ✅ SIGNED OFF 2026-11-29, implementation pending (shares the D-track `WorkloadDriver`)** — `design/STRESS-CHAOS.md`
 - Existing design context — `SCOPE.md` (status/decisions), `NETWORKING.md` (wire + transport),
   `SNAPSHOTS.md` (snapshot/compaction, addenda-only), `README.md`.

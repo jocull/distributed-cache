@@ -1,0 +1,213 @@
+# Stress & chaos engineering — automated reliability harness
+
+Status: **✅ SIGNED OFF (2026-11-29) — approved for implementation** (user sign-off recorded,
+subject to the suite conditions in `SCOPE.md`'s Next-up track; no code landed yet). Companion to
+`REMOTE-CLIENT-D-PROCESS-BOUNDARY.md` (the two share the workload driver).
+
+## 1. What this proves — and what it honestly does not
+
+The harness stands up a production-shaped multi-node cluster **over real sockets**, drives
+concurrent client load that writes (and reads, deletes, expires), inflicts chaos (kill a
+node, isolate a node's network, shape the load), and asserts cluster properties. The
+properties are named precisely so nobody overclaims:
+
+| Property | Claim this harness makes |
+|---|---|
+| **Durability (Raft-level)** | A verb the cluster **ACKed** (its future completed successfully) is readable with its value after the leader dies, a failover occurs, and partitions heal. *This is committed-entry durability over the in-memory state machine.* Disk durability is **out of scope**: Follow-up #2 (spill to a durable store) is user-deferred, and there is no disk sink to test (recorded, STRESS-CHAOS §5 stage H) |
+| **Safety** | No key ever holds a value that was never part of its operation history (no torn/impossible values); **at most one leader per term** survives every scenario — including every restore (`assertAtMostOneLeaderPerTerm`, already in `ClusterKit`) |
+| **Quorum discipline** | While a minority is isolated (quorum unreachable), the cluster **stops ACKing** new verbs; verbs fail with a timeout and those failures are counted, never silently lost-into-a-wrong-value |
+| **Liveness** | While a quorum is reachable, the cluster keeps committing under load and under single-node faults; a killed/sealed non-leader does not stop writes |
+| **Convergence** | After any fault is removed and the cluster quiesces, every live node's local view of the keyspace is identical |
+
+**What it does not prove** (recorded, not forgotten): multi-host / real hardware-network
+faults (faults are in-JVM socket-level, same mechanism `SocketChannelMiddleware.interrupt`
+provides production); true OS-level `kill -9` of a node JVM (harness `hardStop` is a harness
+teardown — unclean-death simulation is a stage-H candidate); client-process crashes (the
+clients live in the harness JVM; the out-of-process variant exists as `ClientMain bench`
+once D lands).
+
+## 2. Inventory — the tree already has 80% of the chaos kit
+
+Everything below is **committed code**, cited by path; the harness is mostly composition:
+
+- **`src/test/java/com/github/jocull/raftcache/lib/cache/ClusterKit.java`** — the reference
+  harness: 3 nodes over real sockets, each with its own `SocketChannelMiddleware`,
+  `InMemoryTopologyDiscovery`, `RaftManager`, `RaftNode`, `PartitionMap`, `DistributedCache`.
+  Chaos + observation API: `interrupt(i)` / `restore(i)` (partition), **`hardStop(i)` /
+  `restart(i)`** (kill / re-join), `awaitLeader`, `awaitNewLeader`, `awaitSingleLeader`,
+  `awaitApplied(i, idx)`, `awaitAppliedAll(idx)`, `localViewOf(i, key)` / `localHas(i, key)`
+  (per-node views for convergence checks), `assertAtMostOneLeaderPerTerm()` (safety net),
+  plus a `ClusterKit(MutableClock)` constructor for deterministic TTL.
+- **`SocketChannelMiddleware.interrupt(addr)` / `restore(addr)` / `isInterrupted(addr)`**
+  (main scope) — *network seal*: the node's outbound sends drop at the door and its inbound
+  deliveries are discarded, checked on every hop, for every side. This is the production-
+  honest partition primitive; the harness uses it, not a fake.
+- **`PassThruMiddleware.setNodeLatency(addr, ms)` / packet-loss setter** (main scope) — the
+  in-repo slow/flaky-node precedent and its pinned tests
+  (`RaftNodeFlakySlowNodeTest`: slow follower catches up under a live quorum; slow leader
+  keeps the cluster live and safe). Note: these knobs live on the *in-memory* pass-thru
+  middleware; the socket middleware has seal/kill but **no latency knob** (§3, deferred
+  2026-11-29).
+- **`RemoteCacheClient`** (main scope) — the production client the driver will use: verbs
+  over real sockets, leader discovery via `StateRequest`, Redirect-hint recovery,
+  refused-set anti-loop (B §3.5), `DEFAULT_REQUEST_TIMEOUT = 10 s` (acceptance tests run a
+  2 s budget under kill/failover and pass), typed `NoLeaderException` / `TimeoutException`.
+- **`RemoteCacheClientAcceptanceTest`** (B4) — the single-verb-story precedent this
+  harness generalizes: full verb journey over sockets, leader-kill → new leader → leader
+  write still lands, restore → converge. The harness = the same claims under **concurrent
+  mixed workload**, in **more scenarios**, with an automated verification layer.
+- **Protobuf wire (Follow-up #11, done)** — all of the above already runs over the real
+  cross-language wire (envelopes 15–20), so the claims are not in-JVM-object artifacts.
+
+## 3. Gaps to build (all new; test-scope unless noted)
+
+| Piece | Scope | What it is |
+|---|---|---|
+| `StressCluster` | test | Generalization of `ClusterKit`: node count as a constructor parameter (default **3**; 5 available for scale runs). Same surface. Mechanical — the fixed `NODE_COUNT = 3` constant becomes a field; nothing else changes. Rationale for keeping 3 the default: quorum-2 makes *both* interesting regimes reachable (seal 1 → quorum intact, live-commit-under-partition; seal 2 → quorum lost, quorum-discipline), at the existing test-suite cost |
+| `WorkloadDriver` + `DriverOptions` | **main** (shared) | Concurrency + load-shaping engine, §4. Main scope by necessity — a main-scope `ClientMain bench` cannot reference a test-scope class — owned by D-track (D4, `REMOTE-CLIENT-D-PROCESS-BOUNDARY.md` §2.5); this harness (test scope) imports it. One implementation, one shared flag parser, no second implementation |
+| `DurabilityLedger` + `Verifier` | test | The operation journal + the end-of-scenario and continuous checks, §5 |
+| `ChaosDirector` | test | A scenario = an explicit, seeded, wall-clock script of cluster events (§6). Deterministic by construction; no free-running random chaos in the suite |
+| *(deferred, 2026-11-29)* slow-node knob on `SocketChannelMiddleware` | **main** | The `PassThruMiddleware` latency/loss profiles ported as a per-node, swappable, thread-safe profile on the socket middleware — the only candidate **behavioral** `src/main` addition in this track, same pattern as the existing `interrupt` set (checked on every hop, read from unrelated executor threads). Was scenario S7's enabler; **deferred by the user — S7 moves to the horizon. The only `src/main` artifact touching this track is the D-owned shared `WorkloadDriver`/`DriverOptions` (row above), which stage 1 delivers alongside its test-scope pieces** |
+
+## 4. Workload model (`WorkloadDriver`)
+
+- **Clients:** T writer threads (default T = 4), each owning **its own `RemoteCacheClient`**
+  (one client per thread by default — shared-instance thread safety is unaudited, see §7).
+  This models "a collection of stress apps hitting the servers", not one connection.
+- **Keyspace / values:** K = 4096 keys (configurable); values ≤ 256 B, **deterministically
+  derived**: `value(key, seq) = hex(key) ‖ seq ‖ seed`. Every byte a client writes exists in
+  its ledger, so verification is byte-exact against the journal — no sampling needed.
+- **Operation mix** (driven by a `SecureRandom(seed)` stream): `put` 60% / `get` 20% /
+  `delete` 10% / `expire` 10%. **TTLs are set ≥ run + 60 s** so expiration never flips a
+  key's expected state mid-scenario; the expiration *path* itself is pinned deterministically
+  by the existing TTL tests on the `ClusterKit(MutableClock)` variant. (Keeping expiry out of
+  the mixed workload is a deliberate determinism choice, recorded.)
+- **Load shaping** — phase machine per scenario:
+  1. **ramp** (≤ 20% of duration): linear rate 0 → target;
+  2. **steady**: target aggregate ops/s (modest by design — this is *correctness under
+     chaos*, not a throughput benchmark; default 200–500 ops/s over localhost 3-node,
+     tunable via `-Dstress.rate`);
+  3. **burst** (optional, ~10% of duration, scenarios that want it): 2× steady;
+  4. **quiesce**: drain in-flight, no new ops, verifier runs.
+  Chaos events are scheduled **on the phase timeline** (e.g. "at the start of burst"), not
+  at wall-clock timestamps — reproducible regardless of runner speed.
+- **Verb resolution policy (the rule that keeps the ledger honest):** the driver retries a
+  timed-out write (same key, fresh `seq`) up to `maxAttempts` (default 3) before giving up;
+  *quorum-loss windows are different* — the director pauses new ops and retries on those
+  windows are suppressed (a minority must be allowed to fail verbs, that is the assertion).
+  The ledger therefore records only **resolved** ops (ACKed) plus a bounded count of
+  abandoned ones, and the key's expected final state is exactly the last-wins fold of
+  resolved ops. This is a deliberate, *documented* harness policy (a cache write retried to
+  a fresh value is benign last-writer-wins), not a protocol claim — the protocol's actual
+  "timed-out-but-maybe-committed" semantics are exercised and counted, never hidden.
+
+## 5. Verification layer
+
+Continuous (throughout every scenario):
+
+1. **Read-after-write:** sampled `get` immediately after each ACKed `put/delete` returns the
+   just-ACKed state (leader applies before it ACKs — the property B4 pins, now under load);
+2. **No impossible values:** every value ever returned by any `get` equals a value in that
+   key's operation history (catches torn reads and split-brain stale answers at the moment
+   they happen, not just at the end).
+
+End-of-scenario (after quiesce, on the live leader, then cross-node):
+
+3. **Durability:** every ACKed op is reflected in the final fold (last-wins per key);
+4. **Convergence:** `localViewOf(i, key)` identical across all **live** nodes
+   (`awaitAppliedAll` first, then the view scan — a view mismatch where apply indexes match
+   is a real bug, reported with the diff);
+5. **At-most-one-leader-per-term:** `assertAtMostOneLeaderPerTerm()` after **every** scenario
+   (including ones that "passed" the others) — the split-brain net;
+6. **Quorum discipline (quorum-loss scenarios only):** during the sealed window, zero new
+   ACKs beyond the in-flight grace (≤ ops in flight at seal time) — counted and asserted.
+
+**Failure forensics:** on any assertion failure, the harness emits a structured dump
+(WARN log + `target/chaos-dump-<scenario>.txt`): per-node term/index/role tail, the
+violating key's full ledger tail, op histogram by outcome, and the node-view diff where
+applicable. A flake that cannot be read in 30 seconds is not a flake, it's a harness bug.
+
+## 6. Scenarios
+
+All on `StressCluster(N=3)` unless noted. `K` = node index; "leader" = the `awaitLeader`
+winner at scenario start. Pass = all applicable §5 assertions + SLO within budget (§8).
+
+| id | Setup | Chaos event (on phase timeline) | Headline assertion |
+|---|---|---|---|
+| **S0** | 3 nodes, steady 30 s, mixed workload | none | Baseline: all ops resolved, durability + convergence + RAW 100%; the suite's "healthy" invariant |
+| **S1** | steady | **kill the leader** mid-steady (B4, generalized) | new leader within budget; in-flight ops either ACK (correct value) or fail loudly — no silent loss; reads succeed immediately after; durability fold survives |
+| **S2** | ramp → **burst** | **kill a non-leader during the burst** | cluster keeps ACKing through the burst; after `restart(K)` + quiesce: convergence 100%, at-most-one-leader-per-term |
+| **S3** | steady | **seal a non-leader** `interrupt(K)` for a hold window, then `restore(K)` | quorum intact ⇒ commit continues (ACK rate ~steady); sealed node falls behind; on restore it catches up (convergence) — the Pre-Vote era property, over real sockets |
+| **S4** | steady | **seal the leader** | old leader loses quorum, its verbs fail or redirect and **never ACK a minority write**; new leader commits throughout; on `restore`: old leader steps down, cluster converges, **no torn value on any key** — this is the split-brain headline |
+| **S5** | steady | **seal two nodes** (quorum lost, 1 of 3) | zero new ACKs during the window (quorum discipline, graced); verbs fail and are counted; on restore: cluster re-live within budget, then an S1-style durability pass over the window boundary |
+| **S6** | soak | **churn loop** × R (default R = 3, `-Dstress.repeat`): kill a random node → wait → `restart` → hold steady → repeat, with an occasional burst overlaid | after *each* round: convergence + one-leader-per-term; across rounds: zero correctness violations; total wall ≤ budget. This is the "run it and watch it not break" scenario |
+| **S7 — deferred** (2026-11-29, user: "leave it out for now") *(would need the main-scope slow-node knob, §3)* | steady | **slow the leader** (socket latency knob, ~200–400 ms/hop floor) for a window, then reset | cluster stays live and safe while the leader is slow (the `RaftNodeFlakySlowNodeTest` claim, re-pinned over real sockets); convergence after reset. **Stays in the suite** by pinning at object level — no action needed |
+| **H** *(horizon — not built)* | — | unclean JVM death (no `close()`), restart | disk durability — **blocked on Follow-up #2** (durable store, user-deferred); listed here so the stage is visibly queued, not dropped |
+
+## 7. Decisions recorded during this spec
+
+- **3 nodes by default over 5:** the two regimes (commit-under-partition *and* quorum-lost)
+  are both reachable at N = 3 and every existing test + `ClusterKit` surface already assumes
+  it; N = 5 stays a one-line `StressCluster(5)` option — **confirmed as default by the user
+  2026-11-29**, to be used only for named scenarios that need a regime 3 cannot reach —
+  concretely "a minority of ≥ 2 live nodes together, still quorum-less" (commit-under-
+  partition *and* quorum-lost are both already reachable at 3: seal 1 / seal 2)
+- **In-JVM client threads over subprocess clients in the suite:** tighter assertions (shared
+  ledger, zero IPC), same socket path (clients dial real server sockets — subprocesses change
+  nothing about the protocol under test); the *out-of-process* variant still exists as the
+  human/soak path (`ClientMain bench` against `NodeMain` ×3) once D lands.
+- **Deterministic chaos, seeded RNG, wall-clock phases** (see §4): reproducible flakes are
+  the only kind of flake this suite accepts; `@Timeout(2× budget)` on every test so a hung
+  scenario fails CI instead of freezing it.
+- **`mvn -o -B test` stays the gate; scenarios run in the default suite** (consistent with
+  B4 already running multi-node socket tests in-suite), with the SLO budgets in §8 chosen
+  so the whole harness adds ≤ ~3–4 min of wall time. If a runner cannot hold that, S6
+  defaults to R = 1 there via the same `-Dstress.repeat` switch, not a profile split.
+
+## 8. SLOs (initial budgets — measure on the first green pass, then ratchet; correctness bars never ratchet)
+
+| Metric | Initial budget | Notes |
+|---|---|---|
+| p99 ACK latency, steady, S0 | ≤ 250 ms (localhost, 3 nodes, ≤ 500 ops/s) | soft — measured and reported; no SLO violation fails S0 |
+| New leader elected after kill (S1/S2) | ≤ 5 s | election-timeout scale; B4 already passes a 2 s *request* budget, so headroom is large |
+| Cluster live again after restore (S3/S5) | ≤ 10 s | includes catch-up to convergence |
+| Quorum-lost window: spurious ACKs (S5) | 0 (beyond in-flight grace) | hard |
+| Correctness (durability / no-impossible-value / convergence / one-leader-per-term) | 0 violations, **every** scenario | hard, never ratcheted |
+| Total harness wall (S0–S6 at defaults) | ≤ 3–4 min | soft; budget for `mvn -o -B test` hygiene |
+
+## 9. Staged plan (each stage lands green: `mvn -o -B test`)
+
+| Stage | Deliverable | Acceptance bar |
+|---|---|---|
+| 1 | `StressCluster` (generalized kit), `WorkloadDriver`, `DurabilityLedger` + verifier; **S0** | S0 green: 30 s mixed workload, all ops resolved, 100% byte-exact fold check, convergence; suite wall increase ≤ 1 min |
+| 2 | `ChaosDirector` wired to `hardStop`/`restart`; **S1 + S2** | leader-kill + non-leader-kill-under-burst pass all §5 assertions within SLOs; dump file produced on a deliberately-failing local run (forensics path exercised) |
+| 3 | seal family **S3 / S4 / S5** | all three green, incl. S4 no-torn-value and S5 zero-spurious-ACK; at-most-one-leader-per-term holds after every restore |
+| 4 | **S6** churn soak (`-Dstress.repeat`), SLO report printout, final suite hygiene | S6 green at R = 3 (R = 1 allowed under runner pressure); total harness ≤ 3–4 min; full suite green |
+| 5 | *(deferred, 2026-11-29)* S7 slow-leader over sockets (needs the deferred main-scope knob) | S7 green; existing flaky tests unchanged |
+| H | *(horizon)* unclean-death + disk durability | blocked on Follow-up #2 |
+
+Out-of-process matrix (NodeMain ×3 + `ClientMain bench` under the same chaos scripts) runs
+**as soon as D-track stages 1–3 have landed** — same scenarios, new transport boundary —
+and is deliberately not a stage of *this* track so neither depends on the other landing
+mid-flight.
+
+## 10. Risks / open questions
+
+- **Runner wall clock:** chaos tests are the slowest class in the suite. Mitigation is the
+  modest-rate decision (§4) + the phase-timeline chaos (§4) + the ≤ 3–4 min budget with the
+  R-knob escape valve; if a future scenario set breaches the budget, the fix is "drop the
+  rate", not "drop the assertion".
+- **`hardStop`/`restart` are harness teardown, not OS crash** — the unclean-death stage (H)
+  is the honest version and is queued behind the durable-store item, recorded, not implied.
+- **TTL under chaos** is excluded from the mixed workload by rule (§4); the one place it
+  interacts (expiration landing while a node is sealed) is exactly the non-determinism the
+  ledger's resolved-ops rule exists to avoid — keeping them out of scope is the feature.
+- **Log growth during S6 soak:** long runs cross the snapshot/compaction path (SNAPSHOTS.md)
+  — this is *intended* coverage (chaos interleaved with compaction is a hard real-world
+  combination); the verifier checks state (not raw log tails), so compaction is invisible to
+  the assertions, which is the point.
+- **`RemoteCacheClient` shared-instance thread safety** is unaudited; the per-thread-client
+  default (§4) sidesteps it. If an audit later blesses sharing, the driver keeps one client
+  per thread anyway (it matches the "many apps" model better).
+- **N = 5 scale runs** are one line away but add wall time; default stays 3 (§7) until a
+  scenario demonstrably needs 5.
