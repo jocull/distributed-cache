@@ -169,7 +169,9 @@ class NodeConnectionOutboundImpl implements NodeConnectionOutbound {
     /**
      * Closes the underlying channel side — see {@link ChannelMiddleware.ChannelSide#close()}.
      * Deliberately NOT on the four-line {@link NodeConnectionOutbound} interface: it is an
-     * implementation-level teardown used by the owning node, reached via a same-package cast.
+     * implementation-level teardown used by the owning node, reached via a same-package
+     * instanceof guard in {@code RaftNodeImpl#disconnectFromInternal} (not a cast: interface
+     * stubs without a channel must tear down cleanly, with no channel to close).
      */
     void close() {
         channel.close();

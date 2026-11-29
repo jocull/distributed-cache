@@ -291,10 +291,18 @@ class RaftNodeImpl implements RaftNode {
             activeConnections.removeIf(c -> c == connection);
         }
         LOGGER.debug("{} Disconnecting from {}", id, remote.getAddress());
-        try {
-            ((NodeConnectionOutboundImpl) connection).close();
-        } catch (Throwable t) {
-            LOGGER.warn("{} Tearing down the channel to {} failed", id, remote.getAddress(), t);
+        // close() is an implementation-level teardown kept deliberately off the four-line
+        // NodeConnectionOutbound interface (NodeConnectionOutboundImpl), so connections that
+        // are not real channels -- the test stubs injected into activeConnections to drive
+        // the send path -- have nothing to close and are skipped, not cast to a class they
+        // never were (that cast threw a ClassCastException, WARN-logged, for every stub
+        // when stopInternal walked the list).
+        if (connection instanceof NodeConnectionOutboundImpl impl) {
+            try {
+                impl.close();
+            } catch (Throwable t) {
+                LOGGER.warn("{} Tearing down the channel to {} failed", id, remote.getAddress(), t);
+            }
         }
     }
 
