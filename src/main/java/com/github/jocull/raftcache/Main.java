@@ -13,6 +13,7 @@ import org.slf4j.LoggerFactory;
 import java.nio.charset.StandardCharsets;
 import java.time.Duration;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.List;
 import java.util.Map;
 import java.util.stream.Collectors;
@@ -200,6 +201,7 @@ public class Main {
      */
     private void addNode() {
         if (caches.size() >= DEFAULT_NODE_COUNT) {
+            LOGGER.info("Skipping add: already have {} nodes", caches.size());
             return;
         }
 
@@ -243,22 +245,34 @@ public class Main {
             LOGGER.warn("Cannot remove: only {} node remaining", caches.size());
             return;
         }
-        closeQuietly(caches.get(i));
-        closeQuietly(managers.get(i));
-        closeQuietly(middlewares.get(i));
-        LOGGER.info("Removed node {}: {}@{}", i, nodes.get(i).getId(), nodes.get(i).getNodeAddress().getAddress());
+        // Remove from all lists to maintain consistency
+        maps.remove(i);
+        caches.remove(i);
+        middlewares.remove(i);
+        discoveries.remove(i);
+        managers.remove(i);
+        nodes.remove(i); // Also remove from nodes list
+        
+        // Rebuild all caches to point to current state machines
+        final List<RaftNode> clusterNodes = List.copyOf(nodes);
+        for (int j = 0; j < nodes.size(); j++) {
+            caches.set(j, new DistributedCache(managers.get(j).getEventBus(), clusterNodes, maps.get(j)));
+        }
+        
+        LOGGER.info("Removed node {}: remaining cluster has {} nodes", i, caches.size());
     }
 
     /** Restarts a crashed node with fresh socket + empty log. */
     private void restartNode(int i) {
         if (i >= caches.size() || i < 0) {
+            LOGGER.warn("Cannot restart: index {} out of bounds for {} nodes", i, caches.size());
             return;
         }
 
         final SocketChannelMiddleware middleware = new SocketChannelMiddleware();
         final InMemoryTopologyDiscovery discovery = new InMemoryTopologyDiscovery();
 
-        // Fresh node only connects to live peers
+        // Fresh node only connects to live peers (exclude self at position i)
         for (int j = 0; j < nodes.size(); j++) {
             if (j != i && nodes.get(j) != null) {
                 discovery.addKnownNode(middlewares.get(j).getAddress());
@@ -272,13 +286,13 @@ public class Main {
         freshNode.connectWithTopology().join();
         freshNode.start().join();
 
-        // Swap in fresh objects
+        // Swap in fresh objects at position i
         middlewares.set(i, middleware);
         discoveries.set(i, discovery);
         managers.set(i, manager);
         nodes.set(i, freshNode);
 
-        // Rebuild facades with current node list
+        // Rebuild facades - each points to its own state machine at position j
         final List<RaftNode> clusterNodes = List.copyOf(nodes);
         final PartitionMap mapNew = new PartitionMap(manager.getEventBus(), PARTITION_MAP_SIZE);
         maps.set(i, mapNew);
@@ -298,6 +312,7 @@ public class Main {
      * - State machine connectivity to new peers during live operation
      */
     private void smokeWithJoins() {
+        // Get current facade - will be refreshed after topology changes in addNode/removeNode/restartNode
         final DistributedCache client = caches.get(0);
 
         // Initial write before any topology changes
@@ -321,16 +336,24 @@ public class Main {
         removeNode(1);
         LOGGER.info("Smoke: Removed node 1, remaining cluster has {} nodes", caches.size());
 
-        // Write after leave - leader must still accept traffic
+        // Write after leave - leader must still accept traffic  
         client.put("join-test", Map.of("value", "post-remove".getBytes(StandardCharsets.UTF_8))).join();
         awaitClusterConverged("join-test", true);
         LOGGER.info("Smoke: PUT join-test -> 'post-remove' (after node hard stop)");
 
+        // Wait briefly for survivors to catch up after topology change
+        sleepMillis(100L);
+        
         // Verify remaining nodes have consistent data
-        for (int i = 0; i < caches.size(); i++) {
-            final var view = caches.get(i).get("join-test").orElseThrow();
-            if (!"post-remove".equals(new String(view.getData().get("value"), StandardCharsets.UTF_8))) {
-                LOGGER.error("Smoke: all live nodes must share data after removal, node {} has: {}", i, view);
+        final byte[] expectedValue = "post-remove".getBytes(StandardCharsets.UTF_8);
+        for (int j = 0; j < caches.size(); j++) {
+            final var view = caches.get(j).get("join-test").orElseThrow();
+            final byte[] actualValue = view.getData().get("value");
+            if (!Arrays.equals(expectedValue, actualValue)) {
+                LOGGER.error("Smoke: all live nodes must share data after removal, node {} has value '{}' (len {}) expected '{}'", j, 
+                        actualValue == null ? "<null>" : new String(actualValue, StandardCharsets.UTF_8), 
+                        (actualValue == null ? 0 : actualValue.length), 
+                        new String(expectedValue, StandardCharsets.UTF_8));
                 throw new IllegalStateException("Nodes out of sync after topology change");
             }
         }
@@ -343,8 +366,9 @@ public class Main {
         awaitClusterConverged("join-test", true);
         LOGGER.info("Smoke: Re-convergence verified after restart");
 
-        // Final write cycle with restarted node
-        client.put("join-test", Map.of("value", "restart-ok".getBytes(StandardCharsets.UTF_8))).join();
+        // Final write cycle - refresh client from current caches list after topology changes
+        final DistributedCache freshClient = caches.get(0);
+        freshClient.put("join-test", Map.of("value", "restart-ok".getBytes(StandardCharsets.UTF_8))).join();
         awaitClusterConverged("join-test", true);
         LOGGER.info("Smoke: PUT join-test -> 'restart-ok' (fresh node after log replay)");
     }

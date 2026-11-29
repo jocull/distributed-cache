@@ -338,11 +338,16 @@ class RealNetworkClusterTest {
             kit.localWrite(0, "remove-test", "updated-value");
             
             // Wait for convergence - poll until all nodes have seen the updated value
+            // After restart, node 2 needs time to replay from leader's log
             final long start = System.currentTimeMillis();
             while (System.currentTimeMillis() - start < WAIT_SECONDS * 1000L) {
-                final KeyDataOutput view = kit.localViewOf(2, "remove-test");
-                if ("updated-value".equals(new String(view.getData().get("value"), StandardCharsets.UTF_8))) {
-                    break;
+                try {
+                    final KeyDataOutput view = kit.localViewOf(2, "remove-test");
+                    if ("updated-value".equals(new String(view.getData().get("value"), StandardCharsets.UTF_8))) {
+                        break;
+                    }
+                } catch (Exception e) {
+                    // Node 2 not yet converged - keep waiting
                 }
                 Thread.sleep(50L);
             }
