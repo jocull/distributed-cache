@@ -335,14 +335,19 @@ class RealNetworkClusterTest {
             Thread.sleep(100L);
 
             // Verify data is shared across remaining nodes
-            kit.localWrite(0, "remove-test", "updated-value");
+            final long updateIndex = kit.cache(0).put("remove-test", Map.of("value", "updated-value".getBytes(java.nio.charset.StandardCharsets.UTF_8)))
+                    .get(WAIT_SECONDS, UNIT).getTermIndex().getIndex();
+            
+            // Wait for the entry to be applied on all nodes before polling for convergence
+            kit.awaitAppliedAll(updateIndex, "IT-8: updated entry not applied on all nodes", WAIT_SECONDS, UNIT);
             
             // Wait for convergence - poll until all nodes have seen the updated value
-            // After restart, node 2 needs time to replay from leader's log
+            // After a node is removed/restored, it needs time to replay from leader's log
             final long start = System.currentTimeMillis();
             while (System.currentTimeMillis() - start < WAIT_SECONDS * 1000L) {
                 try {
-                    final KeyDataOutput view = kit.localViewOf(2, "remove-test");
+                    final KeyDataOutput view = kit.cache(2).get("remove-test")
+                            .orElseThrow(() -> new AssertionError("Node 2 doesn't have the key at all"));
                     if ("updated-value".equals(new String(view.getData().get("value"), StandardCharsets.UTF_8))) {
                         break;
                     }
@@ -480,6 +485,12 @@ class RealNetworkClusterTest {
             // Restore the interrupted former leader
             kit.restore(leaderIndex);
 
+            // Give the cluster time to converge after restore before asserting leadership state.
+            // The restored node is no longer a leader (it was interrupted, then re-elected elsewhere),
+            // but we need to wait for the heartbeat loop to stabilize and ensure the new leader's
+            // heartbeats propagate across all connections (including the restored one).
+            Thread.sleep(200L);
+
             // Wait for cluster to converge with fresh leader and restored follower
             final int freshIdx = kit.indexOf(freshLeader);
             final long index = kit.cache(freshIdx).getLastAppliedIndex();
@@ -517,6 +528,12 @@ class RealNetworkClusterTest {
 
             // Restore the interrupted former leader
             kit.restore(leaderIndex);
+
+            // Give the cluster time to converge after restore before asserting leadership state.
+            // The restored node is no longer a leader (it was interrupted, then re-elected elsewhere),
+            // but we need to wait for the heartbeat loop to stabilize and ensure the new leader's
+            // heartbeats propagate across all connections (including the restored one).
+            Thread.sleep(200L);
 
             // Wait for cluster to converge with fresh leader and restored follower
             final int freshIdx2 = kit.indexOf(freshLeader2);
