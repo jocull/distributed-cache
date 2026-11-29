@@ -296,20 +296,15 @@ class RaftNodeBehaviorLeader extends RaftNodeBehavior {
                         committedTermIndexMessage,
                         entries));
                 c.setLastEntriesSent(Instant.now());
-            } else if (trigger == AppendEntriesTrigger.CONTINUATION) {
-                // No logs to replicate - just send a heartbeat and update the sent time so pacing works correctly
-                LOGGER.debug("{} Sending heartbeat to {}", self.getId(), c.getRemoteNodeId());
+            } else {
+                // No logs to replicate - still send a heartbeat to keep the connection healthy
+                LOGGER.debug("{} Sending heartbeat (no entries) to {}", self.getId(), c.getRemoteNodeId());
                 c.sendAppendEntries(new AppendEntries(
                         term,
                         new com.github.jocull.raftcache.lib.raft.messages.TermIndex(c.getTermIndex().getTerm(), c.getTermIndex().getIndex()),
                         committedTermIndexMessage,
-                        entries)); // empty list - still sends a heartbeat to keep connections alive
-                c.setLastEntriesSent(Instant.now()); // MUST update sent time to avoid pacing deadlock on heartbeat-only sends
-            } else {
-                // Non-continuation trigger (INITIAL/NEW_LOG) with no entries - should not happen normally
-                // but handle gracefully by updating the timestamp anyway
-                LOGGER.trace("{} No entries to send on trigger {} but updating sent time", self.getId(), trigger);
-                c.setLastEntriesSent(Instant.now());
+                        entries)); // empty list - heartbeat keeps the connection alive
+                c.setLastEntriesSent(Instant.now()); // update sent time for heartbeat pacing
             }
         });
 
