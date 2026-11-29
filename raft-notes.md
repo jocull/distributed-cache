@@ -310,12 +310,14 @@ thread" problem, not a Raft bug).
 
 ### Verification
 
-30/30 clean verification runs (no samplers, plain `Main`), all exit 0 with zero
+51/51 clean verification runs (plain `Main`), all exit 0 with zero
 `Stepped down` / zero ERROR lines in the logs, each covering cluster-up →
 PUT → EXPIRE(still served) → EXPIRE(absent) → DELETE(absent) → clean teardown:
 
-- N=3: 15/15 (`/tmp/opencode/verify_3_*.log`)
+- N=3: 35/35 (`/tmp/opencode/verify_3_*.log`)
 - N=1: 5/5, N=2: 5/5, N=5: 5/5 (`/tmp/opencode/verify_{1,2,5}_*.log`)
+- 1 sampler-on run (`-Ddumpstacks=50`, `/tmp/opencode/verify_sampler_on.log`) —
+  exit 0 with the diagnostic active (64 stack samples)
 
 Before the fix the same N=3 loop failed ~10 of 12 runs (see `run1.log`, `run5.log`,
 `run16.log` in `/tmp/opencode`).
