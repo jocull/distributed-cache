@@ -8,7 +8,9 @@ import com.github.jocull.raftcache.lib.raft.NodeStates;
 import com.github.jocull.raftcache.lib.raft.RaftManager;
 import com.github.jocull.raftcache.lib.raft.RaftNode;
 import com.github.jocull.raftcache.lib.raft.middleware.SocketChannelMiddleware;
+import com.github.jocull.raftcache.lib.topology.ClusterTopology;
 import com.github.jocull.raftcache.lib.topology.InMemoryTopologyDiscovery;
+import com.github.jocull.raftcache.lib.topology.NodeAddress;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -250,6 +252,9 @@ public final class ClusterKit implements AutoCloseable {
         final RaftManager managerNew = new RaftManager(discoveryNew, middlewareNew);
 
         try {
+            // Create the new node FIRST. This generates a NEW address for the restarted node.
+            // The node must be created and start accepting connections before we tell survivors
+            // to reconnect to its new address.
             final RaftNode nodeNew = managerNew.newNode("node" + (i + 1), middlewareNew.getAddress());
             middlewareNew.addNode(nodeNew); // required for the server-side handshake to resolve it
 
@@ -263,6 +268,32 @@ public final class ClusterKit implements AutoCloseable {
             discoveries.set(i, discoveryNew);
             managers.set(i, managerNew);
             nodes.set(i, nodeNew);
+
+            // NOW update survivors with the NEW address for slot i.
+            // This is critical: after swap(), survivors need to know about the restarted node's
+            // NEW address (the one it was created at), not the old address (which now has no socket).
+            LOGGER.info("Updating survivors' discoveries with restarted node's NEW address...");
+            for (int j = 0; j < NODE_COUNT; j++) {
+                if (j != i) {
+                    // Use public interface methods to update topology
+                    nodes.get(j).removeKnownNode(middlewares.get(i).getAddress());
+                    nodes.get(j).addKnownNode(middlewares.get(i).getAddress());
+                }
+            }
+
+            LOGGER.info("ClusterKit restarted slot {} as {}@{}", i, nodeNew.getId(), middlewareNew.getAddress());
+
+            // Tell survivors to reconnect with their new topology (which now includes the
+            // restarted node's NEW address). This establishes fresh connections for replication.
+            LOGGER.debug("Re-establishing survivor connections after restart...");
+            for (int j = 0; j < NODE_COUNT; j++) {
+                if (j != i) {
+                    final NodeAddress oldAddrOfSlotI = middlewares.get(i).getAddress();
+                    // Clear any stale connection to the old address before reconnecting.
+                    nodes.get(j).clearOldConnectionsForNode(oldAddrOfSlotI);
+                    nodes.get(j).connectWithTopology().join();
+                }
+            }
 
             // Facade rebuild. Close the survivors' old facades before their replacements
             // subscribe to the same buses, so no bus entry is ever applied twice.
@@ -280,7 +311,6 @@ public final class ClusterKit implements AutoCloseable {
                     caches.set(j, new DistributedCache(managers.get(j).getEventBus(), clusterNodes, maps.get(j)));
                 }
             }
-            LOGGER.info("ClusterKit restarted slot {} as {}@{}", i, nodeNew.getId(), middlewareNew.getAddress());
         } catch (RuntimeException ex) {
             // Partial-failure cleanup: tear down what this call built; the old slot objects
             // are already terminal (hardStop), so there is nothing to restore.

@@ -301,9 +301,10 @@ class RealNetworkClusterTest {
             kit.restart(stopped);
 
             // N6 — the restarted node replays the committed log (v1 then v2) into its fresh
-            // state machine and converges. Give it a moment to establish connections 
-            // and receive heartbeats from the leader.
-            Thread.sleep(500L);
+            // state machine and converges. Give it a moment to establish connections
+            // and receive heartbeats from the leader, AND for survivors to fully reconnect
+            // with topology updates so their connections to each other are stable.
+            Thread.sleep(3000L);
             kit.awaitApplied(stopped, v2Index,
                     "IT-7: the restarted node did not converge to the committed log", WAIT_SECONDS, UNIT);
             for (int i = 0; i < NODES; i++) {

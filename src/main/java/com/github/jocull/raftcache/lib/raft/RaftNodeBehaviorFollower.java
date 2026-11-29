@@ -385,6 +385,11 @@ class RaftNodeBehaviorFollower extends RaftNodeBehavior {
                     self.getId(), sender.getRemoteNodeAddress());
             return;
         }
+        
+        LOGGER.info("{} onAppendEntries called from {}: term={} entries={}", 
+                self.getId(), sender.getRemoteNodeId(), appendEntries.getTerm(), appendEntries.getEntries().size());
+        LOGGER.info("{} onAppendEntries called from {}: term={} entries={}", 
+                self.getId(), sender.getRemoteNodeId(), appendEntries.getTerm(), appendEntries.getEntries().size());
 
         // A live leader just spoke: any in-flight pre-vote round is moot. Invalidate it
         // immediately so late grants cannot resurrect a round and hijack the next
@@ -402,6 +407,8 @@ class RaftNodeBehaviorFollower extends RaftNodeBehavior {
         final TermIndex currentTermIndex = self.logs.getCurrentTermIndex();
         final com.github.jocull.raftcache.lib.raft.messages.TermIndex currentTermIndexMessage = new com.github.jocull.raftcache.lib.raft.messages.TermIndex(
                 currentTermIndex.getTerm(), currentTermIndex.getIndex());
+        
+        LOGGER.info("{} Received append entries from {} for term {} with own term {}", self.getId(), sender.getRemoteNodeId(), appendEntries.getTerm(), term);
         if (appendEntries.getTerm() < term) {
             LOGGER.warn("{} Received append entries from {} for a term lower than current term: {} vs {}", self.getId(), sender.getRemoteNodeId(), appendEntries.getTerm(), term);
             sender.sendAcknowledgeEntries(new AcknowledgeEntries(term, false, currentTermIndexMessage));
@@ -576,6 +583,9 @@ class RaftNodeBehaviorFollower extends RaftNodeBehavior {
         if (sender.getRemoteNodeId() == null) {
             LOGGER.warn("{} InstallSnapshot from {} is unbound (null remoteNodeId) - refusing",
                     self.getId(), sender.getRemoteNodeAddress());
+            // This should never happen under normal operation - but if it does during restart,
+            // the connection will eventually get its ID resolved when a heartbeat arrives.
+            // For now, refuse to avoid installing an unattributed snapshot.
             return;
         }
         final int incomingTerm = installSnapshot.getTerm();

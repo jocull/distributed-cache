@@ -44,9 +44,36 @@ public interface RaftNode {
 
     CompletableFuture<List<NodeIdentifier>> getKnownNodes();
 
+    /**
+     * Adds a known node address to this node's topology. Used by cluster management code
+     * (e.g., after restart) to update the node about newly available peer addresses.
+     */
+    default void addKnownNode(NodeAddress nodeAddress) {
+        // No-op in interface - implementations should override this method
+    }
+
+    /**
+     * Removes a known node address from this node's topology. Used after restart to clear
+     * stale connections pointing to old addresses.
+     */
+    default void removeKnownNode(NodeAddress nodeAddress) {
+        // No-op in interface - implementations should override this method  
+    }
+
     CompletableFuture<List<NodeConnectionOutbound>> connectWithTopology();
 
     CompletableFuture<NodeConnectionOutbound> connectTo(NodeAddress nodeAddress);
+
+    /**
+     * Clears old/stale connections for the given remote address before creating new ones.
+     * This is needed after restart scenarios where topology changes and we need to ensure
+     * only the NEW connection (to the restarted node's new address) exists in activeConnections.
+     *
+     * @param remoteAddress The address for which old connections should be removed
+     */
+    default void clearOldConnectionsForNode(NodeAddress remoteAddress) {
+        // No-op in interface - implementations override this method
+    }
 
     CompletableFuture<NodeConnectionOutbound> acceptConnection(ChannelMiddleware.ChannelSide incoming);
 

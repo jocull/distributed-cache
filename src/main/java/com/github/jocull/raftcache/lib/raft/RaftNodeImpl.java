@@ -64,6 +64,40 @@ class RaftNodeImpl implements RaftNode {
         return pendingJoins.contains(nodeId);
     }
 
+    /** Add a known node address to the topology. Called by survivors after restart() to update discoveries. */
+    public void addKnownNode(NodeAddress address) {
+        if (address != null) {
+            topologyDiscovery.addKnownNode(address);
+            LOGGER.debug("{} Added new address {} to discoveries", id, address);
+        } else {
+            LOGGER.trace("{} Address is null; skipping add", id);
+        }
+    }
+
+    /** Remove a known node address from the topology. Used to clear stale connections after restart(). */
+    public void removeKnownNode(NodeAddress nodeAddress) {
+        if (nodeAddress != null) {
+            final NodeAddress removed = topologyDiscovery.removeKnownNode(nodeAddress);
+            if (removed != null) {
+                LOGGER.debug("{} Removed old address {} from discoveries", id, nodeAddress.getAddress());
+            } else {
+                LOGGER.trace("{} Address {} not found in discoveries; nothing to remove", id, nodeAddress);
+            }
+        } else {
+            LOGGER.trace("{} Node address is null; skipping removal", id);
+        }
+    }
+
+    /** Clear all known nodes. Called by restart() to rebuild topology from scratch. */
+    public void clearAndRebuildTopology(Collection<NodeAddress> newAddresses) {
+        topologyDiscovery.clear();
+        if (newAddresses != null) {
+            for (final NodeAddress addr : newAddresses) {
+                addKnownNode(addr);
+            }
+        }
+    }
+
     // Consistent-observation pinning, touched only on the node executor thread.
     // A behavior conversion (leader step-down, campaign, ...) replaces this single
     // immutable snapshot, so any individual read of it is valid -- but two SEPARATE
@@ -230,21 +264,58 @@ class RaftNodeImpl implements RaftNode {
         // TODO: Optimize.
         //  New connections could be made in the background and then joined with the main executor thread safely.
         final List<NodeAddress> nodeAddresses = topologyDiscovery.discoverNodes();
+
+        LOGGER.debug("{} discoverNodes() returned {} addresses: {}", id, nodeAddresses.size(), nodeAddresses);
         return nodeAddresses.stream()
                 .filter(remoteAddress -> {
                     // Skip self
                     if (remoteAddress.getAddress().equals(getNodeAddress().getAddress())) {
+                        LOGGER.debug("{} Skipping self: {} matches own address {}", 
+                                id, remoteAddress, getNodeAddress());
                         return false;
                     }
-                    // Skip nodes already connected with
-                    if (hasNodeConnection(remoteAddress)) {
+                    // Check if we already have a connection to this address.
+                    final boolean hasConnection = activeConnections.stream()
+                            .anyMatch(c -> c.getRemoteNodeAddress().equals(remoteAddress));
+                    if (hasConnection) {
                         LOGGER.debug("{} Already has connection to {} - skipping", id, remoteAddress.getAddress());
                         return false;
                     }
+                    LOGGER.debug("{} No connection to {} - will create new one", id, remoteAddress.getAddress());
                     return true;
                 })
                 .map(this::newConnection)
                 .collect(Collectors.toList());
+    }
+
+    /**
+     * Removes old/stale connections for a given remote address before creating new ones.
+     * This is needed after restart scenarios where topology changes and we need to ensure
+     * only the NEW connection (to the restarted node's new address) exists in activeConnections.
+     * 
+     * @param remoteAddress The address for which old connections should be removed, or null to clear all stale connections
+     */
+    public void clearOldConnectionsForNode(NodeAddress remoteAddress) {
+        synchronized (activeConnections) {
+            if (remoteAddress == null) {
+                // Clear ALL connections that have non-null remoteNodeAddress and a valid socket
+                // This removes stale connections from before hardStop/restart
+                LOGGER.debug("{} Clearing all stale connections", id);
+                activeConnections.removeIf(c -> c.getRemoteNodeAddress() != null);
+            } else {
+                final String targetAddr = remoteAddress.getAddress();
+                activeConnections.removeIf(c -> {
+                    // Remove connections to this address regardless of their current remoteNodeId state.
+                    // This ensures we don't have stale connections pointing to closed/dead sockets.
+                    final boolean wasRemovable = c.getRemoteNodeAddress() != null && 
+                            c.getRemoteNodeAddress().getAddress().equals(targetAddr);
+                    if (wasRemovable) {
+                        LOGGER.debug("{} Clearing old connection to {} ({}) before reconnecting", id, c.getRemoteNodeId(), targetAddr);
+                    }
+                    return wasRemovable;
+                });
+            }
+        }
     }
 
     private NodeConnectionOutbound newConnection(NodeAddress remoteAddress) {
@@ -254,10 +325,26 @@ class RaftNodeImpl implements RaftNode {
             throw new IllegalStateException("Node " + remoteAddress.getAddress() + " already has a connection");
         }
 
-        LOGGER.debug("{} Establishing connection to {}", id, remoteAddress.getAddress());
-        final NodeConnectionOutbound connection = new NodeConnectionOutboundImpl(
+        final String targetAddr = remoteAddress != null ? remoteAddress.getAddress() : "(unknown)";
+        LOGGER.debug("{} Establishing NEW connection to {}", id, targetAddr);
+        final NodeConnectionOutboundImpl connection = new NodeConnectionOutboundImpl(
                 fnReceiver -> CompletableFuture.runAsync(() -> fnReceiver.accept(behavior), nodeExecutor),
                 channelMiddleware.openChannel(this, remoteAddress));
+        
+        // Resolve remoteNodeId from topology if known. This ensures messages sent TO this peer go through dispatch()
+        // with a non-null remoteId, avoiding IllegalStateException when the peer hasn't replied with an Introduction yet.
+        final Optional<NodeIdentifier> nodeInfo = clusterTopology.locate(remoteAddress);
+        if (nodeInfo.isPresent()) {
+            connection.setRemoteNodeId(nodeInfo.get().getId());
+            LOGGER.info("{} Established outgoing connection to {} with remoteId '{}' from topology", 
+                    id, targetAddr, nodeInfo.get().getId());
+        } else {
+            // Topology doesn't have this node yet - could be a newly restarted node whose old entry
+            // hasn't been updated yet, or the node isn't known in our topology.
+            LOGGER.info("{} No topology entry for {} - remoteId will be resolved when Introduction arrives. Messages may fail until introduction received.", 
+                    id, targetAddr);
+        }
+        
         activeConnections.add(connection);
 
         final TermIndex currentTermIndex = logs.getCurrentTermIndex();
@@ -268,15 +355,43 @@ class RaftNodeImpl implements RaftNode {
                         currentTermIndex.getTerm(),
                         currentTermIndex.getIndex())));
 
+        LOGGER.info("{} Sent introduction to {} (own term {}) ", id, targetAddr, currentTermIndex.getTerm());
+
         return connection;
     }
 
     private NodeConnectionOutbound onNewConnection(ChannelMiddleware.ChannelSide incoming) {
-        LOGGER.debug("{} Incoming connection from {}", id, incoming.getAddress());
-        final NodeConnectionOutbound connection = new NodeConnectionOutboundImpl(
+        LOGGER.info("{} Incoming connection from {}", id, incoming != null ? incoming.getAddress().getAddress() : "(none)");
+        final NodeConnectionOutboundImpl connection = new NodeConnectionOutboundImpl(
                 fnReceiver -> CompletableFuture.runAsync(() -> fnReceiver.accept(behavior), nodeExecutor),
                 incoming);
+        
+        // Resolve remoteNodeId from topology if known. This ensures that when this node receives messages 
+        // from its peer (e.g., leader sending InstallSnapshot to a restarted follower), those messages go through 
+        // dispatch() with a resolved remoteId rather than throwing due to null remoteId before Introduction arrives.
+        if (incoming != null) {
+            final Optional<NodeIdentifier> nodeInfo = clusterTopology.locate(incoming.getAddress());
+            LOGGER.info("{} Incoming connection from {} topology lookup result: {}", id, 
+                    incoming.getAddress().getAddress(), 
+                    nodeInfo.isPresent() ? nodeInfo.get().getId() : "NOT FOUND");
+            if (nodeInfo.isPresent()) {
+                final String remoteNodeId = nodeInfo.get().getId();
+                connection.setRemoteNodeId(remoteNodeId);
+                LOGGER.info("{} Incoming connection from {} resolved remoteId '{}' via topology", 
+                        id, incoming.getAddress().getAddress(), remoteNodeId);
+            } else {
+                // Topology doesn't have this node yet (e.g., newly restarted node or during recovery).
+                // The node will be resolved when we receive an Introduction or AnnounceClusterTopology.
+                LOGGER.info("{} Incoming connection from {} not yet in topology - relying on introduction to resolve remoteId", 
+                        id, incoming.getAddress().getAddress());
+            }
+        } else {
+            LOGGER.debug("{} Incoming connection created without incoming socket", id);
+        }
+        
         activeConnections.add(connection);
+        LOGGER.info("{} Added incoming connection for {} to activeConnections", id, 
+                incoming != null ? incoming.getAddress().getAddress() : "(none)");
         return connection;
     }
 
@@ -452,7 +567,10 @@ class RaftNodeImpl implements RaftNode {
 
     @Override
     public CompletableFuture<NodeConnectionOutbound> acceptConnection(ChannelMiddleware.ChannelSide incoming) {
-        return CompletableFuture.supplyAsync(() -> onNewConnection(incoming), nodeExecutor);
+        LOGGER.debug("{} Accepting connection from {}", id, incoming.getAddress());
+        final NodeConnectionOutbound conn = onNewConnection(incoming);
+        LOGGER.debug("{} Established incoming connection from {}: {}", id, incoming.getAddress(), conn);
+        return CompletableFuture.completedFuture(conn);
     }
 
     @Override

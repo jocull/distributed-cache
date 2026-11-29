@@ -7,17 +7,32 @@ import java.util.Set;
 public class InMemoryTopologyDiscovery implements TopologyDiscovery {
     private final Set<NodeAddress> knownNodes = new HashSet<>();
 
-    public synchronized InMemoryTopologyDiscovery addKnownNode(NodeAddress nodeAddress) {
-        knownNodes.add(nodeAddress);
+    @Override
+    public synchronized List<NodeAddress> discoverNodes() {
+        return List.copyOf(knownNodes);
+    }
+    
+    @Override
+    public synchronized TopologyDiscovery addKnownNode(NodeAddress nodeAddress) {
+        if (nodeAddress != null && !knownNodes.contains(nodeAddress)) {
+            knownNodes.add(nodeAddress);
+        }
         return this;
     }
-
-    public synchronized boolean removeKnownNode(NodeAddress nodeAddress) {
-        return knownNodes.remove(nodeAddress);
-    }
-
+    
     @Override
-    public List<NodeAddress> discoverNodes() {
-        return List.copyOf(knownNodes);
+    public synchronized NodeAddress removeKnownNode(NodeAddress nodeAddress) {
+        final boolean removed = knownNodes.remove(nodeAddress);
+        return removed ? nodeAddress : null;
+    }
+    
+    @Override
+    public synchronized boolean isAddressKnown(NodeAddress nodeAddress) {
+        return nodeAddress != null && knownNodes.contains(nodeAddress);
+    }
+    
+    @Override
+    public synchronized void clear() {
+        knownNodes.clear();
     }
 }

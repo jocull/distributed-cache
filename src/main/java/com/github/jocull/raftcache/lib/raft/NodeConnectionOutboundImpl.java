@@ -76,7 +76,6 @@ class NodeConnectionOutboundImpl implements NodeConnectionOutbound {
 
     // TODO: Initial lazy version, not very maintainable with growing number of message types
     private void receive(Object message) {
-        // Introductions must be completed first to establish node IDs
         if (message instanceof Introduction) {
             receiverProvider.run(receiver -> receiver.onIntroduction(this, (Introduction) message));
             return;

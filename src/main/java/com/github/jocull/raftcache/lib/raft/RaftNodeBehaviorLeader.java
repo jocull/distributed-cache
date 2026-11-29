@@ -168,7 +168,7 @@ class RaftNodeBehaviorLeader extends RaftNodeBehavior {
             return;
         }
 
-        LOGGER.debug("{} Heartbeat interval fired", self.getId());
+        LOGGER.info("{} Heartbeat interval fired", self.getId());
         heartbeatTimeout = null; // Erase now to avoid cancelling self on reschedule
         appendEntries(AppendEntriesTrigger.TIMEOUT);
     }
@@ -180,8 +180,18 @@ class RaftNodeBehaviorLeader extends RaftNodeBehavior {
         final com.github.jocull.raftcache.lib.raft.messages.TermIndex committedTermIndexMessage =
                 new com.github.jocull.raftcache.lib.raft.messages.TermIndex(committedTermIndex.getTerm(), committedTermIndex.getIndex());
 
+        LOGGER.info("{} appendEntries triggered {} with entries=[{}]", self.getId(), trigger, 
+                self.activeConnections.stream().map(c -> c.getRemoteNodeId()).collect(Collectors.toList()));
+        
         self.activeConnections.forEach(c -> {
-            if (!c.shouldSendNextEntries(heartbeatTimeoutMillis)) {
+            // Check if the connection is actually alive before trying to send.
+            final Instant lastAck = c.getLastEntriesAcknowledged();
+            final boolean hasStaleTimestamps = lastAck.isBefore(Instant.now().minus(5, ChronoUnit.SECONDS));
+            LOGGER.info("{} Connection to {}: lastAck={} ({}s ago), stale={}", 
+                    self.id, c.getRemoteNodeId(), lastAck, 
+                    Duration.between(lastAck, Instant.now()).getSeconds(), hasStaleTimestamps);
+            
+            if (!hasStaleTimestamps && !c.shouldSendNextEntries(heartbeatTimeoutMillis)) {
                 LOGGER.debug("{} Still waiting for ack before send entries to {} - last send {}, receive {}", self.id, c.getRemoteNodeId(), c.getLastEntriesSent(), c.getLastEntriesAcknowledged());
                 return;
             }
