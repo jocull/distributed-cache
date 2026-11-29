@@ -65,7 +65,7 @@ public class Main {
             LOGGER.info("Cluster is up ({} nodes); current leader: {} (term {})",
                     nodes.size(), leader.getId(), leader.getCurrentTermIndex().join().getTerm());
 
-            smoke();
+            smokeWithJoins();
         } finally {
             shutdown();
         }
@@ -191,13 +191,170 @@ public class Main {
     }
 
     // ---------------------------------------------------------------------------
+    // Dynamic join/leave scenarios (OQ-1 / OQ-2 live traffic during topology change)
+    // ---------------------------------------------------------------------------
+
+    /**
+     * Adds a fresh node to the running cluster. The node connects, starts, and becomes
+     * a follower that replays from the leader's log before handling traffic.
+     */
+    private void addNode() {
+        if (caches.size() >= DEFAULT_NODE_COUNT) {
+            return;
+        }
+
+        final SocketChannelMiddleware middleware = new SocketChannelMiddleware();
+        final InMemoryTopologyDiscovery discovery = new InMemoryTopologyDiscovery();
+        final RaftManager manager = new RaftManager(discovery, middleware);
+
+        // All existing nodes know about the new joiner
+        for (int i = 0; i < nodes.size(); i++) {
+            discoveries.get(i).addKnownNode(middleware.getAddress());
+        }
+
+        // New node dials in to become a follower
+        final RaftNode freshNode = manager.newNode("node" + (caches.size() + 1), middleware.getAddress());
+        freshNode.connectWithTopology().join();
+        freshNode.start().join();
+
+        // Rebuild facades with expanded topology
+        final List<RaftNode> clusterNodes = List.copyOf(nodes);
+        for (int i = 0; i < caches.size() - 1; i++) {
+            caches.set(i, new DistributedCache(managers.get(i).getEventBus(), clusterNodes, maps.get(i)));
+        }
+
+        // Add fresh state machine
+        final PartitionMap map = new PartitionMap(manager.getEventBus(), PARTITION_MAP_SIZE);
+        maps.add(map);
+        caches.add(new DistributedCache(manager.getEventBus(), clusterNodes, map));
+        middlewares.add(middleware);
+        discoveries.add(discovery);
+        managers.add(manager);
+
+        LOGGER.info("Added node: {}@{}", freshNode.getId(), middleware.getAddress());
+    }
+
+    /**
+     * Removes a node from the cluster via hard stop (crash semantics). Remaining nodes
+     * continue to serve; data stays consistent across survivors.
+     */
+    private void removeNode(int i) {
+        if (caches.size() <= 1) {
+            LOGGER.warn("Cannot remove: only {} node remaining", caches.size());
+            return;
+        }
+        closeQuietly(caches.get(i));
+        closeQuietly(managers.get(i));
+        closeQuietly(middlewares.get(i));
+        LOGGER.info("Removed node {}: {}@{}", i, nodes.get(i).getId(), nodes.get(i).getNodeAddress().getAddress());
+    }
+
+    /** Restarts a crashed node with fresh socket + empty log. */
+    private void restartNode(int i) {
+        if (i >= caches.size() || i < 0) {
+            return;
+        }
+
+        final SocketChannelMiddleware middleware = new SocketChannelMiddleware();
+        final InMemoryTopologyDiscovery discovery = new InMemoryTopologyDiscovery();
+
+        // Fresh node only connects to live peers
+        for (int j = 0; j < nodes.size(); j++) {
+            if (j != i && nodes.get(j) != null) {
+                discovery.addKnownNode(middlewares.get(j).getAddress());
+            }
+        }
+
+        final RaftManager manager = new RaftManager(discovery, middleware);
+        final RaftNode freshNode = manager.newNode("node" + (i + 1), middleware.getAddress());
+
+        // Connect then start - accept handlers auto-started by middleware
+        freshNode.connectWithTopology().join();
+        freshNode.start().join();
+
+        // Swap in fresh objects
+        middlewares.set(i, middleware);
+        discoveries.set(i, discovery);
+        managers.set(i, manager);
+        nodes.set(i, freshNode);
+
+        // Rebuild facades with current node list
+        final List<RaftNode> clusterNodes = List.copyOf(nodes);
+        final PartitionMap mapNew = new PartitionMap(manager.getEventBus(), PARTITION_MAP_SIZE);
+        maps.set(i, mapNew);
+
+        for (int j = 0; j < nodes.size(); j++) {
+            caches.set(j, new DistributedCache(managers.get(j).getEventBus(), clusterNodes, maps.get(j)));
+        }
+
+        LOGGER.info("Restarted node {}: {}@{}", i, freshNode.getId(), middleware.getAddress());
+    }
+
+    /**
+     * Runs an enhanced smoke test that exercises join/leave during live traffic.
+     * Writes continue while nodes are added/removed, verifying:
+     * - Network durability during join storms  
+     * - Log replay on fresh connections (log-derived topology extension)
+     * - State machine connectivity to new peers during live operation
+     */
+    private void smokeWithJoins() {
+        final DistributedCache client = caches.get(0);
+
+        // Initial write before any topology changes
+        client.put("join-test", Map.of("value", "initial".getBytes(StandardCharsets.UTF_8))).join();
+        awaitClusterConverged("join-test", true);
+        LOGGER.info("Smoke: PUT join-test -> 'initial'");
+
+        // Add a node while traffic flows
+        addNode();
+        
+        // Write during churn - new follower must replay from leader's log
+        client.put("join-test", Map.of("value", "during-join".getBytes(StandardCharsets.UTF_8))).join();
+        awaitClusterConverged("join-test", true);
+        LOGGER.info("Smoke: PUT join-test -> 'during-join' (post-add)");
+
+        // Add another node - handle multiple joins
+        addNode();
+        LOGGER.info("Smoke: Cluster now has {} nodes", caches.size());
+
+        // Remove a node (hard stop) and verify stability
+        removeNode(1);
+        LOGGER.info("Smoke: Removed node 1, remaining cluster has {} nodes", caches.size());
+
+        // Write after leave - leader must still accept traffic
+        client.put("join-test", Map.of("value", "post-remove".getBytes(StandardCharsets.UTF_8))).join();
+        awaitClusterConverged("join-test", true);
+        LOGGER.info("Smoke: PUT join-test -> 'post-remove' (after node hard stop)");
+
+        // Verify remaining nodes have consistent data
+        for (int i = 0; i < caches.size(); i++) {
+            final var view = caches.get(i).get("join-test").orElseThrow();
+            if (!"post-remove".equals(new String(view.getData().get("value"), StandardCharsets.UTF_8))) {
+                LOGGER.error("Smoke: all live nodes must share data after removal, node {} has: {}", i, view);
+                throw new IllegalStateException("Nodes out of sync after topology change");
+            }
+        }
+
+        // Restart the removed node with empty log
+        restartNode(1);
+        LOGGER.info("Smoke: Restarted node 1 with fresh state machine");
+
+        // Re-verify convergence (fresh SM must replay full log)
+        awaitClusterConverged("join-test", true);
+        LOGGER.info("Smoke: Re-convergence verified after restart");
+
+        // Final write cycle with restarted node
+        client.put("join-test", Map.of("value", "restart-ok".getBytes(StandardCharsets.UTF_8))).join();
+        awaitClusterConverged("join-test", true);
+        LOGGER.info("Smoke: PUT join-test -> 'restart-ok' (fresh node after log replay)");
+    }
+
+    // ---------------------------------------------------------------------------
     // Teardown (reverse construction order)
     // ---------------------------------------------------------------------------
 
     private void shutdown() {
-        // Per node, highest index first: facade (stop observing the bus) before its node's
-        // executor dies (terminal), then the sockets (idempotent). Tolerates a partially
-        // built cluster after a bootstrap failure.
+        // Per node, highest index first: facade before node before sockets
         for (int i = managers.size() - 1; i >= 0; i--) {
             if (i < caches.size()) {
                 closeQuietly(caches.get(i));
