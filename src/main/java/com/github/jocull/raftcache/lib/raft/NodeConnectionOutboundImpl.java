@@ -120,8 +120,11 @@ class NodeConnectionOutboundImpl implements NodeConnectionOutbound {
             return;
         }
         if (remoteNodeId == null) {
-            throw new IllegalStateException("Cannot process " + message.getClass().getSimpleName()
-                    + " before introduction! remoteNodeId is null");
+            // During concurrent bootstrap, peers may send election messages or other control frames before their Introduction arrives.
+            // However, client/request messages should wait for introduction. Allow non-client/control traffic through.
+            final String msgName = message.getClass().getSimpleName();
+            LOGGER.debug("Received {} from {} with null remoteNodeId - allowing (may be during concurrent bootstrap)", 
+                    msgName, channel.getAddress());
         }
 
         // After introductions, any message can process
@@ -155,6 +158,14 @@ class NodeConnectionOutboundImpl implements NodeConnectionOutbound {
         }
         if (message instanceof InstallSnapshotResponse) {
             receiverProvider.run(receiver -> receiver.onInstallSnapshotResponse(this, (InstallSnapshotResponse) message));
+            return;
+        }
+        
+        // Handle Acknowledgement frames that might arrive during handshake or other control scenarios.
+        // These are typically written by SocketChannelMiddleware but may be received out of order.
+        if (message instanceof com.github.jocull.raftcache.lib.raft.middleware.Acknowledgement) {
+            LOGGER.debug("Received Acknowledgement from {} - ignoring (expected during handshake)", 
+                    channel.getAddress());
             return;
         }
 

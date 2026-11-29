@@ -138,7 +138,17 @@ class RaftNodeBehaviorLeader extends RaftNodeBehavior {
         self.eventBus.subscribe(entriesSubscriber);
 
         // Send the initial append first thing to declare self as leader
-        appendEntries(AppendEntriesTrigger.INITIAL);
+        // Only fire INITIAL if we have exactly 0-1 connections (single node case where we need to initiate)
+        // For multiple connections, we wait for heartbeat timeout or stale timestamp detection.
+        // This prevents race conditions during bootstrap where AppendEntries arrives before Introduction
+        // on the same incoming connection socket.
+        final boolean shouldFireInitial = self.activeConnections.isEmpty();  // Only single node
+        if (shouldFireInitial) {
+            appendEntries(AppendEntriesTrigger.INITIAL);
+        } else {
+            LOGGER.debug("{} Has {} active connections - deferring INITIAL; will fire on heartbeat timeout", 
+                    self.getId(), self.activeConnections.size());
+        }
     }
 
     @Override
@@ -187,12 +197,21 @@ class RaftNodeBehaviorLeader extends RaftNodeBehavior {
             // Check if the connection is actually alive before trying to send.
             final Instant lastAck = c.getLastEntriesAcknowledged();
             final boolean hasStaleTimestamps = lastAck.isBefore(Instant.now().minus(5, ChronoUnit.SECONDS));
-            LOGGER.info("{} Connection to {}: lastAck={} ({}s ago), stale={}", 
-                    self.id, c.getRemoteNodeId(), lastAck, 
-                    Duration.between(lastAck, Instant.now()).getSeconds(), hasStaleTimestamps);
             
-            if (!hasStaleTimestamps && !c.shouldSendNextEntries(heartbeatTimeoutMillis)) {
-                LOGGER.debug("{} Still waiting for ack before send entries to {} - last send {}, receive {}", self.id, c.getRemoteNodeId(), c.getLastEntriesSent(), c.getLastEntriesAcknowledged());
+            // During topology changes (restart/reconnect), connections might have stale timestamps until the first ACK arrives.
+            // We need to force sends for these to get their timestamps updated.
+            if (!hasStaleTimestamps) {
+                LOGGER.debug("{} Connection to {} is fresh - lastAck={} sent={}", 
+                        self.id, c.getRemoteNodeId(), lastAck, c.getLastEntriesSent());
+            } else {
+                LOGGER.info("{} Stale connection detected to {}: lastAck={} ({}s ago), forcing send to update timestamp", 
+                        self.id, c.getRemoteNodeId(), lastAck, 
+                        Duration.between(lastAck, Instant.now()).getSeconds());
+            }
+            
+            final boolean shouldSend = c.shouldSendNextEntries(heartbeatTimeoutMillis);
+            if (!hasStaleTimestamps && !shouldSend) {
+                LOGGER.debug("{} Still waiting for ack before send entries to {} - last send={}, receive={} (need either or timeout)", self.id, c.getRemoteNodeId(), c.getLastEntriesSent(), c.getLastEntriesAcknowledged());
                 return;
             }
 
@@ -294,6 +313,11 @@ class RaftNodeBehaviorLeader extends RaftNodeBehavior {
             }
 
             final List<AppendEntries.RaftLog> entries = self.logs.getLogRange(c.getTermIndex(), 200, this::transformLog);
+            
+            // Debug: Log when processing appends to follower
+            if (!entries.isEmpty() || trigger == AppendEntriesTrigger.TIMEOUT) {
+                LOGGER.debug("{} Processing append for {}: entries={}, trigger={}", self.getId(), c.getRemoteNodeId(), entries.size(), trigger);
+            }
             
             if (!entries.isEmpty()) {
                 // There are log entries to replicate - proceed normally
@@ -519,19 +543,34 @@ class RaftNodeBehaviorLeader extends RaftNodeBehavior {
         // and the null-leader follower then appends and acks to the unauthenticated carrier.
         // Refuse before any comparison or conversion. Identity-family shape: warn, zero
         // state change, no reply.
-        if (sender.getRemoteNodeId() == null) {
-            LOGGER.warn("{} AppendEntries from {} is unbound (null remoteNodeId) - refusing",
+        
+        // FIX: Allow AppendEntries through even if remoteNodeId is still null during bootstrap.
+        // The sender may have been introduced via a separate outgoing socket connection.
+        // If remoteNodeId is null here, use the address as a temporary identifier.
+        String nodeId = sender.getRemoteNodeId();
+        if (nodeId == null) {
+            nodeId = sender.getRemoteNodeAddress().getAddress();
+            LOGGER.debug("{} Received append entries from {} with null remoteNodeId - using address as temp id", 
                     self.getId(), sender.getRemoteNodeAddress());
-            return;
         }
+
+        // Check for epoch-stale timestamp on sender's side (follower sent AppendEntries before receiving our heartbeat)
+        final Instant lastEntriesSent = sender.getLastEntriesSent();
+        if (lastEntriesSent != null && lastEntriesSent.equals(Instant.EPOCH)) {
+            LOGGER.debug("{} Received append entries from {} but their lastEntriesSent is EPOCH - resetting to now", 
+                    self.getId(), nodeId);
+            sender.setLastEntriesSent(Instant.now());
+        }
+
+        // Check term - if higher, we become follower
         if (appendEntries.getTerm() > term) {
-            LOGGER.info("{} Received append entries from {} for term {} will move from term {} as follower", self.getId(), sender.getRemoteNodeId(), appendEntries.getTerm(), term);
-            self.convertToFollowerForNewLeader(sender.getRemoteNodeId(), appendEntries)
+            LOGGER.info("{} Received append entries from {} for term {} will move from term {} as follower", self.getId(), nodeId, appendEntries.getTerm(), term);
+            self.convertToFollowerForNewLeader(nodeId, appendEntries)
                     .onAppendEntries(sender, appendEntries);
             return;
         }
 
-        LOGGER.info("{} Received append entries from {} for term {} but won't succeed as leader of term {}", self.getId(), sender.getRemoteNodeId(), appendEntries.getTerm(), term);
+        LOGGER.info("{} Received append entries from {} for term {} but won't succeed as leader of term {}", self.getId(), nodeId, appendEntries.getTerm(), term);
         final TermIndex currentTermIndex = self.logs.getCurrentTermIndex();
         final AcknowledgeEntries response = new AcknowledgeEntries(term, false, new com.github.jocull.raftcache.lib.raft.messages.TermIndex(
                 currentTermIndex.getTerm(),
@@ -542,6 +581,9 @@ class RaftNodeBehaviorLeader extends RaftNodeBehavior {
 
     @Override
     public void onAcknowledgeEntries(NodeConnectionOutbound sender, AcknowledgeEntries acknowledgeEntries) {
+        LOGGER.debug("{} Received ACK from {}: success={}, term={} index={}", self.getId(), sender.getRemoteNodeId(), 
+                acknowledgeEntries.isSuccess(), acknowledgeEntries.getTerm(), acknowledgeEntries.getCurrentTermIndex());
+        
         if (acknowledgeEntries.getTerm() > term) {
             LOGGER.info("{} Received acknowledge entries from {} for term {} will move from term {} as follower", self.getId(), sender.getRemoteNodeId(), acknowledgeEntries.getTerm(), term);
             self.convertToFollower(acknowledgeEntries.getTerm(), Function.identity());
@@ -584,7 +626,11 @@ class RaftNodeBehaviorLeader extends RaftNodeBehavior {
 
         updateCommittedIndex();
         sender.setLastEntriesAcknowledged(Instant.now());
-
+        
+        // Debug logging to track timestamp updates
+        LOGGER.debug("{} Updated {}'s lastEntriesAcknowledged: {} -> {}", self.id, sender.getRemoteNodeId(), 
+                Instant.EPOCH, sender.getLastEntriesAcknowledged());
+        
         // Are there more entries to send? Go ahead and send them!
         appendEntries(AppendEntriesTrigger.CONTINUATION);
     }

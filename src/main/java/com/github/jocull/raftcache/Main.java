@@ -335,16 +335,22 @@ public class Main {
         // Get current facade - will be refreshed after topology changes in addNode/removeNode/restartNode
         final DistributedCache client = caches.get(0);
 
-        // Initial write before any topology changes
-        client.put("join-test", Map.of("value", "initial".getBytes(StandardCharsets.UTF_8))).join();
+        // Initial write before any topology changes (retry on follower-only state)
+        retryWrite(() -> {
+            LOGGER.info("smokeWithJoins: Attempting initial write");
+            client.put("join-test", Map.of("value", "initial".getBytes(StandardCharsets.UTF_8))).join();
+        }, 5);
         awaitClusterConverged("join-test", true);
         LOGGER.info("Smoke: PUT join-test -> 'initial'");
 
         // Add a node while traffic flows
         addNode();
         
-        // Write during churn - new follower must replay from leader's log
-        client.put("join-test", Map.of("value", "during-join".getBytes(StandardCharsets.UTF_8))).join();
+        // Write during churn - new follower must replay from leader's log (retry on follower-only)
+        retryWrite(() -> {
+            LOGGER.info("smokeWithJoins: Write during join attempt");
+            client.put("join-test", Map.of("value", "during-join".getBytes(StandardCharsets.UTF_8))).join();
+        }, 5);
         awaitClusterConverged("join-test", true);
         LOGGER.info("Smoke: PUT join-test -> 'during-join' (post-add)");
 
@@ -356,8 +362,11 @@ public class Main {
         removeNode(1);
         LOGGER.info("Smoke: Removed node 1, remaining cluster has {} nodes", caches.size());
 
-        // Write after leave - leader must still accept traffic  
-        client.put("join-test", Map.of("value", "post-remove".getBytes(StandardCharsets.UTF_8))).join();
+        // Write after leave - leader must still accept traffic (retry on follower-only)
+        retryWrite(() -> {
+            LOGGER.info("smokeWithJoins: Write after remove attempt");
+            client.put("join-test", Map.of("value", "post-remove".getBytes(StandardCharsets.UTF_8))).join();
+        }, 5);
         awaitClusterConverged("join-test", true);
         LOGGER.info("Smoke: PUT join-test -> 'post-remove' (after node hard stop)");
 
@@ -386,9 +395,12 @@ public class Main {
         awaitClusterConverged("join-test", true);
         LOGGER.info("Smoke: Re-convergence verified after restart");
 
-        // Final write cycle - refresh client from current caches list after topology changes
+        // Final write cycle - refresh client from current caches list after topology changes (retry on follower-only)
         final DistributedCache freshClient = caches.get(0);
-        freshClient.put("join-test", Map.of("value", "restart-ok".getBytes(StandardCharsets.UTF_8))).join();
+        retryWrite(() -> {
+            LOGGER.info("smokeWithJoins: Final write attempt");
+            freshClient.put("join-test", Map.of("value", "restart-ok".getBytes(StandardCharsets.UTF_8))).join();
+        }, 5);
         awaitClusterConverged("join-test", true);
         LOGGER.info("Smoke: PUT join-test -> 'restart-ok' (fresh node after log replay)");
     }
@@ -430,6 +442,43 @@ public class Main {
             throw new IllegalArgumentException("Node count must be >= 1, got " + nodeCount);
         }
         return nodeCount;
+    }
+
+    /**
+     * Executes a write operation with retry logic to handle follower-only state during split-brain resolution.
+     * Retries up to maxRetries times with exponential backoff when the exception message contains "follower-only".
+     */
+    private void retryWrite(Runnable action, int maxRetries) {
+        for (int i = 1; i <= maxRetries; i++) {
+            try {
+                action.run();
+                LOGGER.info("smokeWithJoins: Write succeeded on attempt {}", i);
+                // Success, exit retry loop
+                return;
+            } catch (IllegalStateException e) {
+                if (e.getMessage() != null && e.getMessage().contains("follower-only")) {
+                    // Expected case: no clear leader during split-brain resolution
+                    if (i < maxRetries) {
+                        LOGGER.debug("smokeWithJoins: Write failed with follower-only state, retrying... (attempt {})", i);
+                        sleepMillis(i * 100L); // exponential-ish backoff: 100ms, 200ms, ...
+                    } else {
+                        LOGGER.error("smokeWithJoins: Write failed with follower-only state after {} retries", maxRetries);
+                        throw new IllegalStateException("Failed to elect leader after maximum retries for writes");
+                    }
+                } else {
+                    // Different error - rethrow immediately
+                    LOGGER.error("smokeWithJoins: Unexpected error during write: {}", e.getMessage());
+                    throw e;
+                }
+            } catch (Exception e) {
+                // Any other exception is unexpected - rethrow
+                LOGGER.error("smokeWithJoins: Unexpected exception during write: {}", e);
+                throw e;
+            }
+        }
+        // Should never reach here, but fail safe
+        LOGGER.error("smokeWithJoins: Write failed after {} retries", maxRetries);
+        throw new IllegalStateException("Failed to elect leader after maximum retries for writes");
     }
 
     private static void sleepMillis(long millis) {

@@ -14,6 +14,7 @@ import com.github.jocull.raftcache.lib.raft.messages.VoteResponse;
 import java.io.ByteArrayInputStream;
 import java.io.ByteArrayOutputStream;
 import java.io.ObjectInputStream;
+import java.time.Instant;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Set;
@@ -25,6 +26,11 @@ class RaftNodeBehaviorFollower extends RaftNodeBehavior {
     private String votedForNodeId;
     private String leaderId;
 
+    /** Package-visible for state conversion code to check and cancel the election timeout. */
+    CompletableFuture<?> getElectionTimeout() {
+        return electionTimeout;
+    }
+
     // Pre-vote round (etcd "pre-vote"): before stepping up to candidate, this follower
     // hypothetically asks the cluster for its votes. The round always runs FOR TERM + 1
     // (each behavior instance has a fixed `term`, so a round cannot straddle terms).
@@ -32,6 +38,17 @@ class RaftNodeBehaviorFollower extends RaftNodeBehavior {
     // (counted as self, exactly as the candidate counts its own vote).
     private final Set<String> preVoteGrants = new HashSet<>();
     private boolean preVoteRoundActive = false;
+
+    // Split-brain prevention flag: election in progress when starting a pre-vote round.
+    // This prevents simultaneous elections during concurrent bootstrap scenarios where multiple
+    // followers time out at different times and might both become candidates, causing split-brain.
+    private volatile boolean electionInProgress = false;
+
+    /** Track whether we're stable followers receiving heartbeats from the same leader.
+     *  We schedule election timeout to detect when heartbeat flow stops (leader depowered).
+     *  During concurrent bootstrap, this helps resolve split-brain where one leader timeouts
+     *  and depowers another. */
+    private long lastHeartbeatTime = 0L;
 
     // In-progress snapshot transfer from our leader (SNAPSHOTS.md stage 6a). The leader
     // streams ONE pinned capture in byte-order chunks: the boundary (the
@@ -86,7 +103,8 @@ class RaftNodeBehaviorFollower extends RaftNodeBehavior {
         final int timeoutMs = 150 + self.random.nextInt(151);
         final Executor executor = CompletableFuture.delayedExecutor(timeoutMs, TimeUnit.MILLISECONDS, self.nodeExecutor);
         electionTimeout = CompletableFuture.runAsync(this::onElectionTimeout, executor);
-        LOGGER.trace("{} Scheduled next election timeout ({} ms)", self.getId(), timeoutMs);
+        LOGGER.debug("{} Scheduled next election timeout ({} ms), hasActiveConnections={}", 
+                self.getId(), timeoutMs, self.activeConnections.size() > 0);
     }
 
     /* package-private-for-test — also invoked asynchronously by the election scheduler */
@@ -94,6 +112,21 @@ class RaftNodeBehaviorFollower extends RaftNodeBehavior {
         if (isTerminated()) {
             return;
         }
+        
+        // CRITICAL: Prevent simultaneous elections during concurrent bootstrap scenarios.
+        // When multiple followers time out at different times and both start pre-vote rounds,
+        // they can each get votes from each other (with each other + self = 2 votes in a 2-node cluster)
+        // and become candidates, causing split-brain. The electionInProgress flag ensures that
+        // once an election starts, others wait for it to complete before starting their own.
+        if (!electionInProgress) {
+            electionInProgress = true;
+            LOGGER.debug("{} Marked as election in progress", self.getId());
+        } else {
+            LOGGER.trace("{} Election already in progress from {} - deferring pre-vote", 
+                    self.getId(), self);
+            return;
+        }
+
         // Start (or re-start) a pre-vote round for term + 1. Grants start empty; our own
         // pre-vote is implicit and counted separately. Re-use the same election timer to
         // keep the round alive: if no majority of grants arrives before it fires, retry.
@@ -386,9 +419,9 @@ class RaftNodeBehaviorFollower extends RaftNodeBehavior {
             return;
         }
         
-        LOGGER.info("{} onAppendEntries called from {}: term={} entries={}", 
+        LOGGER.debug("{} onAppendEntries called from {}: term={} entries={}", 
                 self.getId(), sender.getRemoteNodeId(), appendEntries.getTerm(), appendEntries.getEntries().size());
-        LOGGER.info("{} onAppendEntries called from {}: term={} entries={}", 
+        LOGGER.debug("{} onAppendEntries called from {}: term={} entries={}", 
                 self.getId(), sender.getRemoteNodeId(), appendEntries.getTerm(), appendEntries.getEntries().size());
 
         // A live leader just spoke: any in-flight pre-vote round is moot. Invalidate it
@@ -530,9 +563,68 @@ class RaftNodeBehaviorFollower extends RaftNodeBehavior {
             }
         }
 
-        // Clear the current timeout and register the next one
-        scheduleNextElectionTimeout();
+        // Track when we received AppendEntries from this sender and handle election timeout logic
+        final Instant now = Instant.now();
+        lastHeartbeatTime = now.toEpochMilli();
+        
+        if (leaderId == null) {
+            LOGGER.debug("{} Has no known leader - scheduling election timeout", self.getId());
+            scheduleNextElectionTimeout();
+        } else if (!sender.getRemoteNodeId().equals(leaderId)) {
+            // Received AppendEntries from a different node than our known leader.
+            // Only start election if terms are equal (same term indicates potential split-brain).
+            // If sender has higher term, convertToFollowerForNewLeader already handled that.
+            final boolean sameTerm = appendEntries.getTerm() == term;  // Use current term from state
+            LOGGER.debug("{} Received append entries from {} @ term {} as follower of term {}. Same term? {}", 
+                    self.getId(), sender.getRemoteNodeId(), appendEntries.getTerm(), term, sameTerm);
+            
+            if (sameTerm) {
+                // Split-brain scenario: receive AppendEntries at same term from different peer.
+                // Start election to resolve - one leader should depower the other.
+                LOGGER.info("{} Received append entries from {} @ same term as known leader {} - starting election to resolve split-brain", 
+                        self.getId(), sender.getRemoteNodeId(), leaderId);
+                scheduleNextElectionTimeout();
+            } else if (appendEntries.getTerm() < term) {
+                // Lower term: old leader that depowered itself via timeout. Ignore its messages.
+                LOGGER.debug("{} Received append entries from {} @ lower term {} - ignoring stale leader", 
+                        self.getId(), sender.getRemoteNodeId(), appendEntries.getTerm());
+            } else {
+                // Higher term: unexpected but should have been handled by convertToFollowerForNewLeader.
+                // Ignore as a safety measure.
+                LOGGER.debug("{} Received append entries from {} @ higher term {} - ignoring", 
+                        self.getId(), sender.getRemoteNodeId(), appendEntries.getTerm());
+            }
+            
+            // Cancel any pending election timeout since we're receiving valid updates (even if not from known leader)
+            if (electionTimeout != null && !electionTimeout.isCancelled() && !electionTimeout.isDone()) {
+                electionTimeout.cancel(false);
+                electionTimeout = null;
+            }
+        } else {
+            LOGGER.debug("{} Has recognized leader {} and is receiving heartbeats - NOT scheduling own election timeout", 
+                    self.getId(), sender.getRemoteNodeId());
+            // Cancel any pending election timeout since we're receiving stable heartbeats from a leader
+            if (electionTimeout != null && !electionTimeout.isCancelled() && !electionTimeout.isDone()) {
+                electionTimeout.cancel(false);
+                electionTimeout = null;
+            }
+        }
+        
+        // DEBUG: Log when we receive AppendEntries to track heartbeat flow
+        LOGGER.debug("{} Received AppendEntries from {} @ term {}, entry count={}", 
+                self.getId(), sender.getRemoteNodeId(), appendEntries.getTerm(), appendEntries.getEntries().size());
+
+        // FIX: If this is a fresh connection (epoch timestamp), update it to now before sending ACK.
+        // This ensures the leader doesn't see our connection as stale when we successfully processed append.
+        final Instant lastEntriesSent = sender.getLastEntriesSent();
+        if (lastEntriesSent != null && lastEntriesSent.equals(Instant.EPOCH)) {
+            sender.setLastEntriesSent(Instant.now());
+            LOGGER.debug("{} Updated {}'s lastEntriesSent from EPOCH to now after successful append processing", 
+                    self.getId(), sender.getRemoteNodeId());
+        }
+        
         sender.sendAcknowledgeEntries(new AcknowledgeEntries(term, true, currentTermIndexMessage));
+        LOGGER.debug("{} Sending ACK to {} for append entries @ term {}", self.getId(), sender.getRemoteNodeId(), term);
     }
 
     @Override

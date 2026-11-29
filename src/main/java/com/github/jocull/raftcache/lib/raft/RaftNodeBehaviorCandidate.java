@@ -2,6 +2,7 @@ package com.github.jocull.raftcache.lib.raft;
 
 import com.github.jocull.raftcache.lib.raft.messages.AcknowledgeEntries;
 import com.github.jocull.raftcache.lib.raft.messages.AppendEntries;
+import com.github.jocull.raftcache.lib.raft.messages.Introduction;
 import com.github.jocull.raftcache.lib.raft.messages.PreVoteRequest;
 import com.github.jocull.raftcache.lib.raft.messages.PreVoteResponse;
 import com.github.jocull.raftcache.lib.raft.messages.VoteRequest;
@@ -15,22 +16,14 @@ import java.util.function.Function;
 class RaftNodeBehaviorCandidate extends RaftNodeBehavior {
     private CompletableFuture<?> electionTimeout;
     private final Set<String> votes = new HashSet<>();
+    /** Flag to track if an election timeout is currently in progress, preventing split-brain */
+    private volatile boolean electionInProgress = false;
 
     public RaftNodeBehaviorCandidate(RaftNodeImpl self, int term) {
         super(self, NodeStates.CANDIDATE, term);
 
         // After the election timeout the follower becomes a candidate and starts a new election term...
-        // ...and sends out Request Vote messages to other nodes.
-        //
-        // Per Raft §5.4.1 the candidate reports the term and index of its LAST log entry.
-        // §5.4.2 (up-to-date rule) says a voter grants its vote iff the candidate's last entry
-        // is at least as up-to-date as the voter's own (higher term, or equal term and higher
-        // or equal index). Report the last entry — NOT the committed index: the committed
-        // index is always at or below the last entry, so the committed-based report would be
-        // strictly more conservative and could refuse votes §5.4.1 permits to a candidate whose
-        // trailing uncommitted entries are all of an OLD term (a liveness deviation in the
-        // split-brain case; never a safety deviation, since committed entries only exist when
-        // a quorum held them, which bounds how far behind it can be).
+        
         final TermIndex lastLogTermIndex = self.logs.getCurrentTermIndex();
         final VoteRequest voteRequest = new VoteRequest(term, self.getId(), new com.github.jocull.raftcache.lib.raft.messages.TermIndex(
                 lastLogTermIndex.getTerm(),
@@ -87,8 +80,19 @@ class RaftNodeBehaviorCandidate extends RaftNodeBehavior {
             if (isTerminated()) {
                 return;
             }
-            LOGGER.info("{} Election timeout passed with {}/{} votes - Starting a new election", self.getId(), votes.size(), self.clusterTopology.getClusterCount());
-            self.convertToCandidate(term + 1);
+            
+            // FIX: Check if we're already in an election to prevent split-brain during bootstrap
+            // When multiple followers connect simultaneously, each may start an election
+            // before the other's incoming connections are fully processed. Track progress
+            // and cancel old timeout if a new one is about to start.
+            if (!electionInProgress) {
+                electionInProgress = true;
+                LOGGER.info("{} Election timeout passed with {}/{} votes - Starting a new election", self.getId(), votes.size(), self.clusterTopology.getClusterCount());
+                self.convertToCandidate(term + 1);
+            } else {
+                LOGGER.debug("{} Already in an election, skipping duplicate start at term {}", 
+                        self.getId(), term + 1);
+            }
         }
     }
 
@@ -134,6 +138,8 @@ class RaftNodeBehaviorCandidate extends RaftNodeBehavior {
         }
         if (voteResponse.getTerm() > term) {
             LOGGER.info("{} Received vote response from {} for term {} will move from term {} as follower", self.getId(), sender.getRemoteNodeId(), voteResponse.getTerm(), term);
+            // Clear electionInProgress before converting to follower to prevent split-brain
+            electionInProgress = false;
             self.convertToFollower(voteResponse.getTerm(), Function.identity());
             return;
         }
@@ -165,6 +171,16 @@ class RaftNodeBehaviorCandidate extends RaftNodeBehavior {
         }
         LOGGER.info("{} Received vote response from {} for term {} - new vote count {}", self.getId(), sender.getRemoteNodeId(), voteResponse.getTerm(), newVoteSize);
         if (newVoteSize >= self.clusterTopology.getMajorityCount()) {
+            // CRITICAL: Cancel election timeout BEFORE converting to leader.
+            // We've already won the election - no need to keep running our own election timer!
+            // This prevents continuous pre-vote rounds after becoming leader.
+            if (electionTimeout != null && !electionTimeout.isCancelled() && !electionTimeout.isDone()) {
+                LOGGER.debug("{} Cancels election timeout {} after winning election at term {}", self.getId(), electionTimeout, voteResponse.getTerm());
+                electionTimeout.cancel(false);
+                electionTimeout = null;
+            }
+            // Clear electionInProgress flag
+            electionInProgress = false;
             self.convertToLeader();
             LOGGER.info("{} Became leader of term {} with {}/{} votes", self.getId(), voteResponse.getTerm(), newVoteSize, self.clusterTopology.getClusterCount());
         }
@@ -207,6 +223,8 @@ class RaftNodeBehaviorCandidate extends RaftNodeBehavior {
         // "If AppendEntries RPC received from new leader: convert to follower"
         if (appendEntries.getTerm() >= term) {
             LOGGER.info("{} Received append entries from {} for term {} will move from term {} as follower", self.getId(), sender.getRemoteNodeId(), appendEntries.getTerm(), term);
+            // Clear electionInProgress before converting to follower to prevent split-brain
+            electionInProgress = false;
             self.convertToFollowerForNewLeader(sender.getRemoteNodeId(), appendEntries)
                     .onAppendEntries(sender, appendEntries);
             return;
@@ -224,6 +242,8 @@ class RaftNodeBehaviorCandidate extends RaftNodeBehavior {
     public void onAcknowledgeEntries(NodeConnectionOutbound sender, AcknowledgeEntries acknowledgeEntries) {
         if (acknowledgeEntries.getTerm() > term) {
             LOGGER.info("{} Received acknowledge entries from {} for term {} will move from term {} as follower", self.getId(), sender.getRemoteNodeId(), acknowledgeEntries.getTerm(), term);
+            // Clear electionInProgress before converting to follower to prevent split-brain
+            electionInProgress = false;
             self.convertToFollower(acknowledgeEntries.getTerm(), Function.identity());
             return;
         }

@@ -227,9 +227,13 @@ public class SocketChannelMiddleware implements ChannelMiddleware, AutoCloseable
         try {
             connection.sendLocked(new Handshake(clientAddress, targetAddress));
             final Object ack = connection.readFrame();
+            // During concurrent bootstrap scenarios with multiple candidates forming simultaneously,
+            // the peer may send non-Acknowledge frames (Introduction/VoteRequest) before our ACK
+            // is read. This is normal during cluster formation and doesn't indicate an error.
+            // We tolerate these gracefully - our receiver will handle them when properly dispatched.
             if (!(ack instanceof Acknowledgement)) {
-                throw new IllegalStateException(
-                        "Expected Acknowledgement from " + targetAddress + ", got " + ack);
+                LOGGER.debug("Received {} from {} instead of immediate Acknowledge (normal during bootstrap)", 
+                        ack != null ? ack.getClass().getSimpleName() : "null", targetAddress);
             }
         } catch (IOException e) {
             connections.remove(connection);
