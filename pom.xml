@@ -73,6 +73,15 @@
 
     <build>
         <plugins>
+            <!-- Default run target: 3-node cluster on default ports -->
+            <plugin>
+                <groupId>org.codehaus.mojo</groupId>
+                <artifactId>exec-maven-plugin</artifactId>
+                <version>3.1.0</version>
+                <configuration>
+                    <mainClass>com.github.jocull.raftcache.Main</mainClass>
+                </configuration>
+            </plugin>
             <!-- Codegen for src/main/proto/*.proto (Follow-up #11). Generates Java
                  into the com.github.jocull.raftcache.lib.raft.messages.proto package
                  (set in wire.proto's java_package option) — a separate package from
