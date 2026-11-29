@@ -1,0 +1,754 @@
+package com.github.jocull.raftcache.lib.client;
+
+import com.github.jocull.raftcache.lib.cache.NoLeaderException;
+import com.github.jocull.raftcache.lib.cache.RemoteCacheClient;
+import com.github.jocull.raftcache.lib.communication.KeyDataOutput;
+import com.github.jocull.raftcache.lib.topology.NodeAddress;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
+
+import java.nio.ByteBuffer;
+import java.nio.charset.StandardCharsets;
+import java.security.SecureRandom;
+import java.time.Duration;
+import java.util.ArrayList;
+import java.util.Collections;
+import java.util.List;
+import java.util.Map;
+import java.util.Objects;
+import java.util.concurrent.BrokenBarrierException;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.CyclicBarrier;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
+import java.util.concurrent.atomic.AtomicLong;
+
+/**
+ * The deterministic mixed-workload engine of {@code STRESS-CHAOS.md} §4 and
+ * {@code REMOTE-CLIENT-D-PROCESS-BOUNDARY.md} §2.5 — <em>main scope by necessity</em>:
+ * a main-scope CLI cannot reference a test-scope class. Today's scenario tests import
+ * it, and the future {@code ClientMain bench} sub-command wraps this very class; both
+ * parse their flags through the one shared {@link DriverOptions#fromFlags} grammar
+ * (no second parser).
+ *
+ * <h2>Model (§4)</h2>
+ * <ul>
+ *   <li><b>Clients</b> — T writer threads (default T = 4), each owning <em>its own</em>
+ *       {@link RemoteCacheClient}: one client per thread by design, modelling "a
+ *       collection of stress apps hitting the servers", not one connection (shared-
+ *       instance thread safety is unaudited, §7). All clients close in {@code finally},
+ *       even on a thread fault.</li>
+ *   <li><b>Keyspace</b> — K keys named {@code k-0} .. {@code k-K-1} (default K = 4096),
+ *       each op's key drawn from a per-thread {@link SecureRandom} seeded
+ *       {@code seed ^ threadId-constant}: the op stream of a (seed, thread) pair is
+ *       reproducible.</li>
+ *   <li><b>Values</b> — derived, never random: {@code value(key, seq) = hex(key) ‖ seq ‖ seed},
+ *       emitted as ASCII bytes: the hex digits of the key, then the write's sequence
+ *       number and the run's seed, each as 16 zero-padded hex digits. Well under the
+ *       256 B value bound for the spec'd keyspace. Every byte a client writes thus
+ *       exists in the journal, so verification is byte-exact against the ledger (§5) —
+ *       no sampling.</li>
+ *   <li><b>Mix</b> — the {@code --mix} tuple over (put, get, delete, expire); default
+ *       {@code 6:2:1:1} = the §4 mix (60/20/10/10).</li>
+ *   <li><b>TTLs</b> — every EXPIRE sets {@code duration + 60 s}: long enough that
+ *       expiry never flips a key's expected state mid-scenario or during verification.
+ *       The expiration <em>path</em> itself is pinned deterministically by the existing
+ *       TTL tests on the {@code ClusterKit(MutableClock)} variant — a deliberate
+ *       determinism choice, recorded in §4.</li>
+ * </ul>
+ *
+ * <h2>Phase machine (§4 load shaping)</h2>
+ * <ol>
+ *   <li><b>ramp</b> — the first 20% of the duration, linear 0 → target rate (floored
+ *       at 1/16 of target so the first ops are not an era apart);</li>
+ *   <li><b>steady</b> — the target aggregate ops/s. When {@code burstPercent > 0},
+ *       the run's <em>final</em> {@code burstPercent}% runs at 2× target; when 0 there
+ *       is no burst.</li>
+ *   <li><b>quiesce</b> — the phase clock stops; {@link #run()} returns only after every
+ *       writer thread has joined, so in-flight ops complete before the report.</li>
+ * </ol>
+ * Pacing is slot-based per thread: each writer advances its own next-op slot by
+ * {@code threads / currentRate} seconds, so the aggregate rate tracks the target
+ * across phase boundaries without a shared rate limiter.
+ *
+ * <h2>Writes, retries, and the ledger seam</h2>
+ * Every write op (PUT, DELETE, EXPIRE) receives a <em>driver-global</em> strictly
+ * increasing sequence number (see {@link #nextSeq()}: per-thread counters would collide
+ * across threads on the same key — byte-identical values would break the impossible-
+ * value check — and global seq makes each {@code (key, seq)} identity unique for the
+ * per-key history fold). A write failing with a <em>retryable</em> cause —
+ * {@link TimeoutException} (peer silent past the request timeout) or
+ * {@link NoLeaderException} (discovery found no leader) — is retried with the <em>same
+ * key, fresh seq</em>, up to {@code maxAttempts} times; still failing after the final
+ * attempt, it is <b>abandoned</b>: counted and surfaced via the listener, and
+ * deliberately <em>not</em> recorded as resolved (the journal holds only resolved ops
+ * plus the bounded abandoned count, §4). Every <em>resolved</em> (ACKed) write is
+ * surfaced via {@link Listener#onResolved} — the seam the test-scope harness
+ * implements as its {@code DurabilityLedger}, which keeps the driver buildable for
+ * {@code ClientMain} without harness code on the classpath.
+ *
+ * <h2>Read-your-own-write and "no impossible value" (§5)</h2>
+ * After each ACKed PUT/DELETE the issuing thread reads the key back — and every plain
+ * GET is checked at the same time — asserting the observed value is one this run's
+ * <em>resolved</em> puts established for that key (the driver keeps
+ * {@link #knownValues} of them, populated before the same op's readback and visible
+ * across threads). Under shared keys this is the §5 "no impossible value" check (strict
+ * read-your-own-write holds only single-writer-per-key; a concurrent legitimate
+ * overwrite or delete may change what the readback sees, so absence is not a violation
+ * and any <em>present</em> value simply must be a journal-established one).
+ *
+ * <p>Soundness premise: any value on a node traces to a resolved put of the run. An
+ * abandoned attempt either never entered the committed log (client timeout before
+ * commit) or sits <em>earlier</em> in the log than the resolved op that superseded it —
+ * apply is in log order, so a value never written by a resolved put cannot survive in
+ * the final state. The premise holds exactly when <b>zero writes are abandoned</b>;
+ * S0 asserts precisely that, which is what licenses the byte-exact fold against the
+ * journal.
+ *
+ * <h2>Scope discipline</h2>
+ * The driver <em>reports</em>, never gates: soft SLOs (S0 p99 ACK ≤ 250 ms) live in the
+ * {@link RunReport}, violations and abandons are counts and listener calls. Failing the
+ * run belongs to the test-scope verifier ({@code SCOPE.md} decision #4: SLOs reported,
+ * correctness bars asserted by the harness).
+ */
+public final class WorkloadDriver {
+
+    private static final Logger log = LoggerFactory.getLogger(WorkloadDriver.class);
+
+    /** The data field every verb writes — {@code KeyDataInput} "value" field (client B §4). */
+    public static final String VALUE_FIELD = "value";
+
+    /** One value the verification fold may legitimately observe per key. */
+    public interface ResolvedOp {
+        Verb verb();
+
+        String key();
+
+        long seq();
+
+        /** The exact bytes a resolved PUT wrote; {@code null} for DELETE/EXPIRE. */
+        byte[] value();
+    }
+
+    /**
+     * Observation seam into one run, implemented (in test scope) by the harness's
+     * {@code DurabilityLedger}. All methods have safe no-op defaults and are invoked
+     * concurrently from the writer threads — implementations must be thread-safe.
+     * The driver never throws on a hook; a hook fault is caught, logged, and swallowed
+     * so one listener bug can never crash the run. Pass {@link #NOOP} for runs that
+     * only want a {@link RunReport}.
+     */
+    public interface Listener {
+        /** The do-nothing listener (the default when no listener is supplied). */
+        Listener NOOP = new Listener() {
+        };
+        /**
+         * A write op was ACKed: committed by a majority <em>and</em> applied on the
+         * leader (apply-then-acknowledge, client B). The journal's per-key history is
+         * "resolved ops, ack order" — the expected final state is its last-wins fold:
+         * PUT sets the value, DELETE removes it, EXPIRE changes nothing (TTL ≥ run + 60 s).
+         */
+        default void onResolved(ResolvedOp op) {
+        }
+
+        /**
+         * A write op failed with a retryable cause on one attempt and will be retried
+         * (same key, fresh seq). Overridden for bounded counting/telemetry only.
+         */
+        default void onRetry(Verb verb, String key, int attempt, Throwable cause) {
+        }
+
+        /**
+         * A write op failed after <em>all</em> its attempts (or with a non-retryable
+         * cause): it is abandoned, counted, and NOT in the journal. S0 asserts the
+         * total is zero; under chaos scenarios it is reported with a bounded sample.
+         */
+        default void onAbandoned(Verb verb, String key, Throwable lastCause) {
+            log.warn("WorkloadDriver: abandoning {} {} after failed attempts (last cause: {})",
+                    verb, key, lastCause);
+        }
+
+        /**
+         * A read (RAW readback or plain GET) observed a value that no resolved PUT of
+         * this run established for that key — the §5 "impossible value".
+         */
+        default void onRawViolation(String key, byte[] observed) {
+            log.warn("WorkloadDriver: impossible value observed for key {} ({} bytes)",
+                    key, observed.length);
+        }
+    }
+
+    /**
+     * One run's outcome: counts (from the listener's perspective, re-echoed) and the
+     * soft SLO numbers the scenario report prints. Never throws, never gates: the
+     * harness verifies from the journal, this report carries the numbers.
+     */
+    public static final class RunReport {
+        private final DriverOptions options;
+        private final long elapsedNanos;
+        private final long resolvedPut;
+        private final long resolvedGet;
+        private final long resolvedDelete;
+        private final long resolvedExpire;
+        private final long writesAbandoned;
+        private final long rawViolations;
+        private final double p50AckMs;
+        private final double p99AckMs;
+        private final double aggOpsPerSec;
+
+        RunReport(DriverOptions options, long elapsedNanos,
+                  long resolvedPut, long resolvedGet, long resolvedDelete, long resolvedExpire,
+                  long writesAbandoned, long rawViolations,
+                  double p50AckMs, double p99AckMs, double aggOpsPerSec) {
+            this.options = options;
+            this.elapsedNanos = elapsedNanos;
+            this.resolvedPut = resolvedPut;
+            this.resolvedGet = resolvedGet;
+            this.resolvedDelete = resolvedDelete;
+            this.resolvedExpire = resolvedExpire;
+            this.writesAbandoned = writesAbandoned;
+            this.rawViolations = rawViolations;
+            this.p50AckMs = p50AckMs;
+            this.p99AckMs = p99AckMs;
+            this.aggOpsPerSec = aggOpsPerSec;
+        }
+
+        public DriverOptions options() {
+            return options;
+        }
+
+        public Duration elapsed() {
+            return Duration.ofNanos(elapsedNanos);
+        }
+
+        public long resolvedPut() {
+            return resolvedPut;
+        }
+
+        public long resolvedGet() {
+            return resolvedGet;
+        }
+
+        public long resolvedDelete() {
+            return resolvedDelete;
+        }
+
+        public long resolvedExpire() {
+            return resolvedExpire;
+        }
+
+        /** Resolved PUT + DELETE + EXPIRE ops — the writes the journal folds. */
+        public long resolvedWrites() {
+            return resolvedPut + resolvedDelete + resolvedExpire;
+        }
+
+        /** Resolved PUT + DELETE + EXPIRE + GET ops — every op that completed. */
+        public long resolvedTotal() {
+            return resolvedPut + resolvedGet + resolvedDelete + resolvedExpire;
+        }
+
+        /** Writes that failed all {@code maxAttempts}: must be 0 for S0's fold premise. */
+        public long writesAbandoned() {
+            return writesAbandoned;
+        }
+
+        /** "No impossible value" violations (RAW readbacks and plain GETs). */
+        public long rawViolations() {
+            return rawViolations;
+        }
+
+        public double p50AckMs() {
+            return p50AckMs;
+        }
+
+        public double p99AckMs() {
+            return p99AckMs;
+        }
+
+        public double aggOpsPerSec() {
+            return aggOpsPerSec;
+        }
+
+        /**
+         * S0's soft SLO ({@code STRESS-CHAOS.md} §5): p99 write-ACK ≤ 250 ms. <b>Reported,
+         * never gated</b> ({@code SCOPE.md} #4) — this builds the verdict string the
+         * scenario logs; nothing here can fail a test.
+         */
+        public String p99AckSloVerdict() {
+            final boolean met = p99AckMs <= 250.0;
+            return "p99 ack " + String.format("%.1f ms", p99AckMs)
+                    + " vs soft SLO ≤ 250 ms → " + (met ? "MET (soft, not gating)" : "MISSED (soft, not gating)");
+        }
+
+        @Override
+        public String toString() {
+            return "RunReport{options=" + options
+                    + ", elapsed=" + elapsed()
+                    + ", resolved=put:" + resolvedPut + " get:" + resolvedGet
+                    + " delete:" + resolvedDelete + " expire:" + resolvedExpire
+                    + ", abandoned=" + writesAbandoned
+                    + ", rawViolations=" + rawViolations
+                    + ", p50=" + String.format("%.1f ms", p50AckMs)
+                    + ", p99=" + String.format("%.1f ms", p99AckMs)
+                    + ", agg=" + String.format("%.1f ops/s", aggOpsPerSec)
+                    + ", " + p99AckSloVerdict() + '}';
+        }
+    }
+
+    // ---------------------------------------------------------------------------
+    // Run state (main-thread fields; the per-thread WriterResult slots carry the
+    // thread-touched counters — no synchronization needed on them, joined before read)
+    // ---------------------------------------------------------------------------
+
+    private final List<NodeAddress> bootstrap;
+    private final DriverOptions options;
+    private final Listener listener;
+    private final AtomicLong seqCounter = new AtomicLong();
+    /**
+     * The values a resolved PUT of this run established, keyed, for the "no impossible
+     * value" check. {@link ByteBuffer} gives content equality without copying. Written
+     * before the same op's readback; visible across threads (ConcurrentHashMap) so a
+     * concurrent legitimate writer's value is seen, not flagged.
+     */
+    private final Map<String, java.util.Set<ByteBuffer>> knownValues = new ConcurrentHashMap();
+
+    public WorkloadDriver(List<NodeAddress> bootstrap, DriverOptions options, Listener listener) {
+        if (bootstrap == null || bootstrap.isEmpty()) {
+            throw new IllegalArgumentException("bootstrap must not be empty");
+        }
+        this.bootstrap = List.copyOf(bootstrap);
+        this.options = Objects.requireNonNull(options, "options");
+        this.listener = listener == null ? Listener.NOOP : listener;
+    }
+
+    /**
+     * Runs the full phase machine (ramp → steady → optional burst → quiesce) and returns
+     * the report. Blocks for {@code duration} plus thread bring-up/drain. All T clients
+     * are closed before returning, even if a writer thread faults. Does not throw for
+     * workload outcomes — those surface as counts and listener calls.
+     */
+    public RunReport run() {
+        final long startNs = System.nanoTime();
+        final long runNanos = options.duration().toNanos();
+        final long endNs = startNs + runNanos;
+        // Ramp: first 20% of the duration (§4: ramp ≤ 20%), linear 0 → target.
+        final long rampEndNs = startNs + Math.min(runNanos / 5L, runNanos);
+        // Burst: the run's final burstPercent% at 2× target (0 → no burst).
+        final long burstSpanNs = runNanos * options.burstPercent() / 100L;
+        final long burstStartNs = endNs - burstSpanNs;
+
+        final int T = options.threads();
+        final WriterResult[] slots = new WriterResult[T];
+        final List<Thread> writers = new ArrayList<>(T);
+        final CyclicBarrier go = new CyclicBarrier(T + 1);
+        for (int id = 0; id < T; id++) {
+            slots[id] = new WriterResult();
+            final int threadId = id;
+            final WriterResult slot = slots[id];
+            writers.add(new Thread(
+                    () -> writerLoop(threadId, slot, startNs, endNs, rampEndNs, burstStartNs, go),
+                    "workload-writer-" + id));
+        }
+        writers.forEach(Thread::start);
+        try {
+            go.await(); // release the writers together (the T+1th barrier party is this thread)
+        } catch (InterruptedException interrupted) {
+            Thread.currentThread().interrupt();
+        } catch (BrokenBarrierException impossible) {
+            throw new AssertionError(impossible);
+        }
+        try {
+            for (Thread writer : writers) {
+                writer.join();
+            }
+        } catch (InterruptedException interrupted) {
+            Thread.currentThread().interrupt();
+        }
+        final long elapsedNanos = Math.max(0L, System.nanoTime() - startNs);
+
+        final long p = sum(slots, r -> r.resolvedPut);
+        final long g = sum(slots, r -> r.resolvedGet);
+        final long d = sum(slots, r -> r.resolvedDelete);
+        final long e = sum(slots, r -> r.resolvedExpire);
+        final long abandoned = sum(slots, r -> r.abandoned);
+        final long violations = sum(slots, r -> r.rawViolations);
+
+        final List<Long> ackNanos = new ArrayList<>();
+        for (WriterResult slot : slots) {
+            ackNanos.addAll(slot.ackLatencyNanos);
+        }
+        Collections.sort(ackNanos);
+        final double p50 = quantile(ackNanos, 0.50);
+        final double p99 = quantile(ackNanos, 0.99);
+        final double seconds = elapsedNanos / 1e9;
+        final double agg = seconds > 0 ? (p + g + d + e) / seconds : 0.0;
+
+        final RunReport report = new RunReport(options, elapsedNanos, p, g, d, e,
+                abandoned, violations, p50, p99, agg);
+        log.info("WorkloadDriver: {}", report);
+        return report;
+    }
+
+    // ---------------------------------------------------------------------------
+    // Per-thread writer loop
+    // ---------------------------------------------------------------------------
+
+    private void writerLoop(int id, WriterResult slot, long startNs, long endNs,
+                            long rampEndNs, long burstStartNs, CyclicBarrier go) {
+        // One client per thread (§4): shared-instance thread safety is unaudited.
+        final RemoteCacheClient client = new RemoteCacheClient(bootstrap, options.requestTimeout());
+        try {
+            try {
+                go.await();
+            } catch (BrokenBarrierException broken) {
+                // Another writer threw before the bar — every waiter breaks; the run is
+                // short-circuited, so stop generating work.
+                log.error("WorkloadDriver: go-barrier broken (writer {} bailing out): {}", id, broken);
+                return;
+            }
+            final SecureRandom random = new SecureRandom(seedBytes(options.seed(), id));
+            final int mixTotal = options.mixPut() + options.mixGet() + options.mixDelete() + options.mixExpire();
+            final Duration ttl = options.duration().plusSeconds(60); // §4: TTL ≥ run + 60 s
+            long nextSlotNs = startNs;
+            while (!Thread.currentThread().isInterrupted()) {
+                final long nowNs = System.nanoTime();
+                if (nowNs >= endNs) {
+                    return; // phase clock done; quiesce = join on the caller side
+                }
+                // Pacing: wait for this thread's next slot (clamped when the phase
+                // boundary passed while we waited).
+                final long waitNs = nextSlotNs - nowNs;
+                if (waitNs > 0) {
+                    TimeUnit.NANOSECONDS.sleep(waitNs);
+                    nextSlotNs = System.nanoTime();
+                } else {
+                    nextSlotNs = nowNs;
+                }
+                executeOne(client, slot, random, mixTotal, ttl, nowNs);
+                // Advance the slot by this thread's share of one op at the phase rate.
+                final double rate = phaseRate(nowNs, startNs, rampEndNs, burstStartNs);
+                final double perThread = Math.max(rate / options.threads(), 1.0);
+                nextSlotNs += (long) (1_000_000_000.0 / perThread);
+            }
+        } catch (InterruptedException interrupted) {
+            Thread.currentThread().interrupt();
+        } finally {
+            client.close();
+        }
+    }
+
+    private void executeOne(RemoteCacheClient client, WriterResult slot, SecureRandom random,
+                            int mixTotal, Duration ttl, long nowNs) {
+        final String key = keyOf(random.nextInt(options.keySpace()));
+        final int pick = random.nextInt(mixTotal);
+        if (pick < options.mixPut()) {
+            writePut(client, slot, key);
+        } else if (pick < options.mixPut() + options.mixGet()) {
+            readGet(client, slot, key);
+        } else if (pick < options.mixPut() + options.mixGet() + options.mixDelete()) {
+            writeDelete(client, slot, key);
+        } else {
+            writeExpire(client, slot, key, ttl);
+        }
+    }
+
+    // ---------------------------------------------------------------------------
+    // Write ops (PUT/DELETE/EXPIRE) — retry ≤ maxAttempts, fresh seq per attempt
+    // ---------------------------------------------------------------------------
+
+    private void writePut(RemoteCacheClient client, WriterResult slot, String key) {
+        byte[] value = null;
+        long seq = Long.MIN_VALUE;
+        Throwable last = null;
+        for (int attempt = 1; attempt <= options.maxAttempts(); attempt++) {
+            slot.writesAttempted++;
+            seq = nextSeq();
+            value = encodeValue(key, seq);
+            final long t0 = System.nanoTime();
+            try {
+                client.put(key, Map.of(VALUE_FIELD, value)).join();
+                recordAck(slot, System.nanoTime() - t0);
+                slot.resolvedPut++;
+                rememberValue(key, value); // before the readback: the check must see it
+                fireResolved(Verb.PUT, key, seq, value);
+                rawReadback(client, key, slot);
+                return;
+            } catch (RuntimeException failure) {
+                last = unwrap(failure);
+                if (isRetryable(last)) {
+                    fireRetry(Verb.PUT, key, attempt, last);
+                } else {
+                    break; // non-retryable: stop attempting immediately
+                }
+            }
+        }
+        abandon(slot, Verb.PUT, key, last);
+    }
+
+    private void writeDelete(RemoteCacheClient client, WriterResult slot, String key) {
+        long seq = Long.MIN_VALUE;
+        Throwable last = null;
+        for (int attempt = 1; attempt <= options.maxAttempts(); attempt++) {
+            slot.writesAttempted++;
+            seq = nextSeq();
+            final long t0 = System.nanoTime();
+            try {
+                client.delete(key).join();
+                recordAck(slot, System.nanoTime() - t0);
+                slot.resolvedDelete++;
+                fireResolved(Verb.DELETE, key, seq, null);
+                rawReadback(client, key, slot);
+                return;
+            } catch (RuntimeException failure) {
+                last = unwrap(failure);
+                if (isRetryable(last)) {
+                    fireRetry(Verb.DELETE, key, attempt, last);
+                } else {
+                    break;
+                }
+            }
+        }
+        abandon(slot, Verb.DELETE, key, last);
+    }
+
+    private void writeExpire(RemoteCacheClient client, WriterResult slot, String key, Duration ttl) {
+        long seq = Long.MIN_VALUE;
+        Throwable last = null;
+        for (int attempt = 1; attempt <= options.maxAttempts(); attempt++) {
+            slot.writesAttempted++;
+            seq = nextSeq();
+            final long t0 = System.nanoTime();
+            try {
+                client.expire(key, ttl).join();
+                recordAck(slot, System.nanoTime() - t0);
+                slot.resolvedExpire++;
+                fireResolved(Verb.EXPIRE, key, seq, null);
+                return; // no readback for EXPIRE (§5: readback after ACKed put/delete)
+            } catch (RuntimeException failure) {
+                last = unwrap(failure);
+                if (isRetryable(last)) {
+                    fireRetry(Verb.EXPIRE, key, attempt, last);
+                } else {
+                    break;
+                }
+            }
+        }
+        abandon(slot, Verb.EXPIRE, key, last);
+    }
+
+    // ---------------------------------------------------------------------------
+    // Read path + the "no impossible value" check (§5)
+    // ---------------------------------------------------------------------------
+
+    private void readGet(RemoteCacheClient client, WriterResult slot, String key) {
+        try {
+            final KeyDataOutput view = client.get(key).join().orElse(null);
+            slot.resolvedGet++;
+            checkValue(key, view, slot);
+        } catch (RuntimeException failure) {
+            // A failed read is not a violation and not an abandoned write; the op is
+            // simply not counted as resolved. S0's hard bars are on writes/values.
+            log.warn("WorkloadDriver: GET {} failed: {}", key, rootMessage(failure));
+        }
+    }
+
+    /**
+     * RAW readback after an ACKed put/delete (§5): the observed value, if any, must be
+     * one this run's resolved puts established; <em>absence</em> is never a violation
+     * (a concurrent DELETE is a legitimate overwrite of a PUT, and vice versa).
+     */
+    private void rawReadback(RemoteCacheClient client, String key, WriterResult slot) {
+        try {
+            final KeyDataOutput view = client.get(key).join().orElse(null);
+            checkValue(key, view, slot);
+        } catch (RuntimeException failure) {
+            log.warn("WorkloadDriver: RAW readback of {} failed: {}", key, rootMessage(failure));
+        }
+    }
+
+    private void checkValue(String key, KeyDataOutput view, WriterResult slot) {
+        if (view == null) {
+            return; // absent — legitimate under shared keys
+        }
+        final byte[] observed = view.getData() == null ? null : view.getData().get(VALUE_FIELD);
+        if (observed == null) {
+            return;
+        }
+        final java.util.Set<ByteBuffer> known = knownValues.get(key);
+        if (known == null || !known.contains(ByteBuffer.wrap(observed))) {
+            // A value no resolved put of this run wrote — impossible under the
+            // zero-abandon premise (S0 asserts it), so flag it.
+            slot.rawViolations++;
+            fireViolation(key, observed);
+        }
+    }
+
+    // ---------------------------------------------------------------------------
+    // Small machinery
+    // ---------------------------------------------------------------------------
+
+    /** Driver-global strictly increasing seq (see class javadoc for why not per-thread). */
+    private long nextSeq() {
+        return seqCounter.incrementAndGet();
+    }
+
+    /** Per-thread secure-seed bytes: {@code seed ^ threadId-constant} as 8 big-endian bytes. */
+    private static byte[] seedBytes(long seed, int threadId) {
+        final long mixed = seed ^ (threadId * 0x9E3779B97F4A7C15L);
+        final byte[] bytes = new byte[8];
+        for (int i = 0; i < 8; i++) {
+            bytes[i] = (byte) (mixed >>> (8 * i));
+        }
+        return bytes;
+    }
+
+    /** The {@code k-<n>} keyspace (DriverOptions javadoc: keys are {@code k-0}..{@code k-K-1}). */
+    private static String keyOf(int n) {
+        return "k-" + n;
+    }
+
+    /**
+     * {@code value(key, seq) = hex(key) ‖ seq ‖ seed} as ASCII bytes — the §4 derivation:
+     * hex of the key text, then seq and seed each as 16 zero-padded hex digits.
+     */
+    private byte[] encodeValue(String key, long seq) {
+        final StringBuilder sb = new StringBuilder(key.length() * 2 + 32);
+        final byte[] keyBytes = key.getBytes(StandardCharsets.UTF_8);
+        for (byte b : keyBytes) {
+            sb.append(Character.forDigit((b >> 4) & 0xF, 16));
+            sb.append(Character.forDigit(b & 0xF, 16));
+        }
+        sb.append(String.format("%016x", seq));
+        sb.append(String.format("%016x", options.seed()));
+        return sb.toString().getBytes(StandardCharsets.US_ASCII);
+    }
+
+    /** The aggregate rate in ops/s at {@code nowNs} (per §4 phase machine). */
+    private double phaseRate(long nowNs, long startNs, long rampEndNs, long burstStartNs) {
+        if (nowNs < burstStartNs) {
+            if (nowNs < rampEndNs) {
+                final long rampSpan = Math.max(1L, rampEndNs - startNs);
+                final double frac = Math.min(1.0, (double) (nowNs - startNs) / rampSpan);
+                return options.rate() * Math.max(frac, 1.0 / 16.0); // floor: no op an era apart
+            }
+            return options.rate();
+        }
+        return 2.0 * options.rate(); // burst window
+    }
+
+    private static boolean isRetryable(Throwable t) {
+        return t instanceof TimeoutException || t instanceof NoLeaderException;
+    }
+
+    private static Throwable unwrap(Throwable t) {
+        Throwable root = t;
+        while (root instanceof java.util.concurrent.CompletionException ce && ce.getCause() != null) {
+            root = ce.getCause();
+        }
+        return root;
+    }
+
+    private static String rootMessage(Throwable t) {
+        final Throwable root = unwrap(t);
+        return root == null ? "null" : root.getClass().getSimpleName() + (root.getMessage() == null ? "" : ": " + root.getMessage());
+    }
+
+    private void rememberValue(String key, byte[] value) {
+        knownValues.computeIfAbsent(key, k -> java.util.Collections.synchronizedSet(new java.util.HashSet<>()))
+                .add(ByteBuffer.wrap(value));
+    }
+
+    // --- listener fan-out (a hook fault must never crash the run) --------------
+
+    private void fireResolved(Verb verb, String key, long seq, byte[] value) {
+        try {
+            listener.onResolved(new ResolvedOp() {
+                @Override
+                public Verb verb() {
+                    return verb;
+                }
+
+                @Override
+                public String key() {
+                    return key;
+                }
+
+                @Override
+                public long seq() {
+                    return seq;
+                }
+
+                @Override
+                public byte[] value() {
+                    return value;
+                }
+            });
+        } catch (RuntimeException hookFault) {
+            log.warn("WorkloadDriver: onResolved hook fault (op {} {} seq {}): {}",
+                    verb, key, seq, rootMessage(hookFault));
+        }
+    }
+
+    private void fireRetry(Verb verb, String key, int attempt, Throwable cause) {
+        try {
+            listener.onRetry(verb, key, attempt, cause);
+        } catch (RuntimeException hookFault) {
+            log.warn("WorkloadDriver: onRetry hook fault (op {} {} attempt {}): {}",
+                    verb, key, attempt, rootMessage(hookFault));
+        }
+    }
+
+    private void abandon(WriterResult slot, Verb verb, String key, Throwable last) {
+        slot.abandoned++;
+        try {
+            listener.onAbandoned(verb, key, last);
+        } catch (RuntimeException hookFault) {
+            log.warn("WorkloadDriver: onAbandoned hook fault (op {} {}): {}",
+                    verb, key, rootMessage(hookFault));
+        }
+    }
+
+    private void fireViolation(String key, byte[] observed) {
+        try {
+            listener.onRawViolation(key, observed);
+        } catch (RuntimeException hookFault) {
+            log.warn("WorkloadDriver: onRawViolation hook fault (key {}): {}", key, rootMessage(hookFault));
+        }
+    }
+
+    private void recordAck(WriterResult slot, long nanos) {
+        slot.ackLatencyNanos.add(nanos);
+    }
+
+    private static long sum(WriterResult[] slots, java.util.function.ToLongFunction<WriterResult> f) {
+        long total = 0;
+        for (WriterResult slot : slots) {
+            total += f.applyAsLong(slot);
+        }
+        return total;
+    }
+
+    private static double quantile(List<Long> sortedNanos, double q) {
+        if (sortedNanos.isEmpty()) {
+            return 0.0;
+        }
+        final int rank = (int) Math.min(sortedNanos.size() - 1, Math.round(q * (sortedNanos.size() - 1)));
+        return sortedNanos.get(rank) / 1e6;
+    }
+
+    /**
+     * Per-thread counters and latency samples — owned by one writer thread, read by the
+     * main thread only after {@code join()} (happens-before via thread termination).
+     * No internal synchronization.
+     */
+    private static final class WriterResult {
+        long resolvedPut;
+        long resolvedGet;
+        long resolvedDelete;
+        long resolvedExpire;
+        long writesAttempted;
+        long abandoned;
+        long rawViolations;
+        final List<Long> ackLatencyNanos = new ArrayList<>();
+    }
+}
