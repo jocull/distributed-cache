@@ -106,7 +106,7 @@ properties are named precisely so nobody overclaims:
 
 | Property | Claim this harness makes |
 |---|---|
-| **Durability (Raft-level)** | A verb the cluster **ACKed** (its future completed successfully) is readable with its value after the leader dies, a failover occurs, and partitions heal. *This is committed-entry durability over the in-memory state machine.* Disk durability is **out of scope**: Follow-up #2 (spill to a durable store) is user-deferred, and there is no disk sink to test (recorded, STRESS-CHAOS §5 stage H) |
+| **Durability (Raft-level)** | A verb the cluster **ACKed** (its future completed successfully) is readable with its value after the leader dies, a failover occurs, and partitions heal. *This is committed-entry durability over the in-memory state machine.* Disk durability is **out of scope**: Follow-up #2 (spill to a durable store) is user-deferred, and there is no disk sink to test (recorded, STRESS-CHAOS §6 stage H2) |
 | **Safety** | No key ever holds a value that was never part of its operation history (no torn/impossible values); **at most one leader per term** survives every scenario — including every restore (`assertAtMostOneLeaderPerTerm`, already in `ClusterKit`) |
 | **Quorum discipline** | While a minority is isolated (quorum unreachable), the cluster **stops ACKing** new verbs; verbs fail with a timeout and those failures are counted, never silently lost-into-a-wrong-value |
 | **Liveness** | While a quorum is reachable, the cluster keeps committing under load and under single-node faults; a killed/sealed non-leader does not stop writes |
@@ -235,7 +235,8 @@ winner at scenario start. Pass = all applicable §5 assertions + SLO within budg
 | **S5** | steady | **seal two nodes** (quorum lost, 1 of 3) | zero new ACKs during the window (quorum discipline, graced); verbs fail and are counted; on restore: cluster re-live within budget, then an S1-style durability pass over the window boundary |
 | **S6** | soak | **churn loop** × R (default R = 3, `-Dstress.repeat`): kill a random node → wait → `restart` → hold steady → repeat, with an occasional burst overlaid | after *each* round: convergence + one-leader-per-term; across rounds: zero correctness violations; total wall ≤ budget. This is the "run it and watch it not break" scenario |
 | **S7 — deferred** (2026-11-29, user: "leave it out for now") *(would need the main-scope slow-node knob, §3)* | steady | **slow the leader** (socket latency knob, ~200–400 ms/hop floor) for a window, then reset | cluster stays live and safe while the leader is slow (the `RaftNodeFlakySlowNodeTest` claim, re-pinned over real sockets); convergence after reset. **Stays in the suite** by pinning at object level — no action needed |
-| **H** *(horizon — not built)* | — | unclean JVM death (no `close()`), restart | disk durability — **blocked on Follow-up #2** (durable store, user-deferred); listed here so the stage is visibly queued, not dropped |
+| **H1** *(horizon — not built; needs D-track for real processes)* | — | **unclean death of 1 of 3** (no `close()`, OS-level kill), restart of the victim | rejoin from the **live quorum**: the restarted node re-replicates (log, or snapshot after compaction) and the fold survives — the same Raft-level durability as S1/S2, but over the real OS-process boundary (orphaned sockets, port reuse), which S1/S2's in-process `hardStop` cannot see. **No disk involved** — with a survivor holding the committed log, no durable store is needed. Lands with the out-of-process matrix (D-track stages 1–3) |
+| **H2** *(horizon — not built)* | — | **total loss**: all 3 JVMs die, then the cluster is brought back up | **disk durability** — with the state machine *and* the log in-memory, no survivor means nothing to re-replicate from; only a durable sink of committed entries recovers it. **Blocked on Follow-up #2** (durable store, user-deferred); listed here so the stage is visibly queued, not dropped |
 
 ## 7. Decisions recorded during this spec
 
@@ -277,7 +278,8 @@ winner at scenario start. Pass = all applicable §5 assertions + SLO within budg
 | 3 | seal family **S3 / S4 / S5** | all three green, incl. S4 no-torn-value and S5 zero-spurious-ACK; at-most-one-leader-per-term holds after every restore |
 | 4 | **S6** churn soak (`-Dstress.repeat`), SLO report printout, final suite hygiene | S6 green at R = 3 (R = 1 allowed under runner pressure); total harness ≤ 3–4 min; full suite green |
 | 5 | *(deferred, 2026-11-29)* S7 slow-leader over sockets (needs the deferred main-scope knob) | S7 green; existing flaky tests unchanged |
-| H | *(horizon)* unclean-death + disk durability | blocked on Follow-up #2 |
+| H1 | *(horizon)* unclean death of 1 of 3 + rejoin from the live quorum, over the OS-process boundary | re-replication (log/snapshot) rebuilds the victim; fold survives. Needs D-track (real processes) — **not** the durable store |
+| H2 | *(horizon)* total-loss recovery (all nodes dead → restart) | disk durability — blocked on Follow-up #2 |
 
 Out-of-process matrix (NodeMain ×3 + `ClientMain bench` under the same chaos scripts) runs
 **as soon as D-track stages 1–3 have landed** — same scenarios, new transport boundary —
@@ -290,8 +292,11 @@ mid-flight.
   modest-rate decision (§4) + the phase-timeline chaos (§4) + the ≤ 3–4 min budget with the
   R-knob escape valve; if a future scenario set breaches the budget, the fix is "drop the
   rate", not "drop the assertion".
-- **`hardStop`/`restart` are harness teardown, not OS crash** — the unclean-death stage (H)
-  is the honest version and is queued behind the durable-store item, recorded, not implied.
+- **`hardStop`/`restart` are harness teardown, not OS crash** — the unclean-death stages are
+  the honest version: **H1** (1 of 3 dies; rejoin from the live quorum) is queued behind
+  D-track, not behind the durable store — the survivor's committed log/snapshot is the
+  rebuild source and no disk is needed; **H2** (total loss) is queued behind the
+  durable-store item, recorded, not implied.
 - **TTL under chaos** is excluded from the mixed workload by rule (§4); the one place it
   interacts (expiration landing while a node is sealed) is exactly the non-determinism the
   ledger's resolved-ops rule exists to avoid — keeping them out of scope is the feature.
