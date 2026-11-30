@@ -1,12 +1,14 @@
 package com.github.jocull.raftcache.sim;
 
-import com.github.jocull.raftcache.cache.CacheConfig;
+import com.github.jocull.raftcache.cache.CacheMutation;
 import com.github.jocull.raftcache.cache.CacheStateMachine;
+import com.github.jocull.raftcache.cache.LeaderClock;
 import com.github.jocull.raftcache.core.Message;
 import com.github.jocull.raftcache.core.RaftNode;
 import com.github.jocull.raftcache.core.Role;
 
 import java.util.ArrayDeque;
+import java.util.Set;
 import java.util.TreeMap;
 
 /** One simulated process: a Raft node, its state machine, and its fate. */
@@ -23,10 +25,12 @@ final class SimNode {
     final RaftNode raft;
     final CacheStateMachine sm;
     final int tickIntervalMs;
-    /** This node's wall clock reads virtual time plus this; leaders stamp commands with it. */
+    /** This node's wall clock reads virtual time plus this, plus any CLOCK_JUMP. */
     final long clockSkewMs;
-    /** When this node last proposed a command (every command carries its clock reading). */
-    long lastStampMs = Long.MIN_VALUE / 2;
+    long wallJumpMs;
+    /** Its monotonic clock runs at this rate relative to virtual time (as fast as it ticks). */
+    final double clockRate;
+    final LeaderClock leaderClock;
 
     boolean crashed;
     boolean paused;
@@ -38,12 +42,23 @@ final class SimNode {
     final TreeMap<Long, Pending> pendingWrites = new TreeMap<>(); // by log index
     final TreeMap<Long, Pending> pendingReads = new TreeMap<>(); // by request id
 
-    SimNode(String slot, RaftNode raft, int tickIntervalMs, long clockSkewMs, CacheConfig cache) {
+    SimNode(String slot, RaftNode raft, int tickIntervalMs, int nominalTickMs, long clockSkewMs,
+            Set<CacheMutation> cacheMutations) {
         this.slot = slot;
         this.raft = raft;
         this.tickIntervalMs = tickIntervalMs;
         this.clockSkewMs = clockSkewMs;
-        this.sm = new CacheStateMachine(cache);
+        this.clockRate = (double) nominalTickMs / tickIntervalMs;
+        this.sm = new CacheStateMachine(cacheMutations);
+        this.leaderClock = new LeaderClock(cacheMutations);
+    }
+
+    long monotonicMs(long nowMs) {
+        return Math.round(nowMs * clockRate);
+    }
+
+    long wallMs(long nowMs) {
+        return nowMs + clockSkewMs + wallJumpMs;
     }
 
     String id() {

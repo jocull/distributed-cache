@@ -50,6 +50,10 @@ class CachePropertyTest {
                 nextSeq.put(index, 1L);
             } else if (roll < 8) {
                 cmd = new CacheCommand.Tick();
+            } else if (roll < 10) {
+                final long[] budgets = {Long.MAX_VALUE, 300, 600, 1_500};
+                cmd = new CacheCommand.SetLimits(CacheLimits.DEFAULTS.withMaxBytes(budgets[rnd.nextInt(budgets.length)])
+                        .withSessions(new long[]{200, 2_000, 60_000}[rnd.nextInt(3)], new int[]{2, 5, 1_000}[rnd.nextInt(3)]));
             } else if (withSessions && roll < 20 && !sent.isEmpty()) {
                 cmd = sent.get(rnd.nextInt(sent.size())); // a retry, possibly stale
             } else {
@@ -80,10 +84,10 @@ class CachePropertyTest {
         return log;
     }
 
-    private static CacheConfig randomConfig(long seed) {
+    private static CacheLimits randomConfig(long seed) {
         final Random rnd = new Random(~seed);
         final long[] budgets = {Long.MAX_VALUE, 300, 600, 1_500};
-        return CacheConfig.defaults()
+        return CacheLimits.DEFAULTS
                 .withMaxBytes(budgets[rnd.nextInt(budgets.length)])
                 .withSessions(new long[]{200, 2_000, 60_000}[rnd.nextInt(3)], new int[]{2, 5, 1_000}[rnd.nextInt(3)]);
     }
@@ -96,16 +100,16 @@ class CachePropertyTest {
     @Test
     void restoringASnapshotAnywhereGivesAnIdenticalReplica() {
         for (long seed = 1; seed <= SEEDS; seed++) {
-            final CacheConfig cfg = randomConfig(seed);
+            final CacheLimits cfg = randomConfig(seed);
             final List<LogEntry> log = randomLog(seed, true);
             final Random rnd = new Random(seed * 31);
-            final CacheStateMachine original = new CacheStateMachine(cfg);
+            final CacheStateMachine original = new CacheStateMachine(cfg, EnumSet.noneOf(CacheMutation.class));
             CacheStateMachine copy = null;
             int restoredAt = -1;
             for (int i = 0; i < log.size(); i++) {
                 if (copy == null && rnd.nextInt(log.size() - i) == 0) {
                     final byte[] snap = original.snapshot();
-                    copy = new CacheStateMachine(cfg);
+                    copy = new CacheStateMachine(cfg, EnumSet.noneOf(CacheMutation.class));
                     copy.restore(snap);
                     assertArrayEquals(snap, copy.snapshot(), "seed " + seed + ": snapshot round trip");
                     restoredAt = i;
@@ -129,10 +133,10 @@ class CachePropertyTest {
     @Test
     void replicasApplyingTheSameLogAreIdentical() {
         for (long seed = 1; seed <= 50; seed++) {
-            final CacheConfig cfg = randomConfig(seed);
+            final CacheLimits cfg = randomConfig(seed);
             final List<LogEntry> log = randomLog(seed, true);
-            final CacheStateMachine a = new CacheStateMachine(cfg);
-            final CacheStateMachine b = new CacheStateMachine(cfg);
+            final CacheStateMachine a = new CacheStateMachine(cfg, EnumSet.noneOf(CacheMutation.class));
+            final CacheStateMachine b = new CacheStateMachine(cfg, EnumSet.noneOf(CacheMutation.class));
             for (LogEntry e : log) {
                 assertEquals(a.apply(e.index(), e.data()), b.apply(e.index(), e.data()));
             }
@@ -147,12 +151,11 @@ class CachePropertyTest {
      */
     @Test
     void matchesAReferenceModel() {
-        record Model(String value, long version, long expiresAt, long size) {
-        }
         for (long seed = 1; seed <= SEEDS; seed++) {
-            final CacheConfig cfg = randomConfig(seed);
-            final CacheStateMachine sm = new CacheStateMachine(cfg);
+            final CacheLimits cfg = randomConfig(seed);
+            final CacheStateMachine sm = new CacheStateMachine(cfg, EnumSet.noneOf(CacheMutation.class));
             final TreeMap<String, Model> model = new TreeMap<>();
+            long maxBytes = cfg.maxBytes();
             long clock = 0;
             for (LogEntry e : randomLog(seed, false)) {
                 final CacheCodec.Envelope env;
@@ -180,17 +183,12 @@ class CachePropertyTest {
                     final long size = CacheStateMachine.entrySize(p.key(), p.valueLength(), p.metadata());
                     if (p.ifVersion() != -1 && p.ifVersion() != curVersion) {
                         expectedResult = new CacheResult.ConditionFailed(curVersion);
-                    } else if (size > cfg.maxBytes()) {
-                        expectedResult = new CacheResult.TooLarge(size, cfg.maxBytes());
+                    } else if (size > maxBytes) {
+                        expectedResult = new CacheResult.TooLarge(size, maxBytes);
                     } else {
                         model.put(p.key(), new Model(new String(p.value(), StandardCharsets.UTF_8), e.index(),
                                 p.ttlMs() == 0 ? 0 : now + p.ttlMs(), size));
-                        while (model.values().stream().mapToLong(Model::size).sum() > cfg.maxBytes()) {
-                            final Map.Entry<String, Model> oldest = model.entrySet().stream()
-                                    .min((x, y) -> Long.compare(x.getValue().version(), y.getValue().version())).orElseThrow();
-                            expected.add(new Applied.Removal(oldest.getKey(), oldest.getValue().version(), Applied.Reason.EVICTED));
-                            model.remove(oldest.getKey());
-                        }
+                        evictOldest(model, maxBytes, expected);
                         expectedResult = new CacheResult.Written(e.index());
                     }
                 } else if (cmd instanceof CacheCommand.Delete d) {
@@ -201,6 +199,10 @@ class CachePropertyTest {
                     } else {
                         expectedResult = new CacheResult.Deleted(model.remove(d.key()) != null);
                     }
+                } else if (cmd instanceof CacheCommand.SetLimits sl) {
+                    maxBytes = sl.limits().maxBytes();
+                    evictOldest(model, maxBytes, expected);
+                    expectedResult = new CacheResult.LimitsSet();
                 } else {
                     expectedResult = new CacheResult.Ticked();
                 }
@@ -208,7 +210,7 @@ class CachePropertyTest {
                 final Applied actual = sm.apply(e.index(), e.data());
                 assertEquals(new Applied(expectedResult, false, expected), actual, "seed " + seed + " index " + e.index());
                 assertEquals(model.values().stream().mapToLong(Model::size).sum(), sm.usedBytes());
-                assertTrue(sm.usedBytes() <= cfg.maxBytes());
+                assertTrue(sm.usedBytes() <= maxBytes);
                 final TreeMap<String, Long> versions = new TreeMap<>();
                 model.forEach((k, m) -> versions.put(k, m.version()));
                 assertEquals(versions, sm.versions());
@@ -221,12 +223,24 @@ class CachePropertyTest {
         }
     }
 
+    private record Model(String value, long version, long expiresAt, long size) {
+    }
+
+    private static void evictOldest(TreeMap<String, Model> model, long maxBytes, List<Applied.Removal> removals) {
+        while (model.values().stream().mapToLong(Model::size).sum() > maxBytes) {
+            final Map.Entry<String, Model> oldest = model.entrySet().stream()
+                    .min((x, y) -> Long.compare(x.getValue().version(), y.getValue().version())).orElseThrow();
+            removals.add(new Applied.Removal(oldest.getKey(), oldest.getValue().version(), Applied.Reason.EVICTED));
+            model.remove(oldest.getKey());
+        }
+    }
+
     /** Sessions make every retried request apply at most once, whatever the interleaving. */
     @Test
     void sessionRequestsApplyAtMostOnce() {
         for (long seed = 1; seed <= SEEDS; seed++) {
-            final CacheConfig cfg = randomConfig(seed);
-            final CacheStateMachine sm = new CacheStateMachine(cfg);
+            final CacheLimits cfg = randomConfig(seed);
+            final CacheStateMachine sm = new CacheStateMachine(cfg, EnumSet.noneOf(CacheMutation.class));
             final TreeMap<String, Applied> firstResult = new TreeMap<>(); // "session/seq" -> first execution
             for (LogEntry e : randomLog(seed, true)) {
                 final Applied a = sm.apply(e.index(), e.data());
@@ -253,8 +267,7 @@ class CachePropertyTest {
 
     @Test
     void sessionDedupMutationIsDetectedByTheAtMostOnceProperty() {
-        final CacheConfig cfg = CacheConfig.defaults().withMutations(EnumSet.of(CacheMutation.SKIP_SESSION_DEDUP));
-        final CacheStateMachine sm = new CacheStateMachine(cfg);
+        final CacheStateMachine sm = new CacheStateMachine(EnumSet.of(CacheMutation.SKIP_SESSION_DEDUP));
         int replays = 0;
         for (LogEntry e : randomLog(1, true)) {
             replays += sm.apply(e.index(), e.data()).replayed() ? 1 : 0;
@@ -264,7 +277,7 @@ class CachePropertyTest {
 
     @Test
     void malformedSnapshotsAreRejectedWithoutChangingState() {
-        final CacheStateMachine sm = new CacheStateMachine(CacheConfig.defaults());
+        final CacheStateMachine sm = new CacheStateMachine();
         for (LogEntry e : randomLog(3, true)) {
             sm.apply(e.index(), e.data());
         }

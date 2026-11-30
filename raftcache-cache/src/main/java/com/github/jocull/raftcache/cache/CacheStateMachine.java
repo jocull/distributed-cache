@@ -9,8 +9,11 @@ import java.io.IOException;
 import java.io.UncheckedIOException;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
+import java.util.Collections;
+import java.util.EnumSet;
 import java.util.List;
 import java.util.Optional;
+import java.util.Set;
 import java.util.SortedMap;
 import java.util.TreeMap;
 import java.util.TreeSet;
@@ -23,11 +26,15 @@ import java.util.TreeSet;
  * <ul>
  *     <li><b>Versions</b> are the log index of the write that stored a value.</li>
  *     <li><b>Time</b> is a replicated clock: the largest leader timestamp seen in any command
- *         ({@link CacheCodec.Envelope#stampMs()}). It never moves backwards, even when a new
- *         leader's clock is behind. Entries expire, and are removed, when an applied command
- *         advances the clock past their expiry; the leader proposes {@link CacheCommand.Tick}
- *         periodically so this happens without client writes. Expiry precision is therefore
- *         the tick interval.</li>
+ *         ({@link CacheCodec.Envelope#stampMs()}), advancing at most
+ *         {@link CacheLimits#maxClockStepMs()} per command. It never moves backwards, even when a
+ *         new leader's clock is behind. Leaders stamp with {@link LeaderClock}, which does not
+ *         trust wall clocks. Entries expire, and are removed, when an applied command advances
+ *         the clock past their expiry; the leader proposes {@link CacheCommand.Tick} when idle
+ *         so this happens without client writes. Expiry precision is therefore the tick
+ *         interval.</li>
+ *     <li><b>Limits</b> ({@link CacheLimits}) are replicated state, set through the log: a
+ *         replica never takes them from local configuration, which could differ.</li>
  *     <li><b>Eviction</b>: when a write exceeds the memory budget, the least recently
  *         <em>written</em> entries are removed, in version order. Because the order comes from
  *         the log, every replica evicts the same entries at the same index with no extra log
@@ -44,12 +51,14 @@ import java.util.TreeSet;
 public final class CacheStateMachine {
     /** Bookkeeping cost charged per entry on top of its key, value and metadata bytes. */
     public static final int ENTRY_OVERHEAD_BYTES = 64;
-    private static final byte SNAPSHOT_FORMAT = 1;
+    private static final byte SNAPSHOT_FORMAT = 2;
 
-    private final CacheConfig cfg;
+    private final Set<CacheMutation> mutations;
 
+    private CacheLimits limits;
     private long appliedIndex;
     private long clockMs;
+    private boolean clockStarted;
     private long usedBytes;
     private TreeMap<String, Item> items = new TreeMap<>();
     private TreeMap<Long, String> writeOrder = new TreeMap<>(); // version -> key, oldest first
@@ -103,8 +112,28 @@ public final class CacheStateMachine {
         }
     }
 
-    public CacheStateMachine(CacheConfig cfg) {
-        this.cfg = cfg;
+    /** A replica with {@link CacheLimits#DEFAULTS}; change them with {@link CacheCommand.SetLimits}. */
+    public CacheStateMachine() {
+        this(EnumSet.noneOf(CacheMutation.class));
+    }
+
+    /** With test-only reintroduced bugs. */
+    public CacheStateMachine(Set<CacheMutation> mutations) {
+        this(CacheLimits.DEFAULTS, mutations);
+    }
+
+    /**
+     * Tests only: as if {@code SetLimits(initial)} had been applied before the first index. A
+     * real replica must not start from local limits; that is what this class guards against.
+     */
+    CacheStateMachine(CacheLimits initial, Set<CacheMutation> mutations) {
+        this.limits = initial;
+        this.mutations = mutations.isEmpty() ? Collections.unmodifiableSet(EnumSet.noneOf(CacheMutation.class))
+                : Collections.unmodifiableSet(EnumSet.copyOf(mutations));
+    }
+
+    private boolean has(CacheMutation m) {
+        return mutations.contains(m);
     }
 
     // region Apply
@@ -138,7 +167,7 @@ public final class CacheStateMachine {
         }
         touch(s);
         final long seq = cmd.sequence();
-        if (seq == s.lastSeq && !cfg.has(CacheMutation.SKIP_SESSION_DEDUP)) {
+        if (seq == s.lastSeq && !has(CacheMutation.SKIP_SESSION_DEDUP)) {
             return new Applied(s.lastResult, true, removals);
         }
         if (seq < s.lastSeq) {
@@ -155,13 +184,17 @@ public final class CacheStateMachine {
             final Session s = new Session(index, 0, null, clockMs);
             sessions.put(s.id, s);
             sessionActivity.add(new SessionActivity(s.lastActiveMs, s.id));
-            while (sessions.size() > cfg.maxSessions()) {
-                expireSession(sessionActivity.first().id());
-            }
+            enforceSessionCap();
             return new CacheResult.SessionRegistered(index);
         }
         if (cmd instanceof CacheCommand.Tick) {
             return new CacheResult.Ticked();
+        }
+        if (cmd instanceof CacheCommand.SetLimits sl) {
+            limits = sl.limits();
+            evictToBudget(removals);
+            enforceSessionCap();
+            return new CacheResult.LimitsSet();
         }
         if (cmd instanceof CacheCommand.Put p) {
             final long current = versionOf(p.key());
@@ -169,8 +202,8 @@ public final class CacheStateMachine {
                 return new CacheResult.ConditionFailed(current);
             }
             final long size = entrySize(p.key(), p.valueLength(), p.metadata());
-            if (size > cfg.maxBytes()) {
-                return new CacheResult.TooLarge(size, cfg.maxBytes());
+            if (size > limits.maxBytes()) {
+                return new CacheResult.TooLarge(size, limits.maxBytes());
             }
             removeItem(p.key());
             final long expiresAt = p.ttlMs() == 0 ? 0 : saturatedAdd(clockMs, p.ttlMs());
@@ -182,11 +215,7 @@ public final class CacheStateMachine {
             }
             usedBytes += size;
             // The new entry is the most recent write and fits on its own, so it is never evicted here.
-            while (usedBytes > cfg.maxBytes()) {
-                final String victim = writeOrder.firstEntry().getValue();
-                final Item removed = removeItem(victim);
-                removals.add(new Applied.Removal(victim, removed.version, Applied.Reason.EVICTED));
-            }
+            evictToBudget(removals);
             return new CacheResult.Written(index);
         }
         if (cmd instanceof CacheCommand.Delete d) {
@@ -199,9 +228,23 @@ public final class CacheStateMachine {
         throw new IllegalArgumentException("unknown command " + cmd);
     }
 
+    private void evictToBudget(List<Applied.Removal> removals) {
+        while (usedBytes > limits.maxBytes()) {
+            final String victim = writeOrder.firstEntry().getValue();
+            final Item removed = removeItem(victim);
+            removals.add(new Applied.Removal(victim, removed.version, Applied.Reason.EVICTED));
+        }
+    }
+
+    private void enforceSessionCap() {
+        while (sessions.size() > limits.maxSessions()) {
+            expireSession(sessionActivity.first().id());
+        }
+    }
+
     private boolean conditionHolds(long ifVersion, long current) {
         return ifVersion == CacheCommand.ANY_VERSION || ifVersion == current
-                || cfg.has(CacheMutation.IGNORE_VERSION_CHECK);
+                || has(CacheMutation.IGNORE_VERSION_CHECK);
     }
 
     private long versionOf(String key) {
@@ -210,14 +253,19 @@ public final class CacheStateMachine {
     }
 
     private void advanceClock(long stampMs, List<Applied.Removal> removals) {
-        clockMs = Math.max(clockMs, stampMs);
+        if (!clockStarted) {
+            clockStarted = true; // the first stamp sets the starting point
+            clockMs = Math.max(0, stampMs);
+        } else if (stampMs > clockMs) {
+            clockMs = Math.min(stampMs, saturatedAdd(clockMs, limits.maxClockStepMs()));
+        }
         while (!expiries.isEmpty() && expiries.first().atMs() <= clockMs) {
             final String key = expiries.first().key();
             final Item removed = removeItem(key);
             removals.add(new Applied.Removal(key, removed.version, Applied.Reason.EXPIRED));
         }
         while (!sessionActivity.isEmpty()
-                && saturatedAdd(sessionActivity.first().atMs(), cfg.sessionTimeoutMs()) <= clockMs) {
+                && saturatedAdd(sessionActivity.first().atMs(), limits.sessionTimeoutMs()) <= clockMs) {
             expireSession(sessionActivity.first().id());
         }
     }
@@ -250,7 +298,7 @@ public final class CacheStateMachine {
         return ((a ^ r) & (b ^ r)) < 0 ? Long.MAX_VALUE : r;
     }
 
-    /** What an entry counts against {@link CacheConfig#maxBytes()}. */
+    /** What an entry counts against {@link CacheLimits#maxBytes()}. */
     public static long entrySize(String key, int valueLength, SortedMap<String, String> metadata) {
         long size = ENTRY_OVERHEAD_BYTES + utf8Length(key) + valueLength;
         for (var e : metadata.entrySet()) {
@@ -274,6 +322,11 @@ public final class CacheStateMachine {
             return Optional.empty();
         }
         return Optional.of(new CacheValue(item.value, item.metadata, item.version, item.expiresAtMs));
+    }
+
+    /** The limits in effect, as last set through the log. */
+    public CacheLimits limits() {
+        return limits;
     }
 
     public long appliedIndex() {
@@ -319,6 +372,8 @@ public final class CacheStateMachine {
             out.writeByte(SNAPSHOT_FORMAT);
             out.writeLong(appliedIndex);
             out.writeLong(clockMs);
+            out.writeBoolean(clockStarted);
+            CacheCodec.writeLimits(out, has(CacheMutation.SNAPSHOT_OMITS_LIMITS) ? CacheLimits.DEFAULTS : limits);
             out.writeInt(items.size());
             for (var e : items.entrySet()) {
                 final Item item = e.getValue();
@@ -328,7 +383,7 @@ public final class CacheStateMachine {
                 out.writeLong(item.version);
                 out.writeLong(item.expiresAtMs);
             }
-            final boolean omitSessions = cfg.has(CacheMutation.SNAPSHOT_OMITS_SESSIONS);
+            final boolean omitSessions = has(CacheMutation.SNAPSHOT_OMITS_SESSIONS);
             out.writeInt(omitSessions ? 0 : sessions.size());
             for (Session s : omitSessions ? List.<Session>of() : sessions.values()) {
                 out.writeLong(s.id);
@@ -355,6 +410,8 @@ public final class CacheStateMachine {
         long newUsed = 0;
         final long newApplied;
         final long newClock;
+        final boolean newClockStarted;
+        final CacheLimits newLimits;
         try (DataInputStream in = new DataInputStream(new ByteArrayInputStream(snapshot))) {
             final byte format = in.readByte();
             if (format != SNAPSHOT_FORMAT) {
@@ -362,6 +419,8 @@ public final class CacheStateMachine {
             }
             newApplied = in.readLong();
             newClock = in.readLong();
+            newClockStarted = in.readBoolean();
+            newLimits = CacheCodec.readLimits(in);
             final int itemCount = in.readInt();
             for (int i = 0; i < itemCount; i++) {
                 final String key = CacheCodec.readString(in);
@@ -396,6 +455,8 @@ public final class CacheStateMachine {
         }
         appliedIndex = newApplied;
         clockMs = newClock;
+        clockStarted = newClockStarted;
+        limits = newLimits;
         usedBytes = newUsed;
         items = newItems;
         writeOrder = newWriteOrder;
@@ -408,7 +469,7 @@ public final class CacheStateMachine {
 
     @Override
     public String toString() {
-        return "CacheStateMachine[applied=" + appliedIndex + " clock=" + clockMs + " entries=" + items.size()
+        return "CacheStateMachine[applied=" + appliedIndex + " clock=" + clockMs + " " + limits + " entries=" + items.size()
                 + " bytes=" + usedBytes + " sessions=" + sessions.size() + "]";
     }
 }

@@ -69,10 +69,12 @@ class SimulationTest {
         final var totals = results.stream().map(SimResult::cache).reduce((a, b) -> new SimResult.CacheStats(
                 a.evicted() + b.evicted(), a.expired() + b.expired(), a.retriesDeduplicated() + b.retriesDeduplicated(),
                 a.sessionsExpired() + b.sessionsExpired(), a.snapshotsRestored() + b.snapshotsRestored(),
-                a.overloadRejections() + b.overloadRejections(), a.staleLeaderReads() + b.staleLeaderReads())).orElseThrow();
+                a.overloadRejections() + b.overloadRejections(), a.staleLeaderReads() + b.staleLeaderReads(),
+                a.clockJumps() + b.clockJumps(), a.limitChanges() + b.limitChanges())).orElseThrow();
         assertTrue(totals.evicted() > 100 && totals.expired() > 100 && totals.retriesDeduplicated() > 10
                 && totals.sessionsExpired() > 10 && totals.snapshotsRestored() > 10 && totals.overloadRejections() > 100
-                && totals.staleLeaderReads() > 10, totals.toString());
+                && totals.staleLeaderReads() > 10 && totals.clockJumps() > 10 && totals.limitChanges() > 10,
+                totals.toString());
     }
 
     @Test

@@ -34,7 +34,11 @@ public enum Fault {
      * Floods the leader with writes and reads far beyond what it can commit, to exercise
      * backpressure. The flood uses its own keys, outside the checked history.
      */
-    OVERLOAD;
+    OVERLOAD,
+    /** A node's wall clock jumps hours forward or back (NTP step, VM migration, operator error). */
+    CLOCK_JUMP,
+    /** The cache limits change through the log mid-run: budgets shrink (evicting) and grow. */
+    LIMITS_CHANGE;
 
     public static java.util.EnumSet<Fault> all() {
         return java.util.EnumSet.allOf(Fault.class);

@@ -30,6 +30,13 @@ public sealed interface CacheCommand {
     record Tick() implements CacheCommand {
     }
 
+    /** Replaces the replicated limits. A smaller memory budget evicts at once. */
+    record SetLimits(CacheLimits limits) implements CacheCommand {
+        public SetLimits {
+            java.util.Objects.requireNonNull(limits);
+        }
+    }
+
     /**
      * Stores a value. With {@code ifVersion} other than {@link #ANY_VERSION} it is a
      * compare-and-set: it applies only if the key's current version equals it.

@@ -5,6 +5,7 @@ import org.junit.jupiter.api.Test;
 import java.nio.charset.StandardCharsets;
 import java.util.EnumSet;
 import java.util.List;
+import java.util.Set;
 import java.util.TreeMap;
 
 import static org.junit.jupiter.api.Assertions.assertArrayEquals;
@@ -21,8 +22,12 @@ class CacheStateMachineTest {
         long index;
         long stamp = 1_000;
 
-        Replica(CacheConfig cfg) {
-            sm = new CacheStateMachine(cfg);
+        Replica(CacheLimits limits) {
+            this(limits, EnumSet.noneOf(CacheMutation.class));
+        }
+
+        Replica(CacheLimits limits, Set<CacheMutation> mutations) {
+            sm = new CacheStateMachine(limits, mutations);
         }
 
         Applied apply(CacheCommand cmd) {
@@ -55,7 +60,7 @@ class CacheStateMachineTest {
     }
 
     private static Replica replica() {
-        return new Replica(CacheConfig.defaults());
+        return new Replica(CacheLimits.DEFAULTS);
     }
 
     // region Basic operations
@@ -200,7 +205,7 @@ class CacheStateMachineTest {
     @Test
     void evictsLeastRecentlyWrittenEntriesToStayWithinBudget() {
         final long each = CacheStateMachine.entrySize("k1", 2, new TreeMap<>());
-        final Replica r = new Replica(CacheConfig.defaults().withMaxBytes(3 * each));
+        final Replica r = new Replica(CacheLimits.DEFAULTS.withMaxBytes(3 * each));
         r.run(put("k1", "v1"));
         r.run(put("k2", "v2"));
         r.run(put("k3", "v3"));
@@ -214,7 +219,7 @@ class CacheStateMachineTest {
     @Test
     void aBigWriteEvictsAsManyEntriesAsItNeeds() {
         final long small = CacheStateMachine.entrySize("k1", 1, new TreeMap<>());
-        final Replica r = new Replica(CacheConfig.defaults().withMaxBytes(4 * small));
+        final Replica r = new Replica(CacheLimits.DEFAULTS.withMaxBytes(4 * small));
         for (int i = 1; i <= 4; i++) {
             r.run(put("k" + i, "x"));
         }
@@ -226,7 +231,7 @@ class CacheStateMachineTest {
 
     @Test
     void aValueLargerThanTheBudgetIsRejectedWithoutEvictingAnything() {
-        final Replica r = new Replica(CacheConfig.defaults().withMaxBytes(200));
+        final Replica r = new Replica(CacheLimits.DEFAULTS.withMaxBytes(200));
         r.run(put("k", "v"));
         assertInstanceOf(CacheResult.TooLarge.class, r.run(put("big", "x".repeat(500))));
         assertEquals("v", r.value("k"));
@@ -237,6 +242,96 @@ class CacheStateMachineTest {
         final TreeMap<String, String> meta = new TreeMap<>();
         meta.put("content-type", "application/json");
         assertEquals(CacheStateMachine.ENTRY_OVERHEAD_BYTES + 1 + 2 + 12 + 16, CacheStateMachine.entrySize("k", 2, meta));
+    }
+
+    // endregion
+
+    @Test
+    void limitsChangeOnlyThroughTheLogAndShrinkingTheBudgetEvictsAtOnce() {
+        final Replica r = replica();
+        for (int i = 1; i <= 4; i++) {
+            r.run(put("k" + i, "v"));
+        }
+        assertEquals(CacheLimits.DEFAULTS, r.sm.limits());
+        final long each = CacheStateMachine.entrySize("k1", 1, new TreeMap<>());
+        final Applied set = r.apply(new CacheCommand.SetLimits(CacheLimits.DEFAULTS.withMaxBytes(2 * each)));
+        assertEquals(new CacheResult.LimitsSet(), set.result());
+        assertEquals(List.of(new Applied.Removal("k1", 1, Applied.Reason.EVICTED),
+                new Applied.Removal("k2", 2, Applied.Reason.EVICTED)), set.removals());
+        assertEquals(2 * each, r.sm.limits().maxBytes());
+    }
+
+    @Test
+    void limitsTravelInSnapshots() {
+        final Replica r = replica();
+        final CacheLimits custom = new CacheLimits(10_000, 1_234, 7, 999);
+        r.run(new CacheCommand.SetLimits(custom));
+        final CacheStateMachine restored = new CacheStateMachine();
+        restored.restore(r.sm.snapshot());
+        assertEquals(custom, restored.limits());
+
+        final Replica omit = new Replica(CacheLimits.DEFAULTS, EnumSet.of(CacheMutation.SNAPSHOT_OMITS_LIMITS));
+        omit.run(new CacheCommand.SetLimits(custom));
+        final CacheStateMachine forgetful = new CacheStateMachine();
+        forgetful.restore(omit.sm.snapshot());
+        assertEquals(CacheLimits.DEFAULTS, forgetful.limits(), "the mutation drops them");
+    }
+
+    // endregion
+
+    // region Clock safety
+
+    @Test
+    void oneCommandCannotMoveTheClockFurtherThanTheStepLimit() {
+        final Replica r = new Replica(CacheLimits.DEFAULTS.withMaxClockStepMs(1_000));
+        r.stamp = 10_000;
+        r.run(put("short", "v", 5_000, -1));
+        r.run(put("long", "v", 3_600_000, -1));
+        r.stamp = 10_000 + 3_600_000 * 24; // a leader whose clock is a day fast
+        final Applied a = r.apply(new CacheCommand.Tick());
+        assertEquals(11_000, r.sm.clockMs());
+        assertTrue(a.removals().isEmpty(), "nothing expires early");
+        assertEquals("v", r.value("short"));
+        r.stamp = 15_000; // back to a sane leader: time continues from where it was
+        r.run(new CacheCommand.Tick());
+        assertEquals(12_000, r.sm.clockMs());
+    }
+
+    @Test
+    void theFirstStampSetsTheStartingPoint() {
+        final Replica r = new Replica(CacheLimits.DEFAULTS.withMaxClockStepMs(1_000));
+        r.stamp = 1_700_000_000_000L;
+        r.run(new CacheCommand.Tick());
+        assertEquals(1_700_000_000_000L, r.sm.clockMs());
+    }
+
+    @Test
+    void leaderClockIgnoresWallClockJumps() {
+        final LeaderClock clock = new LeaderClock();
+        final long wall = 1_700_000_000_000L;
+        assertEquals(wall, clock.stamp(1, 0, wall, 0), "a fresh cluster starts at wall time");
+        assertEquals(wall + 500, clock.stamp(1, 500, wall + 3_600_000, wall), "a wall jump is ignored");
+        assertEquals(wall + 900, clock.stamp(1, 900, wall - 86_400_000, wall + 500), "so is a jump back");
+        // A new term re-anchors at the replicated clock, wherever its own clocks are.
+        assertEquals(wall + 900, clock.stamp(2, 5, 0, wall + 900));
+        assertEquals(wall + 1_000, clock.stamp(2, 105, 0, wall + 900));
+        // Never behind entries an earlier leader stamped later.
+        assertEquals(wall + 5_000, clock.stamp(2, 110, 0, wall + 5_000));
+        assertEquals(wall + 5_010, clock.stamp(2, 120, 0, wall + 5_000));
+
+        final LeaderClock buggy = new LeaderClock(EnumSet.of(CacheMutation.WALL_CLOCK_STAMPS));
+        assertEquals(wall + 3_600_000, buggy.stamp(1, 0, wall + 3_600_000, wall));
+    }
+
+    @Test
+    void leaderClockTicksOnlyWhenIdleAndCommitted() {
+        final LeaderClock clock = new LeaderClock();
+        assertTrue(clock.shouldTick(0, 100, true));
+        clock.stamp(1, 1_000, 0, 1);
+        assertFalse(clock.shouldTick(1_099, 100, true));
+        assertTrue(clock.shouldTick(1_100, 100, true));
+        assertFalse(clock.shouldTick(1_100, 100, false), "not behind a backlog");
+        assertFalse(clock.shouldTick(5_000, 0, true), "0 disables ticks");
     }
 
     // endregion
@@ -279,7 +374,7 @@ class CacheStateMachineTest {
 
     @Test
     void idleSessionsExpireInReplicatedTime() {
-        final Replica r = new Replica(CacheConfig.defaults().withSessions(1_000, 100));
+        final Replica r = new Replica(CacheLimits.DEFAULTS.withSessions(1_000, 100));
         final long idle = r.register();
         final long busy = r.register();
         for (int i = 1; i <= 3; i++) {
@@ -299,7 +394,7 @@ class CacheStateMachineTest {
 
     @Test
     void theLeastRecentlyActiveSessionGoesWhenThereAreTooMany() {
-        final Replica r = new Replica(CacheConfig.defaults().withSessions(60_000, 2));
+        final Replica r = new Replica(CacheLimits.DEFAULTS.withSessions(60_000, 2));
         final long a = r.register();
         r.stamp++;
         final long b = r.register();
@@ -327,19 +422,19 @@ class CacheStateMachineTest {
 
     @Test
     void mutationsChangeBehavior() {
-        final Replica skip = new Replica(CacheConfig.defaults().withMutations(EnumSet.of(CacheMutation.SKIP_SESSION_DEDUP)));
+        final Replica skip = new Replica(CacheLimits.DEFAULTS, EnumSet.of(CacheMutation.SKIP_SESSION_DEDUP));
         final long s = skip.register();
         final CacheCommand.Put p = new CacheCommand.Put(s, 1, "k", b("a"));
         skip.run(p);
         assertEquals(new CacheResult.Written(3), skip.run(p), "re-executed");
 
-        final Replica ignore = new Replica(CacheConfig.defaults().withMutations(EnumSet.of(CacheMutation.IGNORE_VERSION_CHECK)));
+        final Replica ignore = new Replica(CacheLimits.DEFAULTS, EnumSet.of(CacheMutation.IGNORE_VERSION_CHECK));
         ignore.run(put("k", "a"));
         assertEquals(new CacheResult.Written(2), ignore.run(put("k", "b", 0, 99)));
 
-        final Replica omit = new Replica(CacheConfig.defaults().withMutations(EnumSet.of(CacheMutation.SNAPSHOT_OMITS_SESSIONS)));
+        final Replica omit = new Replica(CacheLimits.DEFAULTS, EnumSet.of(CacheMutation.SNAPSHOT_OMITS_SESSIONS));
         omit.register();
-        final CacheStateMachine restored = new CacheStateMachine(CacheConfig.defaults());
+        final CacheStateMachine restored = new CacheStateMachine();
         restored.restore(omit.sm.snapshot());
         assertEquals(0, restored.sessionCount());
     }

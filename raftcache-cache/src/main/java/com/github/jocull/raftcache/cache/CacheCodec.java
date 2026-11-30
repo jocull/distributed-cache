@@ -25,6 +25,7 @@ public final class CacheCodec {
     private static final byte TICK = 2;
     private static final byte PUT = 3;
     private static final byte DELETE = 4;
+    private static final byte SET_LIMITS = 5;
 
     private CacheCodec() {
     }
@@ -60,6 +61,9 @@ public final class CacheCodec {
                 writeMetadata(out, p.metadata());
                 out.writeLong(p.ttlMs());
                 out.writeLong(p.ifVersion());
+            } else if (command instanceof CacheCommand.SetLimits sl) {
+                out.writeByte(SET_LIMITS);
+                writeLimits(out, sl.limits());
             } else if (command instanceof CacheCommand.Delete d) {
                 out.writeByte(DELETE);
                 out.writeLong(d.session());
@@ -89,6 +93,7 @@ public final class CacheCodec {
                 case PUT -> new CacheCommand.Put(in.readLong(), in.readLong(), readString(in), readBytes(in),
                         readMetadata(in), in.readLong(), in.readLong());
                 case DELETE -> new CacheCommand.Delete(in.readLong(), in.readLong(), readString(in), in.readLong());
+                case SET_LIMITS -> new CacheCommand.SetLimits(readLimits(in));
                 default -> throw new MalformedException("unknown command tag " + tag);
             };
             if (in.available() != 0) {
@@ -117,6 +122,7 @@ public final class CacheCodec {
     private static final byte R_STALE = 7;
     private static final byte R_TICKED = 8;
     private static final byte R_INVALID = 9;
+    private static final byte R_LIMITS_SET = 10;
 
     static void writeResult(DataOutputStream out, CacheResult r) throws IOException {
         if (r instanceof CacheResult.SessionRegistered s) {
@@ -142,6 +148,8 @@ public final class CacheCodec {
             out.writeLong(s.latestSeq());
         } else if (r instanceof CacheResult.Ticked) {
             out.writeByte(R_TICKED);
+        } else if (r instanceof CacheResult.LimitsSet) {
+            out.writeByte(R_LIMITS_SET);
         } else if (r instanceof CacheResult.Invalid i) {
             out.writeByte(R_INVALID);
             writeString(out, i.reason());
@@ -162,6 +170,7 @@ public final class CacheCodec {
             case R_STALE -> new CacheResult.StaleRequest(in.readLong());
             case R_TICKED -> new CacheResult.Ticked();
             case R_INVALID -> new CacheResult.Invalid(readString(in));
+            case R_LIMITS_SET -> new CacheResult.LimitsSet();
             default -> throw new MalformedException("unknown result tag " + tag);
         };
     }
@@ -180,6 +189,17 @@ public final class CacheCodec {
     // endregion
 
     // region Primitives
+
+    static void writeLimits(DataOutputStream out, CacheLimits l) throws IOException {
+        out.writeLong(l.maxBytes());
+        out.writeLong(l.sessionTimeoutMs());
+        out.writeInt(l.maxSessions());
+        out.writeLong(l.maxClockStepMs());
+    }
+
+    static CacheLimits readLimits(DataInputStream in) throws IOException {
+        return new CacheLimits(in.readLong(), in.readLong(), in.readInt(), in.readLong());
+    }
 
     static void writeBytes(DataOutputStream out, byte[] b) throws IOException {
         out.writeInt(b.length);

@@ -1,6 +1,7 @@
 package com.github.jocull.raftcache.sim;
 
-import com.github.jocull.raftcache.cache.CacheConfig;
+import com.github.jocull.raftcache.cache.CacheLimits;
+import com.github.jocull.raftcache.cache.CacheMutation;
 import com.github.jocull.raftcache.core.Entry;
 import com.github.jocull.raftcache.core.Message;
 import com.github.jocull.raftcache.core.RaftConfig;
@@ -36,7 +37,7 @@ class ScenarioTest {
     private static SimConfig config(long seed, int nodes) {
         return new SimConfig(seed, nodes, 10_000, 10_000, 10, 1, 10, 0.0, 0.0, 0.0, 0, 3, 1000,
                 new RaftConfig(10, 2, 32, 16, true, true, EnumSet.noneOf(TestMutation.class)),
-                CacheConfig.defaults(), 0, 0, EnumSet.noneOf(Fault.class), EnumSet.noneOf(TestMutation.class), true);
+                CacheLimits.DEFAULTS, EnumSet.noneOf(CacheMutation.class), 0, 0, EnumSet.noneOf(Fault.class), EnumSet.noneOf(TestMutation.class), true);
     }
 
     private static String awaitLeader(Simulation sim) {
@@ -236,6 +237,40 @@ class ScenarioTest {
         final Op read = sim.resumeWithRead(old, "k");
         sim.runFor(1000);
         return new StaleRead(read, sim.finishScripted());
+    }
+
+    /**
+     * The leader's wall clock jumps a day ahead. Leaders stamp with elapsed monotonic time, so
+     * an entry with a minute to live is still there; stamping with the wall clock instead would
+     * expire it at once (the step limit only slows the damage to a minute per entry).
+     */
+    @Test
+    void aLeaderWallClockJumpDoesNotExpireEntriesEarly() {
+        final ClockJump r = clockJump(EnumSet.noneOf(CacheMutation.class));
+        assertTrue(r.stillThere());
+        assertTrue(r.result().passed(), r.result()::report);
+    }
+
+    @Test
+    void stampingWithTheWallClockIsCaught() {
+        final ClockJump r = clockJump(EnumSet.of(CacheMutation.WALL_CLOCK_STAMPS));
+        assertFalse(r.stillThere());
+        assertTrue(r.result().violations().get(0).contains("expired only"), r.result()::report);
+    }
+
+    private record ClockJump(boolean stillThere, SimResult result) {
+    }
+
+    private static ClockJump clockJump(Set<CacheMutation> mutations) {
+        final Simulation sim = Simulation.scripted(config(1, 3).withCacheMutations(mutations));
+        final String leader = awaitLeader(sim);
+        sim.writeWithTtl(leader, "k", "v", 60_000);
+        sim.runFor(300);
+        sim.jumpWallClock(leader, 86_400_000);
+        sim.write(leader, "other", "x");
+        sim.runFor(300);
+        final boolean stillThere = sim.node(leader).sm.get("k").isPresent();
+        return new ClockJump(stillThere, sim.finishScripted());
     }
 
     // endregion

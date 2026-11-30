@@ -19,6 +19,7 @@ class CacheCodecTest {
         return List.of(
                 new CacheCommand.RegisterSession(),
                 new CacheCommand.Tick(),
+                new CacheCommand.SetLimits(new CacheLimits(1_000, 2_000, 3, 4_000)),
                 new CacheCommand.Put(0, 0, "k", new byte[0]),
                 new CacheCommand.Put(7, 3, "ключ", "значение".getBytes(StandardCharsets.UTF_8), meta, 5_000, 12),
                 new CacheCommand.Put(1, Long.MAX_VALUE, "k", new byte[]{0, -1, 127}, new TreeMap<>(), 0, CacheCommand.ABSENT),
@@ -45,7 +46,7 @@ class CacheCodecTest {
 
     @Test
     void malformedInputIsRejected() {
-        final byte[] good = CacheCodec.encode(1, samples().get(3));
+        final byte[] good = CacheCodec.encode(1, samples().get(4));
         assertThrows(CacheCodec.MalformedException.class, () -> CacheCodec.decode(new byte[0]));
         assertThrows(CacheCodec.MalformedException.class, () -> CacheCodec.decode(Arrays.copyOf(good, good.length - 1)));
         assertThrows(CacheCodec.MalformedException.class, () -> CacheCodec.decode(Arrays.copyOf(good, good.length + 1)));

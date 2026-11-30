@@ -3,6 +3,7 @@ package com.github.jocull.raftcache.sim;
 import com.github.jocull.raftcache.cache.Applied;
 import com.github.jocull.raftcache.cache.CacheCodec;
 import com.github.jocull.raftcache.cache.CacheCommand;
+import com.github.jocull.raftcache.cache.CacheLimits;
 import com.github.jocull.raftcache.cache.CacheResult;
 import com.github.jocull.raftcache.cache.CacheValue;
 import com.github.jocull.raftcache.core.ConfChange;
@@ -57,6 +58,7 @@ public final class Simulation {
     private static final long PROMOTE_WITHIN = 8;
     /** Keys written by the OVERLOAD flood; kept out of the checked history. */
     static final String FLOOD_PREFIX = "flood/";
+    private static final long PREMATURE_EXPIRY_SLACK_MS = 1_000;
     private static final long QUIET_BEFORE_END_MS = 2_000;
     private static final long SETTLE_MS = 3_000;
 
@@ -123,6 +125,17 @@ public final class Simulation {
     private long snapshotsRestored;
     private long overloadRejections;
     private long staleLeaderReads;
+    private long clockJumps;
+    private long limitChanges;
+    private double maxClockRate = 1.0;
+    /** The limits the operator steers the cluster to: the configured ones, or LIMITS_CHANGE's. */
+    private CacheLimits targetLimits;
+
+    /** A write with a TTL: when the leader stamped it, and its TTL. */
+    private record TtlWrite(long proposedMs, long ttlMs) {
+    }
+
+    private final HashMap<Long, TtlWrite> ttlWrites = new HashMap<>(); // by version
     private boolean flooding;
 
     private static final class Client {
@@ -155,6 +168,7 @@ public final class Simulation {
         this.cfg = cfg;
         this.rnd = new Random(cfg.seed());
         this.endMs = cfg.faultPhaseMs() + cfg.healPhaseMs();
+        this.targetLimits = cfg.cache();
     }
 
     public static SimResult run(SimConfig cfg) {
@@ -274,6 +288,27 @@ public final class Simulation {
         op.completeMs = Math.max(op.invokeMs, applied.timeMs());
     }
 
+    /**
+     * Replicated time may run slow (time without a leader isn't counted) but never much faster
+     * than real time: no clock ticks faster than {@code maxClockRate}, and wall clocks are not
+     * trusted. A TTL counts from the leader's stamp, i.e. from when the leader accepted the
+     * write, not from when it committed (a state machine can't know commit time), so the check
+     * measures from the proposal. The slack covers stamps that ran ahead of the replicated clock
+     * on a deposed leader.
+     */
+    private void checkNotPremature(Applied.Removal removal) {
+        final TtlWrite w = ttlWrites.remove(removal.version());
+        if (w == null) {
+            return;
+        }
+        final long elapsed = now - w.proposedMs();
+        final long earliest = (long) (w.ttlMs() / maxClockRate) - PREMATURE_EXPIRY_SLACK_MS;
+        if (elapsed < earliest) {
+            violations.add("SAFETY at " + now + "ms: " + removal.key() + "@" + removal.version() + " with ttl "
+                    + w.ttlMs() + "ms expired only " + elapsed + "ms after it was proposed (replicated time ran ahead of real time)");
+        }
+    }
+
     /** Records a write's result on the op; false if the result means it had no effect. */
     private static boolean fillFromResult(Op op, CacheResult r) {
         if (r instanceof CacheResult.Written w) {
@@ -341,7 +376,8 @@ public final class Simulation {
                 ? Math.max(1, (int) Math.round(cfg.tickMs() * (1 - cfg.driftSpread() + 2 * cfg.driftSpread() * rnd.nextDouble())))
                 : cfg.tickMs();
         final long skew = cfg.clockSkewMs() == 0 ? 0 : rnd.nextInt(2 * cfg.clockSkewMs() + 1) - cfg.clockSkewMs();
-        final SimNode node = new SimNode(slot, raft, interval, skew, cfg.cache());
+        final SimNode node = new SimNode(slot, raft, interval, cfg.tickMs(), skew, cfg.cacheMutations());
+        maxClockRate = Math.max(maxClockRate, node.clockRate);
         nodes.put(raft.id(), node);
         slotToCurrent.put(slot, raft.id());
         schedule(rnd.nextInt(interval), () -> tickLoop(node));
@@ -355,15 +391,10 @@ public final class Simulation {
         }
         if (!node.paused) {
             node.raft.tick();
-            // A leader keeps the replicated clock moving: if it has stamped nothing for a tick
-            // interval, it proposes a bare clock tick. Only with its log fully committed: the
-            // clock moves when entries commit, so a tick behind a backlog adds load and nothing
-            // else, and under overload it would compete with client writes (seen as throughput
-            // collapse on slow, lossy configurations). Ticks stop with the clients, so the
-            // cluster can go quiet and converge before the end.
-            if (cfg.clockTickMs() > 0 && clientsActive && node.raft.role() == Role.LEADER
-                    && node.raft.commitIndex() >= node.raft.lastIndex()
-                    && now - node.lastStampMs >= cfg.clockTickMs()) {
+            // A leader keeps the replicated clock moving with idle ticks (LeaderClock decides
+            // when). Ticks stop with the clients, so the cluster can go quiet and converge.
+            if (clientsActive && node.raft.role() == Role.LEADER && node.leaderClock.shouldTick(
+                    node.monotonicMs(now), cfg.clockTickMs(), node.raft.commitIndex() >= node.raft.lastIndex())) {
                 try {
                     propose(node, new CacheCommand.Tick());
                 } catch (NotLeaderException | ProposalDroppedException ignored) {
@@ -476,6 +507,11 @@ public final class Simulation {
         if (applied.replayed()) {
             retriesDeduplicated++;
         }
+        if (cmd instanceof CacheCommand.Put p && p.ttlMs() > 0 && r instanceof CacheResult.Written w
+                && !applied.replayed()) { // a replayed retry reports the original write; it wrote nothing
+            ttlWrites.put(w.version(), new TtlWrite(proposedAt.getOrDefault(new IndexTerm(e.index(), e.term()), now),
+                    p.ttlMs()));
+        }
         if (cmd.sessionId() != CacheCommand.NO_SESSION && !applied.replayed()
                 && !(r instanceof CacheResult.SessionExpired) && !(r instanceof CacheResult.StaleRequest)) {
             executions.putIfAbsent(new SessionSeq(cmd.sessionId(), cmd.sequence()), new Execution(e.index(), now, r));
@@ -491,6 +527,7 @@ public final class Simulation {
                 evicted++;
             } else {
                 expired++;
+                checkNotPremature(removal);
             }
             final Op op = new Op(history.size(), Op.SYSTEM, Op.Type.REMOVE, removal.key(), null, 0, removal.version());
             op.invokeMs = proposed;
@@ -600,9 +637,14 @@ public final class Simulation {
     // region Clients
 
     private Proposal propose(SimNode node, CacheCommand command) {
-        final Proposal p = node.raft.propose(CacheCodec.encode(now + node.clockSkewMs, command));
+        final long stamp = node.leaderClock.stamp(node.raft.term(), node.monotonicMs(now), node.wallMs(now),
+                node.sm.clockMs());
+        final Proposal p = node.raft.propose(CacheCodec.encode(stamp, command));
         proposedAt.put(new IndexTerm(p.index(), p.term()), now);
-        node.lastStampMs = now;
+        if (cfg.fullTrace()) {
+            trace(node.id() + " proposed @" + p.index() + " stamp=" + stamp + " replicatedClock=" + node.sm.clockMs()
+                    + " " + command.getClass().getSimpleName());
+        }
         return p;
     }
 
@@ -766,7 +808,9 @@ public final class Simulation {
         final String value = "c" + c.id + "v" + c.counter;
         final Op op;
         if (roll < 65) {
-            final long ttl = rnd.nextInt(4) == 0 ? 50 + rnd.nextInt(1_500) : 0;
+            // A quarter short TTLs (they expire mid-run), an eighth long ones (precise checks).
+            final int ttlRoll = rnd.nextInt(8);
+            final long ttl = ttlRoll < 2 ? 50 + rnd.nextInt(1_500) : ttlRoll == 2 ? 2_000 + rnd.nextInt(4_000) : 0;
             op = new Op(id, c.id, Op.Type.WRITE, key, value, ttl, 0);
         } else if (roll < 85) {
             // Compare-and-set against a plausible version: the latest this client knows of.
@@ -834,7 +878,8 @@ public final class Simulation {
         }
         final List<Fault> options = new ArrayList<>();
         for (Fault f : new Fault[]{Fault.PARTITION, Fault.DROP_BURST, Fault.SLOW_NODE, Fault.PAUSE, Fault.CRASH,
-                Fault.LEADERSHIP_TRANSFER, Fault.STALE_LEADER_PAUSE, Fault.OVERLOAD}) {
+                Fault.LEADERSHIP_TRANSFER, Fault.STALE_LEADER_PAUSE, Fault.OVERLOAD, Fault.CLOCK_JUMP,
+                Fault.LIMITS_CHANGE}) {
             if (cfg.has(f)) {
                 options.add(f);
             }
@@ -879,6 +924,20 @@ public final class Simulation {
                         resume(leader);
                     });
                 }
+            }
+            case CLOCK_JUMP -> {
+                final List<SimNode> live = liveCurrentNodes();
+                final SimNode n = rnd.nextBoolean() && currentLeader() != null ? currentLeader()
+                        : live.get(rnd.nextInt(live.size()));
+                final long jump = (rnd.nextBoolean() ? 1 : -1) * (3_600_000L + rnd.nextInt(86_400_000));
+                n.wallJumpMs += jump;
+                clockJumps++;
+                trace("nemesis: " + n.id() + " wall clock jumps " + jump + "ms");
+            }
+            case LIMITS_CHANGE -> {
+                final long[] budgets = {Long.MAX_VALUE, 150, 250, 600};
+                targetLimits = targetLimits.withMaxBytes(budgets[rnd.nextInt(budgets.length)]);
+                trace("nemesis: cache limits -> " + targetLimits);
             }
             case OVERLOAD -> {
                 if (!flooding) {
@@ -1103,12 +1162,23 @@ public final class Simulation {
      */
     private void operator() {
         schedule(50, this::operator);
-        final Replacement r = replacements.peekFirst();
-        if (r == null) {
-            return;
-        }
         final SimNode leader = currentLeader();
         if (leader == null) {
+            return;
+        }
+        // Limits go through the log; propose until the leader's state machine has them.
+        if (!leader.sm.limits().equals(targetLimits) && rnd.nextInt(4) == 0) {
+            try {
+                propose(leader, new CacheCommand.SetLimits(targetLimits));
+                limitChanges++;
+                trace("operator: set limits " + targetLimits);
+            } catch (NotLeaderException | ProposalDroppedException ignored) {
+                // next round
+            }
+            drain(leader);
+        }
+        final Replacement r = replacements.peekFirst();
+        if (r == null) {
             return;
         }
         final Membership m = leader.raft.membership();
@@ -1137,6 +1207,7 @@ public final class Simulation {
 
     private void healAll() {
         faultPhase = false;
+        targetLimits = cfg.cache();
         blocked.clear();
         burstLoss = 0;
         for (SimNode n : nodes.values()) {
@@ -1168,6 +1239,9 @@ public final class Simulation {
             final Replacement r = replacements.peekFirst();
             return "LIVENESS: replacement of " + r.oldId + " by " + r.newId + " never finished; leader config "
                     + describe(leader.raft.membership());
+        }
+        if (!leader.sm.limits().equals(cfg.cache())) {
+            return "LIVENESS: leader " + leader.id() + " has cache limits " + leader.sm.limits() + ", not " + cfg.cache();
         }
         final Membership m = leader.raft.membership();
         if (m.voters().size() != cfg.nodes() || !m.learners().isEmpty()) {
@@ -1224,7 +1298,7 @@ public final class Simulation {
         return new SimResult(cfg, violations, ok, failed, unknown, invariants.leaders().size(), maxTerm,
                 messagesSent, messagesDropped, faultsInjected, nodesReplaced,
                 new SimResult.CacheStats(evicted, expired, retriesDeduplicated, sessionsExpired, snapshotsRestored,
-                        overloadRejections, staleLeaderReads),
+                        overloadRejections, staleLeaderReads, clockJumps, limitChanges),
                 fp, new ArrayList<>(trace));
     }
 
@@ -1298,7 +1372,16 @@ public final class Simulation {
 
     /** A write in a client session; proposing the same session and sequence again is a retry. */
     Op write(String nodeId, String key, String value, long session, long seq) {
-        final Op op = new Op(history.size(), Op.SCRIPTED, Op.Type.WRITE, key, value, 0, 0);
+        return write(nodeId, key, value, session, seq, 0);
+    }
+
+    /** A write with a time to live. */
+    Op writeWithTtl(String nodeId, String key, String value, long ttlMs) {
+        return write(nodeId, key, value, CacheCommand.NO_SESSION, 0, ttlMs);
+    }
+
+    private Op write(String nodeId, String key, String value, long session, long seq, long ttlMs) {
+        final Op op = new Op(history.size(), Op.SCRIPTED, Op.Type.WRITE, key, value, ttlMs, 0);
         op.session = session;
         op.seq = seq;
         submit(nodeId, op);
@@ -1322,6 +1405,12 @@ public final class Simulation {
         op.proposedTerm = p.term();
         op.invokeMs = now;
         drain(n);
+    }
+
+    /** Moves a node's wall clock, as an NTP step or a VM migration would. */
+    void jumpWallClock(String id, long jumpMs) {
+        nodes.get(id).wallJumpMs += jumpMs;
+        trace("script: " + id + " wall clock jumps " + jumpMs + "ms");
     }
 
     /** Freezes a node: no ticks, and messages queue until {@link #resumeWithRead}. */

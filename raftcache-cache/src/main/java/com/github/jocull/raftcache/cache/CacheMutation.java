@@ -11,4 +11,8 @@ public enum CacheMutation {
     IGNORE_VERSION_CHECK,
     /** Snapshots leave out client sessions, so a replica restored from one forgets them. */
     SNAPSHOT_OMITS_SESSIONS,
+    /** Snapshots leave out the replicated limits, so a replica restored from one uses the defaults. */
+    SNAPSHOT_OMITS_LIMITS,
+    /** Leaders stamp commands with their wall clock, so a clock jump expires everything at once. */
+    WALL_CLOCK_STAMPS,
 }

@@ -34,6 +34,9 @@ public sealed interface CacheResult {
     record Ticked() implements CacheResult {
     }
 
+    record LimitsSet() implements CacheResult {
+    }
+
     /** The command could not be decoded. Deterministic, so every replica rejects it alike. */
     record Invalid(String reason) implements CacheResult {
     }
