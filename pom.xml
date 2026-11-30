@@ -13,6 +13,8 @@
         <module>raftcache-core</module>
         <module>raftcache-cache</module>
         <module>raftcache-proto</module>
+        <module>raftcache-transport</module>
+        <module>raftcache-server</module>
         <module>raftcache-sim</module>
     </modules>
 

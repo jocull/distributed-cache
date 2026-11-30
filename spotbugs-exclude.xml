@@ -9,4 +9,16 @@
         <Class name="com.github.jocull.raftcache.sim.SimConfig"/>
         <Bug pattern="DMI_RANDOM_USED_ONLY_ONCE"/>
     </Match>
+    <!--
+        The networking and server classes are wired from collaborators (a backend, a transport, a
+        state machine) that they are meant to share, not copy. EI_EXPOSE_REP2 flags every such
+        constructor. Data classes elsewhere still copy what they keep.
+    -->
+    <Match>
+        <Or>
+            <Package name="com.github.jocull.raftcache.transport"/>
+            <Package name="com.github.jocull.raftcache.server"/>
+        </Or>
+        <Bug pattern="EI_EXPOSE_REP2"/>
+    </Match>
 </FindBugsFilter>
