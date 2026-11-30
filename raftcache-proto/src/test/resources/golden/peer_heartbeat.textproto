@@ -1,0 +1,2 @@
+# proto-message: raftcache.peer.v1.PeerFrame
+message { from: "n1" to: "n2" term: 7 heartbeat { commit: 43 read_context: 12 } }

@@ -1,0 +1,2 @@
+# proto-message: raftcache.peer.v1.PeerFrame
+message { from: "n1" to: "n2" term: 7 request_vote { last_log_index: 42 last_log_term: 6 pre_vote: true } }

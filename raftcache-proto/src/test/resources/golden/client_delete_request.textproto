@@ -1,0 +1,2 @@
+# proto-message: raftcache.client.v1.DeleteRequest
+session { session_id: 17 sequence: 5 } key: "user/42" if_version: 43

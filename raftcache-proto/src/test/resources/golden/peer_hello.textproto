@@ -1,0 +1,2 @@
+# proto-message: raftcache.peer.v1.PeerFrame
+hello { min_protocol_version: 1 max_protocol_version: 1 cluster_id: "c-7f3a" from_node_id: "n1" to_node_id: "n2" }

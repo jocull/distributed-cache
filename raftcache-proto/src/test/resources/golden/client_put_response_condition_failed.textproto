@@ -1,0 +1,2 @@
+# proto-message: raftcache.client.v1.PutResponse
+condition_failed { current_version: 43 }

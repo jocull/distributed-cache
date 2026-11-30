@@ -1,0 +1,140 @@
+// The client API. Compatibility rules and error handling: docs/PROTOCOL.md.
+//
+// Outcomes the application must handle (a failed condition, an expired session) are part of
+// each response. Routing and availability problems are gRPC status codes, with an ErrorDetail
+// in the "raftcache-error-bin" trailer:
+//   FAILED_PRECONDITION  not the leader; ErrorDetail names the leader if known. Retry there.
+//   UNAVAILABLE          no leader right now, the node is shutting down, or a write's outcome is
+//                        unknown (OUTCOME_UNKNOWN). Retry with backoff, writes with the same
+//                        session and sequence number.
+//   RESOURCE_EXHAUSTED   overloaded; retry with backoff.
+//   INVALID_ARGUMENT     the request can never succeed (bad key, value too large for a frame).
+//   DEADLINE_EXCEEDED    the outcome of a write is unknown; retry with the same session and
+//                        sequence number and the cache applies it at most once.
+syntax = "proto3";
+
+package raftcache.client.v1;
+
+option java_multiple_files = true;
+option java_package = "com.github.jocull.raftcache.proto.client.v1";
+option java_outer_classname = "ClientProto";
+
+service Cache {
+  // A linearizable read, served by the leader after confirming its leadership (ReadIndex).
+  rpc Get(GetRequest) returns (GetResponse);
+  // Put, or compare-and-set with if_version.
+  rpc Put(PutRequest) returns (PutResponse);
+  rpc Delete(DeleteRequest) returns (DeleteResponse);
+  // A session makes retried writes apply exactly once (Raft thesis §6.3).
+  rpc RegisterSession(RegisterSessionRequest) returns (RegisterSessionResponse);
+}
+
+message GetRequest {
+  string key = 1;
+}
+
+message GetResponse {
+  bool found = 1;
+  bytes value = 2;
+  map<string, string> metadata = 3;
+  // The log index of the write that produced this value. Changes on every write.
+  uint64 version = 4;
+}
+
+// Session 0 means none: the write is not deduplicated and a retry may apply twice. Otherwise
+// sequence numbers start at 1 and increase by one per new request; a retry reuses its number.
+message WriteSession {
+  uint64 session_id = 1;
+  uint64 sequence = 2;
+}
+
+message PutRequest {
+  WriteSession session = 1;
+  string key = 2;
+  bytes value = 3;
+  map<string, string> metadata = 4;
+  // 0 means no expiry.
+  uint64 ttl_ms = 5;
+  // Compare-and-set: write only if the key's version is this (0 = only if absent).
+  optional uint64 if_version = 6;
+}
+
+message PutResponse {
+  oneof result {
+    Written written = 1;
+    ConditionFailed condition_failed = 2;
+    TooLarge too_large = 3;
+    SessionExpired session_expired = 4;
+    StaleRequest stale_request = 5;
+  }
+}
+
+message DeleteRequest {
+  WriteSession session = 1;
+  string key = 2;
+  optional uint64 if_version = 3;
+}
+
+message DeleteResponse {
+  oneof result {
+    Deleted deleted = 1;
+    ConditionFailed condition_failed = 2;
+    SessionExpired session_expired = 4;
+    StaleRequest stale_request = 5;
+  }
+}
+
+message RegisterSessionRequest {
+}
+
+message RegisterSessionResponse {
+  uint64 session_id = 1;
+}
+
+message Written {
+  uint64 version = 1;
+}
+
+message Deleted {
+  bool existed = 1;
+}
+
+message ConditionFailed {
+  // 0 when the key is absent.
+  uint64 current_version = 1;
+}
+
+// The value is bigger than the cache's whole memory budget.
+message TooLarge {
+  uint64 size = 1;
+  uint64 limit = 2;
+}
+
+// The session expired from inactivity or was pushed out by newer ones. Register a new one.
+message SessionExpired {
+}
+
+// The sequence number is older than one the session already completed; its response is gone.
+message StaleRequest {
+  uint64 latest_sequence = 1;
+}
+
+// Carried in the "raftcache-error-bin" trailer of a failed call.
+message ErrorDetail {
+  enum Code {
+    CODE_UNSPECIFIED = 0;
+    NOT_LEADER = 1;
+    NO_LEADER = 2;
+    OVERLOADED = 3;
+    INVALID_REQUEST = 4;
+    SHUTTING_DOWN = 5;
+    // The write was proposed, but the node lost track of whether it applied (a new leader
+    // overwrote its entry, or a snapshot covered it). Retry with the same session and sequence.
+    OUTCOME_UNKNOWN = 6;
+  }
+  Code code = 1;
+  string message = 2;
+  // For NOT_LEADER: the leader's node id and client address, when known.
+  string leader_id = 3;
+  string leader_address = 4;
+}

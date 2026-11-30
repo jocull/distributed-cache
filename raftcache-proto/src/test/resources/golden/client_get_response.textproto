@@ -1,0 +1,2 @@
+# proto-message: raftcache.client.v1.GetResponse
+found: true value: "hello" metadata { key: "content-type" value: "text/plain" } version: 43

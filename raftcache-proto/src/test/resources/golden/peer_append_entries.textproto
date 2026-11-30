@@ -1,0 +1,2 @@
+# proto-message: raftcache.peer.v1.PeerFrame
+message { from: "n1" to: "n3" term: 7 append_entries { prev_log_index: 41 prev_log_term: 6 entries { index: 42 term: 7 noop { } } entries { index: 43 term: 7 command: "\001\000\000\000\000\000\000\000\144\003" } entries { index: 44 term: 7 config_change { voters: "n1" voters: "n2" voters: "n3" learners: "n4" } } leader_commit: 41 } }

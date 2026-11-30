@@ -1,0 +1,147 @@
+// Peer-to-peer Raft traffic. Compatibility rules: docs/PROTOCOL.md.
+//
+// Each node opens one long-lived Stream to every peer it sends to, so a pair of nodes uses two
+// streams, one per direction. Raft messages are one-way and tolerate loss, duplication and
+// reordering, so a stream carries no acknowledgements: replies travel back on the other
+// direction's stream as ordinary messages.
+syntax = "proto3";
+
+package raftcache.peer.v1;
+
+option java_multiple_files = true;
+option java_package = "com.github.jocull.raftcache.proto.peer.v1";
+option java_outer_classname = "PeerProto";
+
+service PeerService {
+  // The first frame must be a Hello. The receiver closes the stream with FAILED_PRECONDITION if
+  // the Hello is missing, names another cluster or node, or shares no protocol version.
+  rpc Stream(stream PeerFrame) returns (StreamClosed);
+}
+
+message PeerFrame {
+  oneof frame {
+    Hello hello = 1;
+    RaftMessage message = 2;
+  }
+}
+
+message Hello {
+  // Protocol versions the sender speaks, as an inclusive range. This file defines version 1.
+  uint32 min_protocol_version = 1;
+  uint32 max_protocol_version = 2;
+  // Guards against a node from one cluster talking to another (copied config, reused address).
+  string cluster_id = 3;
+  // Who is sending, and who the sender believes it is talking to. Every message on the stream
+  // must carry these same ids as `from` and `to`.
+  string from_node_id = 4;
+  string to_node_id = 5;
+}
+
+message StreamClosed {
+  string reason = 1;
+}
+
+// One Raft message. Field names match the Raft paper and raftcache-core's Message types.
+message RaftMessage {
+  string from = 1;
+  string to = 2;
+  uint64 term = 3;
+  oneof body {
+    RequestVote request_vote = 10;
+    RequestVoteResponse request_vote_response = 11;
+    AppendEntries append_entries = 12;
+    AppendEntriesResponse append_entries_response = 13;
+    Heartbeat heartbeat = 14;
+    HeartbeatResponse heartbeat_response = 15;
+    InstallSnapshot install_snapshot = 16;
+    InstallSnapshotResponse install_snapshot_response = 17;
+    TimeoutNow timeout_now = 18;
+  }
+}
+
+message RequestVote {
+  uint64 last_log_index = 1;
+  uint64 last_log_term = 2;
+  // Pre-vote (thesis §9.6): "would you vote for me?" without changing anyone's term.
+  bool pre_vote = 3;
+  // Sent after a TimeoutNow; overrides a voter's leader lease.
+  bool leader_transfer = 4;
+}
+
+message RequestVoteResponse {
+  bool granted = 1;
+  bool pre_vote = 2;
+}
+
+message AppendEntries {
+  uint64 prev_log_index = 1;
+  uint64 prev_log_term = 2;
+  // Contiguous, starting at prev_log_index + 1.
+  repeated Entry entries = 3;
+  uint64 leader_commit = 4;
+}
+
+message AppendEntriesResponse {
+  bool success = 1;
+  // On success: the last index known to match the leader.
+  uint64 match_index = 2;
+  // On rejection: the rejected prev_log_index (-1 when the rejection only reports a newer term),
+  // plus a hint to back up a whole term at a time.
+  int64 rejected_index = 3;
+  uint64 hint_index = 4;
+  uint64 hint_term = 5;
+}
+
+message Heartbeat {
+  // Capped at what the follower is known to hold.
+  uint64 commit = 1;
+  // Confirms leadership for reads issued up to this sequence number.
+  uint64 read_context = 2;
+}
+
+message HeartbeatResponse {
+  uint64 read_context = 1;
+}
+
+// One chunk of a snapshot. Each chunk repeats the snapshot's identity so a transfer can resume
+// from another leader. The transfer is complete when offset + len(chunk) == total_bytes.
+message InstallSnapshot {
+  uint64 index = 1;
+  uint64 snapshot_term = 2;
+  Membership membership = 3;
+  uint64 total_bytes = 4;
+  // CRC32C (Castagnoli) of the whole snapshot, as a signed 32-bit value.
+  sfixed32 checksum = 5;
+  uint64 offset = 6;
+  bytes chunk = 7;
+}
+
+message InstallSnapshotResponse {
+  uint64 snapshot_index = 1;
+  // How many bytes of the snapshot the follower holds; the leader continues from there.
+  uint64 received_bytes = 2;
+  // When positive, the follower's log matches the leader's through this index: done.
+  uint64 last_index = 3;
+}
+
+message TimeoutNow {
+}
+
+message Entry {
+  uint64 index = 1;
+  uint64 term = 2;
+  oneof payload {
+    // An opaque application command (for the cache: raftcache-cache's CacheCodec encoding).
+    bytes command = 3;
+    Noop noop = 4;
+    Membership config_change = 5;
+  }
+}
+
+message Noop {
+}
+
+message Membership {
+  repeated string voters = 1;
+  repeated string learners = 2;
+}

@@ -1,0 +1,2 @@
+# proto-message: raftcache.peer.v1.PeerFrame
+message { from: "n3" to: "n1" term: 9 append_entries_response { success: false rejected_index: -1 } }

@@ -1,0 +1,2 @@
+# proto-message: raftcache.peer.v1.PeerFrame
+message { from: "n4" to: "n1" term: 7 install_snapshot_response { snapshot_index: 40 received_bytes: 8 } }

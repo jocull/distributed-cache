@@ -1,0 +1,2 @@
+# proto-message: raftcache.peer.v1.PeerFrame
+message { from: "n1" to: "n4" term: 7 install_snapshot { index: 40 snapshot_term: 6 membership { voters: "n1" voters: "n2" voters: "n3" learners: "n4" } total_bytes: 10 checksum: -430336969 offset: 4 chunk: "efgh" } }

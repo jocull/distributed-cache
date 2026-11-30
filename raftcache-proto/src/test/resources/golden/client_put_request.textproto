@@ -1,0 +1,2 @@
+# proto-message: raftcache.client.v1.PutRequest
+session { session_id: 17 sequence: 3 } key: "user/42" value: "hello" metadata { key: "content-type" value: "text/plain" } ttl_ms: 60000

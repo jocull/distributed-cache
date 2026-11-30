@@ -1,0 +1,2 @@
+# proto-message: raftcache.client.v1.PutResponse
+too_large { size: 5000 limit: 4096 }

@@ -1,0 +1,2 @@
+# proto-message: raftcache.client.v1.PutResponse
+stale_request { latest_sequence: 9 }

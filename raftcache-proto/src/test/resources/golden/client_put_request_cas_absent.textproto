@@ -1,0 +1,2 @@
+# proto-message: raftcache.client.v1.PutRequest
+session { session_id: 17 sequence: 4 } key: "lock" value: "owner-a" if_version: 0
