@@ -1,5 +1,6 @@
 package com.github.jocull.raftcache.it;
 
+import com.github.jocull.raftcache.core.MembershipPolicy;
 import com.github.jocull.raftcache.proto.client.v1.CacheGrpc;
 import com.github.jocull.raftcache.proto.client.v1.ErrorDetail;
 import com.github.jocull.raftcache.proto.client.v1.GetRequest;
@@ -30,7 +31,7 @@ import java.util.concurrent.atomic.AtomicInteger;
  * outcome and version (an unknown outcome would make the history uncheckable). A failed read
  * observed nothing and is recorded as FAIL.
  */
-final class HistoryClient implements Runnable {
+public final class HistoryClient implements Runnable {
     private static final long ATTEMPT_MS = 1_000;
     private static final long GIVE_UP_MS = 30_000;
 
@@ -47,9 +48,13 @@ final class HistoryClient implements Runnable {
     private long seq;
     private int counter;
 
-    /** Shared by all clients: guarded by synchronizing on {@code history}. */
-    HistoryClient(int id, Map<String, CacheGrpc.CacheBlockingStub> stubs, List<Op> history, AtomicInteger opIds,
-                  List<String> keys) {
+    /**
+     * @param stubs   one per node, by node <i>name</i> (a redirect to {@code name#incarnation}
+     *                goes to {@code name}'s stub)
+     * @param history shared by all clients: guarded by synchronizing on it
+     */
+    public HistoryClient(int id, Map<String, CacheGrpc.CacheBlockingStub> stubs, List<Op> history,
+                         AtomicInteger opIds, List<String> keys) {
         this.id = id;
         this.stubs = stubs;
         this.nodeIds = List.copyOf(stubs.keySet());
@@ -60,7 +65,7 @@ final class HistoryClient implements Runnable {
         this.leaderGuess = nodeIds.get(id % nodeIds.size());
     }
 
-    void stop() {
+    public void stop() {
         running = false;
     }
 
@@ -75,8 +80,9 @@ final class HistoryClient implements Runnable {
     /** After a failure: follow a redirect if there is one, otherwise try another node. */
     private void reroute(StatusRuntimeException e) {
         final ErrorDetail detail = e.getTrailers() == null ? null : e.getTrailers().get(CacheGrpcService.ERROR_DETAIL);
-        if (detail != null && detail.getCode() == ErrorDetail.Code.NOT_LEADER && stubs.containsKey(detail.getLeaderId())) {
-            leaderGuess = detail.getLeaderId();
+        final String leaderName = detail == null ? null : MembershipPolicy.nameOf(detail.getLeaderId());
+        if (detail != null && detail.getCode() == ErrorDetail.Code.NOT_LEADER && stubs.containsKey(leaderName)) {
+            leaderGuess = leaderName;
         } else {
             leaderGuess = nodeIds.get(random.nextInt(nodeIds.size()));
             pause();

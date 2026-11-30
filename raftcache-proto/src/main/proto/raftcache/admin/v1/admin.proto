@@ -36,6 +36,8 @@ service Admin {
 }
 
 message StatusRequest {
+  // Also hash the state machine (a full snapshot of it: costly on a big cache).
+  bool include_state_digest = 1;
 }
 
 message StatusResponse {
@@ -53,6 +55,9 @@ message StatusResponse {
   string state = 10;
   uint64 cache_bytes = 11;
   uint64 cache_keys = 12;
+  // SHA-256 of the state machine's snapshot as of applied_index, if asked for. Replicas at the
+  // same applied index must have the same digest.
+  bytes state_digest = 13;
 }
 
 message MembersRequest {

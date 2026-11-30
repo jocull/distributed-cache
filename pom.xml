@@ -105,6 +105,19 @@
         </dependencies>
     </dependencyManagement>
 
+    <profiles>
+        <!--
+            mvn -Pcontainers verify: also runs the Testcontainers suite on the real Docker image
+            (several minutes; needs Docker). Plain `mvn verify` leaves it out.
+        -->
+        <profile>
+            <id>containers</id>
+            <modules>
+                <module>raftcache-containers</module>
+            </modules>
+        </profile>
+    </profiles>
+
     <build>
         <pluginManagement>
             <plugins>

@@ -17,7 +17,8 @@ import java.util.concurrent.CompletableFuture;
  * on a follower fail with NOT_LEADER naming the leader.
  */
 public interface AdminBackend {
-    CompletableFuture<StatusResponse> nodeStatus();
+    /** @param stateDigest also hash the state machine */
+    CompletableFuture<StatusResponse> nodeStatus(boolean stateDigest);
 
     CompletableFuture<MembersResponse> members();
 

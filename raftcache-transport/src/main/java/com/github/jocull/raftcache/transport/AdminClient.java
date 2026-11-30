@@ -26,15 +26,25 @@ public final class AdminClient implements AutoCloseable {
     private static final int MAX_REDIRECTS = 5;
 
     private final TlsConfig tls;
+    private final java.util.function.UnaryOperator<String> addresses;
     private final Map<String, ManagedChannel> channels = new HashMap<>();
 
     /** @param tls a cluster certificate (a node's peer certificate will do); null for plaintext */
     public AdminClient(TlsConfig tls) {
-        this.tls = tls;
+        this(tls, java.util.function.UnaryOperator.identity());
     }
 
-    private synchronized ManagedChannel channel(String address) {
-        return channels.computeIfAbsent(address, a -> {
+    /**
+     * @param addresses translates the addresses nodes advertise into ones this client can
+     *                  reach (from outside a container network, say)
+     */
+    public AdminClient(TlsConfig tls, java.util.function.UnaryOperator<String> addresses) {
+        this.tls = tls;
+        this.addresses = addresses;
+    }
+
+    private synchronized ManagedChannel channel(String advertised) {
+        return channels.computeIfAbsent(addresses.apply(advertised), a -> {
             final NettyChannelBuilder b = NettyChannelBuilder.forTarget(a)
                     // A seed may be a DNS name for several nodes: spread calls across them.
                     .defaultLoadBalancingPolicy("round_robin")

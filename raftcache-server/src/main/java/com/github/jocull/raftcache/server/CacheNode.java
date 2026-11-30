@@ -620,10 +620,19 @@ public final class CacheNode implements CacheBackend, AdminBackend, AutoCloseabl
     // region AdminBackend
 
     @Override
-    public CompletableFuture<StatusResponse> nodeStatus() {
+    public CompletableFuture<StatusResponse> nodeStatus(boolean stateDigest) {
         return onLoop(() -> {
             final Status s = status;
-            return StatusResponse.newBuilder().setNodeId(s.nodeId()).setClusterId(config.clusterId())
+            final StatusResponse.Builder b = StatusResponse.newBuilder();
+            if (stateDigest) {
+                try {
+                    b.setStateDigest(com.google.protobuf.ByteString.copyFrom(
+                            java.security.MessageDigest.getInstance("SHA-256").digest(sm.snapshot())));
+                } catch (java.security.NoSuchAlgorithmException e) {
+                    throw new IllegalStateException(e);
+                }
+            }
+            return b.setNodeId(s.nodeId()).setClusterId(config.clusterId())
                     .setRole(s.role().name()).setTerm(s.term()).setLeaderId(Objects.toString(s.leaderId(), ""))
                     .setCommitIndex(s.commitIndex()).setAppliedIndex(s.appliedIndex()).setLastIndex(s.lastIndex())
                     .setSnapshotIndex(s.snapshotIndex()).setState(s.state().name()).setCacheBytes(s.cacheBytes())

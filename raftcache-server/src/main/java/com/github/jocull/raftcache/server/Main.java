@@ -33,7 +33,8 @@ import java.util.concurrent.TimeUnit;
  *
  * <pre>
  * raftcache [server] [--config FILE]           run a node (settings: file, then RAFTCACHE_* environment)
- * raftcache status | members | topology        this node's state / the members it knows / client discovery
+ * raftcache status [--digest] | members | topology   this node's state (and a hash of its cache)
+ *                                              / the members it knows / client discovery
  * raftcache leave                              make the node leave the cluster and exit
  * raftcache remove ID                          remove a member that can't leave by itself (crashed)
  * raftcache join ID PEER_ADDRESS CLIENT_ADDRESS   add a node by hand (nodes normally join on their own)
@@ -142,6 +143,7 @@ public final class Main {
         boolean plaintext = Boolean.parseBoolean(env.getOrDefault("RAFTCACHE_TLS_DISABLED", "false"));
         final Deque<String> positional = new ArrayDeque<>();
         final SetLimitsRequest.Builder limits = SetLimitsRequest.newBuilder();
+        boolean digest = false;
         try {
             while (!args.isEmpty()) {
                 final String a = args.removeFirst();
@@ -151,6 +153,7 @@ public final class Main {
                     case "--key" -> key = value(a, args);
                     case "--ca" -> ca = value(a, args);
                     case "--plaintext" -> plaintext = true;
+                    case "--digest" -> digest = true;
                     case "--max-bytes" -> limits.setMaxBytes(Long.parseLong(value(a, args)));
                     case "--session-timeout-ms" -> limits.setSessionTimeoutMs(Long.parseLong(value(a, args)));
                     case "--max-sessions" -> limits.setMaxSessions(Integer.parseInt(value(a, args)));
@@ -173,9 +176,11 @@ public final class Main {
         }
         final TlsConfig tls = plaintext ? null : new TlsConfig(Path.of(cert), Path.of(key), Path.of(ca));
         final String target = node;
+        final boolean withDigest = digest;
         try (AdminClient admin = new AdminClient(tls)) {
             final MessageOrBuilder result = switch (command) {
-                case "status" -> admin.admin(target, ADMIN_MS).status(StatusRequest.getDefaultInstance());
+                case "status" -> admin.admin(target, ADMIN_MS).status(StatusRequest.newBuilder()
+                        .setIncludeStateDigest(withDigest).build());
                 case "members" -> admin.admin(target, ADMIN_MS).members(MembersRequest.getDefaultInstance());
                 case "topology" -> admin.cache(target, ADMIN_MS).topology(TopologyRequest.getDefaultInstance());
                 case "leave" -> admin.admin(target, ADMIN_MS).leave(LeaveRequest.getDefaultInstance());

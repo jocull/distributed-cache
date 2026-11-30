@@ -70,7 +70,7 @@ public final class AdminGrpcService extends AdminGrpc.AdminImplBase {
 
     @Override
     public void status(StatusRequest request, StreamObserver<StatusResponse> out) {
-        CacheGrpcService.respond(out, backend.nodeStatus(), r -> r, maxRequestMs);
+        CacheGrpcService.respond(out, backend.nodeStatus(request.getIncludeStateDigest()), r -> r, maxRequestMs);
     }
 
     @Override
