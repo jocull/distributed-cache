@@ -1,6 +1,7 @@
 package com.github.jocull.raftcache.transport;
 
 import com.github.jocull.raftcache.core.Entry;
+import com.github.jocull.raftcache.core.MemberInfo;
 import com.github.jocull.raftcache.core.Membership;
 import com.github.jocull.raftcache.core.Message;
 import com.github.jocull.raftcache.proto.peer.v1.RaftMessage;
@@ -20,7 +21,9 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 
 class PeerCodecTest {
     private static final Membership MEMBERS = new Membership(new TreeSet<>(List.of("n1", "n2", "n3")),
-            new TreeSet<>(List.of("n4")));
+            new TreeSet<>(List.of("n4#2")), new java.util.TreeMap<>(java.util.Map.of(
+                    "n2", new MemberInfo("10.0.0.2:7000", "10.0.0.2:8000", 0),
+                    "n4#2", new MemberInfo("node4:7000", "node4:8000", 40))));
 
     static List<Message> samples() {
         return List.of(
@@ -92,6 +95,14 @@ class PeerCodecTest {
         rejects("no voters", withEntry(2, e -> e.setConfigChange(e.getConfigChange().toBuilder().clearVoters())));
         rejects("id with a space", withEntry(2, e -> e.setConfigChange(e.getConfigChange().toBuilder().addLearners("n 5"))));
         rejects("empty id", withEntry(2, e -> e.setConfigChange(e.getConfigChange().toBuilder().addLearners(""))));
+        rejects("address for a non-member", withEntry(2, e -> e.setConfigChange(e.getConfigChange().toBuilder()
+                .addMembers(com.github.jocull.raftcache.proto.peer.v1.MemberInfo.newBuilder().setId("n9")))));
+        rejects("two address entries for one member", withEntry(2, e -> e.setConfigChange(e.getConfigChange()
+                .toBuilder().addMembers(e.getConfigChange().getMembers(0)))));
+        rejects("address with a space", withEntry(2, e -> e.setConfigChange(e.getConfigChange().toBuilder()
+                .setMembers(0, e.getConfigChange().getMembers(0).toBuilder().setPeerAddress("a b:1")))));
+        rejects("added_at past 2^63", withEntry(2, e -> e.setConfigChange(e.getConfigChange().toBuilder()
+                .setMembers(0, e.getConfigChange().getMembers(0).toBuilder().setAddedAt(-1L)))));
         rejects("chunk past the end", snapshot().setInstallSnapshot(
                 snapshot().getInstallSnapshot().toBuilder().setOffset(8)));
         rejects("snapshot past 2 GiB", snapshot().setInstallSnapshot(

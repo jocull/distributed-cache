@@ -38,7 +38,12 @@ public enum Fault {
     /** A node's wall clock jumps hours forward or back (NTP step, VM migration, operator error). */
     CLOCK_JUMP,
     /** The cache limits change through the log mid-run: budgets shrink (evicting) and grow. */
-    LIMITS_CHANGE;
+    LIMITS_CHANGE,
+    /**
+     * Membership changes mid-run: a new node joins, a member leaves on its own (handing over
+     * leadership first if it leads), or a member dies for good and an operator removes it.
+     */
+    MEMBERSHIP;
 
     public static java.util.EnumSet<Fault> all() {
         return java.util.EnumSet.allOf(Fault.class);

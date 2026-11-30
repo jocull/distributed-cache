@@ -1,0 +1,137 @@
+// The admin API, served on the client port. Callers must present a certificate from the
+// cluster CA (mutual TLS), the same certificates peers use; there are no finer-grained roles.
+// Errors are gRPC statuses with the client API's ErrorDetail trailer: a leader-only call sent
+// to a follower fails with FAILED_PRECONDITION / NOT_LEADER naming the leader's client address.
+syntax = "proto3";
+
+package raftcache.admin.v1;
+
+import "raftcache/client/v1/client.proto";
+
+option java_multiple_files = true;
+option java_package = "com.github.jocull.raftcache.proto.admin.v1";
+option java_outer_classname = "AdminProto";
+
+service Admin {
+  // This node's own state. Any node.
+  rpc Status(StatusRequest) returns (StatusResponse);
+  // The configuration as this node sees it, with replication progress when it leads. Any node.
+  rpc Members(MembersRequest) returns (MembersResponse);
+  // Adds a new node as a learner; the leader promotes it once it has caught up. Returns once
+  // the node is a voter in a committed configuration. Idempotent: a retry with the same id
+  // waits for the same join. Leader only.
+  rpc Join(JoinRequest) returns (JoinResponse);
+  // Makes the receiving node leave the cluster: it hands over leadership if it leads, asks the
+  // leader to remove it, waits for the removal to commit, then stops serving and exits. Any node.
+  rpc Leave(LeaveRequest) returns (LeaveResponse);
+  // Removes a member that can't leave by itself, such as a crashed node. Refuses to remove the
+  // last voter. Returns once the removal commits. Leader only.
+  rpc Remove(RemoveRequest) returns (RemoveResponse);
+  // Hands leadership to another voter (or the most caught-up one). Leader only.
+  rpc TransferLeadership(TransferLeadershipRequest) returns (TransferLeadershipResponse);
+  // Compacts this node's log into a snapshot now. Any node.
+  rpc Snapshot(SnapshotRequest) returns (SnapshotResponse);
+  // Changes the cache limits through the log, so every replica changes together. Leader only.
+  rpc SetLimits(SetLimitsRequest) returns (SetLimitsResponse);
+}
+
+message StatusRequest {
+}
+
+message StatusResponse {
+  string node_id = 1;
+  string cluster_id = 2;
+  // FOLLOWER, PRE_CANDIDATE, CANDIDATE or LEADER.
+  string role = 3;
+  uint64 term = 4;
+  string leader_id = 5;
+  uint64 commit_index = 6;
+  uint64 applied_index = 7;
+  uint64 last_index = 8;
+  uint64 snapshot_index = 9;
+  // JOINING (not yet a voter), MEMBER, LEAVING, or STOPPED.
+  string state = 10;
+  uint64 cache_bytes = 11;
+  uint64 cache_keys = 12;
+}
+
+message MembersRequest {
+}
+
+message MembersResponse {
+  string leader_id = 1;
+  uint64 term = 2;
+  uint64 commit_index = 3;
+  repeated MemberStatus members = 4;
+  // Whether the configuration shown is committed (false while a change is in flight).
+  bool committed = 5;
+}
+
+message MemberStatus {
+  string id = 1;
+  bool voter = 2;
+  string peer_address = 3;
+  string client_address = 4;
+  // The log index of the change that added it; 0 for the bootstrap member.
+  uint64 added_at = 5;
+  // Only from the leader: how far the member's log matches the leader's.
+  uint64 match_index = 6;
+}
+
+message JoinRequest {
+  // name#incarnation; a new incarnation for every process start.
+  string node_id = 1;
+  string peer_address = 2;
+  string client_address = 3;
+}
+
+message JoinResponse {
+  raftcache.client.v1.TopologyResponse topology = 1;
+}
+
+message LeaveRequest {
+}
+
+message LeaveResponse {
+}
+
+message RemoveRequest {
+  string node_id = 1;
+}
+
+message RemoveResponse {
+  // About the configuration left behind (an even number of voters, no spare voter).
+  repeated string warnings = 1;
+}
+
+message TransferLeadershipRequest {
+  // Empty: the most caught-up other voter.
+  string target_id = 1;
+}
+
+message TransferLeadershipResponse {
+  string new_leader_id = 1;
+}
+
+message SnapshotRequest {
+}
+
+message SnapshotResponse {
+  uint64 snapshot_index = 1;
+  uint64 snapshot_bytes = 2;
+}
+
+message SetLimitsRequest {
+  // Each field present replaces the current value; absent fields keep theirs.
+  optional uint64 max_bytes = 1;
+  optional uint64 session_timeout_ms = 2;
+  optional uint32 max_sessions = 3;
+  optional uint64 max_clock_step_ms = 4;
+}
+
+message SetLimitsResponse {
+  uint64 max_bytes = 1;
+  uint64 session_timeout_ms = 2;
+  uint32 max_sessions = 3;
+  uint64 max_clock_step_ms = 4;
+}

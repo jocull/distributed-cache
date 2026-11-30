@@ -18,6 +18,8 @@ import com.github.jocull.raftcache.proto.client.v1.RegisterSessionResponse;
 import com.github.jocull.raftcache.proto.client.v1.SessionExpired;
 import com.github.jocull.raftcache.proto.client.v1.StaleRequest;
 import com.github.jocull.raftcache.proto.client.v1.TooLarge;
+import com.github.jocull.raftcache.proto.client.v1.TopologyRequest;
+import com.github.jocull.raftcache.proto.client.v1.TopologyResponse;
 import com.github.jocull.raftcache.proto.client.v1.Written;
 import com.google.protobuf.ByteString;
 import io.grpc.Context;
@@ -74,9 +76,24 @@ public final class CacheGrpcService extends CacheGrpc.CacheImplBase {
      */
     public static Server start(CacheBackend backend, String bindHost, int port, TlsConfig tls, boolean requireClientTls,
                                int maxFrameBytes, long maxRequestMs) throws IOException {
+        return start(backend, null, bindHost, port, tls, requireClientTls, maxFrameBytes, maxRequestMs, maxRequestMs);
+    }
+
+    /**
+     * Starts the client port: the client API, and the admin API if {@code admin} isn't null
+     * (admin calls need a cluster certificate whenever {@code tls} is set).
+     *
+     * @param maxAdminMs longest an admin call may wait (joins and leaves take a while)
+     */
+    public static Server start(CacheBackend backend, AdminBackend admin, String bindHost, int port, TlsConfig tls,
+                               boolean requireClientTls, int maxFrameBytes, long maxRequestMs, long maxAdminMs)
+            throws IOException {
         final NettyServerBuilder sb = NettyServerBuilder.forAddress(new InetSocketAddress(bindHost, port))
                 .maxInboundMessageSize(maxFrameBytes)
                 .addService(new CacheGrpcService(backend, maxRequestMs));
+        if (admin != null) {
+            sb.addService(AdminGrpcService.authorized(admin, maxAdminMs, tls != null));
+        }
         if (tls != null) {
             try {
                 sb.sslContext(tls.serverContext(requireClientTls));
@@ -95,7 +112,7 @@ public final class CacheGrpcService extends CacheGrpc.CacheImplBase {
             fail(out, invalid(e));
             return;
         }
-        respond(out, backend.read(request.getKey()), CacheGrpcService::toGetResponse);
+        respond(out, backend.read(request.getKey()), CacheGrpcService::toGetResponse, maxRequestMs);
     }
 
     @Override
@@ -110,7 +127,7 @@ public final class CacheGrpcService extends CacheGrpc.CacheImplBase {
             fail(out, invalid(e));
             return;
         }
-        respond(out, backend.write(command), CacheGrpcService::toPutResponse);
+        respond(out, backend.write(command), CacheGrpcService::toPutResponse, maxRequestMs);
     }
 
     @Override
@@ -124,7 +141,7 @@ public final class CacheGrpcService extends CacheGrpc.CacheImplBase {
             fail(out, invalid(e));
             return;
         }
-        respond(out, backend.write(command), CacheGrpcService::toDeleteResponse);
+        respond(out, backend.write(command), CacheGrpcService::toDeleteResponse, maxRequestMs);
     }
 
     @Override
@@ -134,7 +151,12 @@ public final class CacheGrpcService extends CacheGrpc.CacheImplBase {
                 return RegisterSessionResponse.newBuilder().setSessionId(s.sessionId()).build();
             }
             throw unexpected(r);
-        });
+        }, maxRequestMs);
+    }
+
+    @Override
+    public void topology(TopologyRequest request, StreamObserver<TopologyResponse> out) {
+        respond(out, backend.topology(), r -> r, maxRequestMs);
     }
 
     // region Translation
@@ -205,7 +227,8 @@ public final class CacheGrpcService extends CacheGrpc.CacheImplBase {
 
     // region Completion and errors
 
-    private <T, R> void respond(StreamObserver<R> out, CompletableFuture<T> future, Function<T, R> toResponse) {
+    static <T, R> void respond(StreamObserver<R> out, CompletableFuture<T> future, Function<T, R> toResponse,
+                               long maxRequestMs) {
         final Deadline clientDeadline = Context.current().getDeadline();
         final long budgetMs = clientDeadline == null ? maxRequestMs
                 : Math.max(0, Math.min(maxRequestMs, clientDeadline.timeRemaining(TimeUnit.MILLISECONDS)));
@@ -229,7 +252,7 @@ public final class CacheGrpcService extends CacheGrpc.CacheImplBase {
         });
     }
 
-    private static void fail(StreamObserver<?> out, RuntimeException error) {
+    static void fail(StreamObserver<?> out, RuntimeException error) {
         try {
             out.onError(error);
         } catch (IllegalStateException alreadyClosed) {
@@ -263,7 +286,7 @@ public final class CacheGrpcService extends CacheGrpc.CacheImplBase {
         return Status.INTERNAL.withDescription(String.valueOf(cause.getMessage())).asRuntimeException();
     }
 
-    private static RuntimeException status(Status status, ErrorDetail.Code code, String message, String leaderId,
+    static RuntimeException status(Status status, ErrorDetail.Code code, String message, String leaderId,
                                            String leaderAddress) {
         final ErrorDetail.Builder detail = ErrorDetail.newBuilder().setCode(code).setMessage(String.valueOf(message));
         if (leaderId != null) {

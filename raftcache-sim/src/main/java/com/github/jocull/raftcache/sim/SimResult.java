@@ -8,7 +8,7 @@ import java.util.List;
  */
 public record SimResult(SimConfig config, List<String> violations, int opsOk, int opsFailed, int opsUnknown,
                         int leadersElected, long maxTerm, long messagesSent, long messagesDropped,
-                        int faultsInjected, int nodesReplaced, CacheStats cache, long fingerprint, List<String> trace) {
+                        int faultsInjected, MemberStats members, CacheStats cache, long fingerprint, List<String> trace) {
     /**
      * How much of the cache state machine a run exercised, so sweeps can show they covered it.
      *
@@ -19,6 +19,17 @@ public record SimResult(SimConfig config, List<String> violations, int opsOk, in
     public record CacheStats(long evicted, long expired, long retriesDeduplicated, long sessionsExpired,
                              long snapshotsRestored, long overloadRejections, long staleLeaderReads,
                              long clockJumps, long limitChanges, long chunkedSnapshots) {
+    }
+
+    /**
+     * Membership changes a run completed, each through the shared {@code MembershipPolicy}.
+     *
+     * @param replaced crashed nodes whose new incarnation joined and replaced the old one
+     * @param joined   new members that joined and were promoted (including joins at start)
+     * @param left     members that left on their own (a leader hands over first)
+     * @param removed  dead members an operator removed
+     */
+    public record MemberStats(int replaced, int joined, int left, int removed) {
     }
 
     public SimResult {
@@ -35,11 +46,11 @@ public record SimResult(SimConfig config, List<String> violations, int opsOk, in
     }
 
     public String summary() {
-        return String.format("seed=%d nodes=%d %s ops ok/fail/unknown=%d/%d/%d leaders=%d maxTerm=%d msgs=%d dropped=%d faults=%d replaced=%d"
+        return String.format("seed=%d nodes=%d %s ops ok/fail/unknown=%d/%d/%d leaders=%d maxTerm=%d msgs=%d dropped=%d faults=%d replaced=%d joined=%d left=%d removed=%d"
                         + " evicted=%d expired=%d dedup=%d sessionsExpired=%d snapshotsRestored=%d overloadRejections=%d"
                         + " staleLeaderReads=%d clockJumps=%d limitChanges=%d chunkedSnapshots=%d",
                 config.seed(), config.nodes(), passed() ? "PASS" : "FAIL", opsOk, opsFailed, opsUnknown,
-                leadersElected, maxTerm, messagesSent, messagesDropped, faultsInjected, nodesReplaced,
+                leadersElected, maxTerm, messagesSent, messagesDropped, faultsInjected, members.replaced(), members.joined(), members.left(), members.removed(),
                 cache.evicted(), cache.expired(), cache.retriesDeduplicated(), cache.sessionsExpired(),
                 cache.snapshotsRestored(), cache.overloadRejections(), cache.staleLeaderReads(), cache.clockJumps(),
                 cache.limitChanges(), cache.chunkedSnapshots());

@@ -1,5 +1,6 @@
 package com.github.jocull.raftcache.transport;
 
+import com.github.jocull.raftcache.core.MembershipPolicy;
 import com.github.jocull.raftcache.core.Message;
 import com.github.jocull.raftcache.proto.peer.v1.Hello;
 import com.github.jocull.raftcache.proto.peer.v1.PeerFrame;
@@ -42,6 +43,11 @@ import java.util.function.Consumer;
  *   RaftConfig.maxPayloadBytes).
  *   <li><b>Validation:</b> a stream must open with a valid Hello, and every message is checked by
  *   {@link PeerCodec} before {@code inbound} sees it.
+ *   <li><b>Identity:</b> with TLS, a peer's certificate must name it. A Hello claiming to be
+ *   {@code name#incarnation} is refused unless {@code name} is a DNS name in the sender's
+ *   certificate, and outgoing connections verify the receiver's certificate against the name
+ *   of the peer they are meant for, whatever address it is reached at. Otherwise any node with
+ *   a certificate from the cluster CA could claim any id.
  * </ul>
  *
  * <p>{@code inbound} runs on a network thread and must not block: hand the message to the
@@ -99,7 +105,7 @@ public final class GrpcPeerTransport implements PeerTransport {
                 .permitKeepAliveTime(Math.max(1, config.keepAliveMs() / 2), TimeUnit.MILLISECONDS)
                 .permitKeepAliveWithoutCalls(true)
                 .directExecutor() // handlers only validate and hand off
-                .addService(new PeerService());
+                .addService(io.grpc.ServerInterceptors.intercept(new PeerService(), TlsIdentity.interceptor()));
         try {
             if (config.tls() != null) {
                 sb.sslContext(config.tls().serverContext(true));
@@ -123,6 +129,19 @@ public final class GrpcPeerTransport implements PeerTransport {
     @Override
     public void setPeerAddress(String nodeId, String hostPort) {
         links.computeIfAbsent(nodeId, Link::new).setAddress(hostPort);
+    }
+
+    /** Forgets a peer that left the configuration, closing its connection. */
+    public void removePeer(String nodeId) {
+        final Link link = links.remove(nodeId);
+        if (link != null) {
+            link.close();
+        }
+    }
+
+    /** The peers this transport has addresses for. */
+    public java.util.Set<String> peers() {
+        return java.util.Set.copyOf(links.keySet());
     }
 
     @Override
@@ -156,7 +175,7 @@ public final class GrpcPeerTransport implements PeerTransport {
 
     // region Incoming
 
-    private String checkHello(PeerFrame frame) {
+    private String checkHello(PeerFrame frame, javax.net.ssl.SSLSession session) {
         if (!frame.hasHello()) {
             return "the first frame must be a Hello";
         }
@@ -176,12 +195,20 @@ public final class GrpcPeerTransport implements PeerTransport {
         } catch (PeerCodec.InvalidMessageException e) {
             return e.getMessage();
         }
+        if (config.tls() != null) {
+            final String name = MembershipPolicy.nameOf(h.getFromNodeId());
+            final java.util.Set<String> names = session == null ? java.util.Set.of() : TlsIdentity.dnsNames(session);
+            if (!names.contains(name)) {
+                return "sender claims to be " + h.getFromNodeId() + " but its certificate names " + names;
+            }
+        }
         return null;
     }
 
     private final class PeerService extends PeerServiceGrpc.PeerServiceImplBase {
         @Override
         public StreamObserver<PeerFrame> stream(StreamObserver<StreamClosed> response) {
+            final javax.net.ssl.SSLSession session = TlsIdentity.SSL_SESSION.get();
             return new StreamObserver<>() {
                 // gRPC calls these one at a time, but not always on the same thread
                 private volatile String from;
@@ -193,7 +220,7 @@ public final class GrpcPeerTransport implements PeerTransport {
                         return;
                     }
                     if (from == null) {
-                        final String problem = checkHello(frame);
+                        final String problem = checkHello(frame, session);
                         if (problem != null) {
                             refused = true;
                             handshakesRejected.incrementAndGet();
@@ -300,7 +327,9 @@ public final class GrpcPeerTransport implements PeerTransport {
                         .directExecutor();
                 if (config.tls() != null) {
                     try {
-                        cb.sslContext(config.tls().clientContext());
+                        cb.sslContext(config.tls().clientContext())
+                                // Verify the receiver's certificate names the peer we mean to reach.
+                                .overrideAuthority(MembershipPolicy.nameOf(peerId));
                     } catch (javax.net.ssl.SSLException e) {
                         throw new IllegalStateException("bad TLS configuration", e);
                     }

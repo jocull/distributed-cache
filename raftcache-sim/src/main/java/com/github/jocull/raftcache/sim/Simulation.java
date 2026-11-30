@@ -9,6 +9,7 @@ import com.github.jocull.raftcache.cache.CacheValue;
 import com.github.jocull.raftcache.core.ConfChange;
 import com.github.jocull.raftcache.core.Entry;
 import com.github.jocull.raftcache.core.Membership;
+import com.github.jocull.raftcache.core.MembershipPolicy;
 import com.github.jocull.raftcache.core.Message;
 import com.github.jocull.raftcache.core.NotLeaderException;
 import com.github.jocull.raftcache.core.Proposal;
@@ -50,17 +51,15 @@ public final class Simulation {
     private static final int TRACE_TAIL = 400;
     private static final long CLIENT_TIMEOUT_MS = 1_500;
     private static final int MAX_ATTEMPTS = 3;
-    /**
-     * A learner is promoted once it is within this many entries of the commit index. Waiting
-     * for an exact match never ends while the log keeps growing (Raft thesis §4.2.1 promotes
-     * once the learner has nearly caught up).
-     */
-    private static final long PROMOTE_WITHIN = 8;
+    /** No membership change leaves fewer voters than this. */
+    private static final int MIN_VOTERS = 3;
     /** Keys written by the OVERLOAD flood; kept out of the checked history. */
     static final String FLOOD_PREFIX = "flood/";
     private static final long PREMATURE_EXPIRY_SLACK_MS = 1_000;
     private static final long QUIET_BEFORE_END_MS = 2_000;
     private static final long SETTLE_MS = 3_000;
+    private static final long FORMATION_LIMIT_MS = 30_000;
+    private static final long MEMBERSHIP_SETTLE_MS = 12_000;
 
     private record Event(long time, long seq, Runnable action) {
     }
@@ -71,7 +70,9 @@ public final class Simulation {
             ? Long.compare(a.time, b.time) : Long.compare(a.seq, b.seq));
     private long now;
     private long seq;
-    private final long endMs;
+    /** When clients, faults and the timeline start: 0, or when a cluster formed by joins is complete. */
+    private long startMs;
+    private long endMs;
 
     private final TreeMap<String, SimNode> nodes = new TreeMap<>(); // every incarnation, by id
     private final TreeMap<String, String> slotToCurrent = new TreeMap<>();
@@ -88,7 +89,10 @@ public final class Simulation {
     private boolean faultPhase = true;
     private long nextReadId;
 
-    private final ArrayDeque<Replacement> replacements = new ArrayDeque<>();
+    private final ArrayDeque<MemberTask> memberTasks = new ArrayDeque<>();
+    /** How many voters the cluster should end with, after every join, leave and removal. */
+    private int targetVoters;
+    private int nextSlot;
 
     /**
      * The first time any node applied each index: ground truth for resolving unknown outcomes,
@@ -118,6 +122,9 @@ public final class Simulation {
     private long messagesDropped;
     private int faultsInjected;
     private int nodesReplaced;
+    private int nodesJoined;
+    private int nodesLeft;
+    private int nodesRemoved;
     private long evicted;
     private long expired;
     private long retriesDeduplicated;
@@ -153,22 +160,34 @@ public final class Simulation {
         }
     }
 
-    private static final class Replacement {
-        final String slot;
-        final String oldId;
-        final String newId;
+    /**
+     * One membership change the operator is seeing through. A JOIN is what a server's join
+     * command does (ask the leader to add it as a learner); the leader's {@link MembershipPolicy}
+     * then promotes it and, for a restarted node, removes the incarnation it {@code replaces}.
+     */
+    private static final class MemberTask {
+        enum Kind { JOIN, LEAVE, REMOVE }
 
-        Replacement(String slot, String oldId, String newId) {
-            this.slot = slot;
-            this.oldId = oldId;
-            this.newId = newId;
+        final Kind kind;
+        final String id;
+        final String replaces;
+
+        MemberTask(Kind kind, String id, String replaces) {
+            this.kind = kind;
+            this.id = id;
+            this.replaces = replaces;
+        }
+
+        @Override
+        public String toString() {
+            return kind + " " + id + (replaces == null ? "" : " replacing " + replaces);
         }
     }
 
     public Simulation(SimConfig cfg) {
         this.cfg = cfg;
         this.rnd = new Random(cfg.seed());
-        this.endMs = cfg.faultPhaseMs() + cfg.healPhaseMs();
+
         this.targetLimits = cfg.cache();
     }
 
@@ -178,24 +197,55 @@ public final class Simulation {
 
     // region Main loop
 
-    private void startCluster() {
+    /**
+     * Founding voters all start together; or, the way a server cluster forms, one node
+     * bootstraps alone and every other node joins it.
+     */
+    private void startCluster(boolean viaJoins) {
         final List<String> ids = IntStream.rangeClosed(1, cfg.nodes()).mapToObj(i -> "n" + i).collect(Collectors.toList());
+        nextSlot = cfg.nodes() + 1;
+        targetVoters = cfg.nodes();
+        if (viaJoins) {
+            startNode("n1", RaftNode.bootstrap("n1", List.of("n1"), cfg.raftConfig(), nodeRandom()));
+            for (String id : ids.subList(1, ids.size())) {
+                startNode(id, RaftNode.join(id, cfg.raftConfig(), nodeRandom()));
+                memberTasks.add(new MemberTask(MemberTask.Kind.JOIN, id, null));
+            }
+            trace("bootstrap n1 alone; the others join");
+            return;
+        }
         for (String id : ids) {
-            startNode(id, RaftNode.bootstrap(id, ids, cfg.raftConfig(), new Random(rnd.nextLong())));
+            startNode(id, RaftNode.bootstrap(id, ids, cfg.raftConfig(), nodeRandom()));
         }
     }
 
     private SimResult execute() {
-        startCluster();
+        final boolean viaJoins = rnd.nextBoolean();
+        startCluster(viaJoins);
+        schedule(50, this::operator);
+        if (viaJoins) {
+            // A cluster forms before it takes traffic: let the joins finish first (with only
+            // the always-on network loss), then start the usual timeline.
+            while (!memberTasks.isEmpty() && now < FORMATION_LIMIT_MS) {
+                runUntil(now + 50);
+            }
+            if (!memberTasks.isEmpty()) {
+                violations.add("LIVENESS: the cluster never formed: " + memberTasks.peekFirst() + " unfinished after "
+                        + FORMATION_LIMIT_MS + "ms");
+                return finishHistory();
+            }
+            startMs = now;
+            trace("cluster formed");
+        }
+        endMs = startMs + cfg.faultPhaseMs() + cfg.healPhaseMs();
         for (int i = 0; i < cfg.clients(); i++) {
             final Client c = new Client(i);
             clients.add(c);
             schedule(rnd.nextInt(50), () -> issue(c));
         }
         schedule(100 + rnd.nextInt(400), this::nemesis);
-        schedule(50, this::operator);
         schedule(cfg.faultPhaseMs(), this::healAll);
-        schedule(endMs - QUIET_BEFORE_END_MS, () -> {
+        schedule(endMs - now - QUIET_BEFORE_END_MS, () -> {
             clientsActive = false;
             trace("clients stopped");
         });
@@ -208,9 +258,17 @@ public final class Simulation {
         // Without them Raft's liveness is only probabilistic: a voter with a stale log or
         // configuration can keep raising terms and stall elections for a long time (thesis §9.6).
         // Those runs are still checked for safety and linearizability.
+        // A membership change still underway gets longer: under the swarm's starved pipelines
+        // (one entry per append, lossy links) a learner that joined late in the fault phase can
+        // need tens of seconds to catch up. What is checked is that it finishes once faults and
+        // traffic stop, not how fast; a change that is truly stuck still fails.
         final boolean assertLiveness = cfg.raft().preVote() && cfg.raft().checkQuorum();
+        final SimNode leaderAtEnd = currentLeader();
+        final boolean membershipBusy = !memberTasks.isEmpty()
+                || leaderAtEnd != null && MembershipPolicy.nextChange(leaderAtEnd.raft) != null;
+        final long settleMs = membershipBusy ? SETTLE_MS + MEMBERSHIP_SETTLE_MS : SETTLE_MS;
         String problem = violations.isEmpty() && assertLiveness ? livenessProblem() : null;
-        while (problem != null && violations.isEmpty() && now < endMs + SETTLE_MS) {
+        while (problem != null && violations.isEmpty() && now < endMs + settleMs) {
             runUntil(now + 100);
             problem = livenessProblem();
         }
@@ -371,6 +429,11 @@ public final class Simulation {
     // endregion
 
     // region Nodes
+
+    /** Each node's own randomness (election timeouts), drawn from the run's seed. */
+    private Random nodeRandom() {
+        return new Random(rnd.nextLong());
+    }
 
     private SimNode startNode(String slot, RaftNode raft) {
         final int interval = cfg.has(Fault.CLOCK_DRIFT)
@@ -918,7 +981,7 @@ public final class Simulation {
         final List<Fault> options = new ArrayList<>();
         for (Fault f : new Fault[]{Fault.PARTITION, Fault.DROP_BURST, Fault.SLOW_NODE, Fault.PAUSE, Fault.CRASH,
                 Fault.LEADERSHIP_TRANSFER, Fault.STALE_LEADER_PAUSE, Fault.OVERLOAD, Fault.CLOCK_JUMP,
-                Fault.LIMITS_CHANGE}) {
+                Fault.LIMITS_CHANGE, Fault.MEMBERSHIP}) {
             if (cfg.has(f)) {
                 options.add(f);
             }
@@ -951,6 +1014,7 @@ public final class Simulation {
                 }
             }
             case CRASH -> crash();
+            case MEMBERSHIP -> membershipChange();
             case STALE_LEADER_PAUSE -> {
                 final SimNode leader = currentLeader();
                 if (leader != null) {
@@ -1159,7 +1223,7 @@ public final class Simulation {
      * losses; a lost majority is real data loss (docs/PLAN.md D1).
      */
     private void crash() {
-        if (!replacements.isEmpty()) {
+        if (!memberTasks.isEmpty()) {
             return;
         }
         final SimNode leader = currentLeader();
@@ -1178,26 +1242,80 @@ public final class Simulation {
             return;
         }
         final SimNode victim = liveVoters.get(rnd.nextInt(liveVoters.size()));
+        kill(victim, "crash");
+
+        // The process restarts with no memory, under a new incarnation, and joins through its seeds.
+        final int incarnation = incarnations.merge(victim.slot, 2, (a, b) -> a + 1);
+        final String newId = victim.slot + "#" + incarnation;
+        startNode(victim.slot, RaftNode.join(newId, cfg.raftConfig(), nodeRandom()));
+        memberTasks.add(new MemberTask(MemberTask.Kind.JOIN, newId, victim.id()));
+    }
+
+    /** The process dies: its memory is gone and its waiting clients get no answer. */
+    private void kill(SimNode victim, String why) {
         victim.crashed = true;
         victim.pausedInbox.clear();
-        trace("nemesis: crash " + victim.id());
+        trace("nemesis: " + why + " " + victim.id());
         final List<SimNode.Pending> lost = new ArrayList<>(victim.pendingWrites.values());
         lost.addAll(victim.pendingReads.values());
         victim.pendingWrites.clear();
         victim.pendingReads.clear();
         lost.forEach(p -> attemptLost(p, false));
-
-        final int incarnation = incarnations.merge(victim.slot, 2, (a, b) -> a + 1);
-        final String newId = victim.slot + "#" + incarnation;
-        startNode(victim.slot, RaftNode.join(newId, cfg.raftConfig(), new Random(rnd.nextLong())));
-        replacements.add(new Replacement(victim.slot, victim.id(), newId));
     }
 
     /**
-     * Replaces crashed members one step at a time through the leader: remove the dead member,
-     * add its replacement as a learner, and promote it once it has caught up. Each step is
-     * re-derived from the leader's current configuration, so a change lost in a leadership
-     * change is simply proposed again.
+     * A join, a leave, or a death and removal, while every voter is up (so the cluster keeps a
+     * spare voter throughout) and no other change is underway. Clusters stay between
+     * {@link #MIN_VOTERS} and two more than they started with.
+     */
+    private void membershipChange() {
+        final SimNode leader = currentLeader();
+        if (!memberTasks.isEmpty() || leader == null) {
+            return;
+        }
+        final Membership m = leader.raft.membership();
+        final List<SimNode> voters = new ArrayList<>();
+        for (String voter : m.voters()) {
+            final SimNode n = nodes.get(voter);
+            if (n == null || !n.isLive()) {
+                return;
+            }
+            voters.add(n);
+        }
+        if (!m.learners().isEmpty()) {
+            return;
+        }
+        final boolean canShrink = voters.size() > MIN_VOTERS;
+        final boolean canGrow = voters.size() < cfg.nodes() + 2;
+        final int choice = rnd.nextInt(3);
+        if (choice == 0 && canGrow || !canShrink) {
+            if (!canGrow) {
+                return;
+            }
+            final String id = "n" + nextSlot++;
+            startNode(id, RaftNode.join(id, cfg.raftConfig(), nodeRandom()));
+            memberTasks.add(new MemberTask(MemberTask.Kind.JOIN, id, null));
+            targetVoters++;
+            trace("nemesis: " + id + " joins");
+        } else if (choice == 1) {
+            final SimNode leaver = voters.get(rnd.nextInt(voters.size()));
+            memberTasks.add(new MemberTask(MemberTask.Kind.LEAVE, leaver.id(), null));
+            targetVoters--;
+            trace("nemesis: " + leaver.id() + " leaves");
+        } else {
+            final SimNode victim = voters.get(rnd.nextInt(voters.size()));
+            kill(victim, "kill for good");
+            slotToCurrent.remove(victim.slot);
+            memberTasks.add(new MemberTask(MemberTask.Kind.REMOVE, victim.id(), null));
+            targetVoters--;
+        }
+    }
+
+    /**
+     * Each round: the leader's own policy (shared with the server: promote caught-up learners,
+     * replace older incarnations), then one step of the current membership task. Every step is
+     * re-derived from the leader's configuration, so a change lost in a leadership change is
+     * simply proposed again.
      */
     private void operator() {
         schedule(50, this::operator);
@@ -1216,32 +1334,103 @@ public final class Simulation {
             }
             drain(leader);
         }
-        final Replacement r = replacements.peekFirst();
-        if (r == null) {
+        final ConfChange policy = MembershipPolicy.nextChange(leader.raft);
+        if (policy != null) {
+            try {
+                leader.raft.proposeConfChange(policy);
+                trace("leader " + leader.id() + " policy: " + policy.type() + " " + policy.nodeId());
+            } catch (NotLeaderException | ProposalDroppedException ignored) {
+                // retry on the next round
+            }
+            drain(leader);
             return;
         }
-        final Membership m = leader.raft.membership();
-        try {
-            if (m.contains(r.oldId)) {
-                leader.raft.proposeConfChange(ConfChange.remove(r.oldId));
-                trace("operator: remove " + r.oldId);
-            } else if (!m.contains(r.newId)) {
-                leader.raft.proposeConfChange(ConfChange.addLearner(r.newId));
-                trace("operator: add learner " + r.newId);
-            } else if (!m.isVoter(r.newId)) {
-                if (leader.raft.matchIndexOf(r.newId) + PROMOTE_WITHIN >= leader.raft.commitIndex()) {
-                    leader.raft.proposeConfChange(ConfChange.promote(r.newId));
-                    trace("operator: promote " + r.newId);
+        final MemberTask t = memberTasks.peekFirst();
+        if (t != null) {
+            try {
+                if (stepTask(leader, t)) {
+                    memberTasks.removeFirst();
+                    trace("operator: done " + t);
                 }
-            } else if (leader.raft.commitIndex() >= leader.raft.lastIndex()) {
-                replacements.removeFirst();
-                nodesReplaced++;
-                trace("operator: replaced " + r.oldId + " with " + r.newId);
+            } catch (NotLeaderException | ProposalDroppedException ignored) {
+                // retry on the next round
             }
-        } catch (NotLeaderException | ProposalDroppedException ignored) {
-            // retry on the next round
+            drain(leader);
         }
-        drain(leader);
+    }
+
+    /** One step of {@code t} through {@code leader}; true once it is complete and committed. */
+    private boolean stepTask(SimNode leader, MemberTask t) {
+        final Membership m = leader.raft.membership();
+        final Membership committed = leader.raft.committedMembership();
+        switch (t.kind) {
+            case JOIN -> {
+                if (!m.contains(t.id)) {
+                    // The joiner's request to the leader, with its advertised addresses.
+                    leader.raft.proposeConfChange(ConfChange.addLearner(t.id, t.id + ":7000", t.id + ":8000"));
+                    trace("operator: " + t.id + " asks to join");
+                    return false;
+                }
+                // Promotion and replacing the old incarnation are the leader policy's job.
+                if (committed.isVoter(t.id) && (t.replaces == null || !committed.contains(t.replaces))) {
+                    if (t.replaces != null) {
+                        nodesReplaced++;
+                    } else {
+                        nodesJoined++;
+                    }
+                    return true;
+                }
+                return false;
+            }
+            case LEAVE -> {
+                if (leader.id().equals(t.id)) {
+                    // A leader that leaves hands over first, to the most caught-up other voter.
+                    String target = null;
+                    for (String v : m.voters()) {
+                        if (!v.equals(t.id) && (target == null
+                                || leader.raft.matchIndexOf(v) > leader.raft.matchIndexOf(target))) {
+                            target = v;
+                        }
+                    }
+                    if (target != null) {
+                        leader.raft.transferLeadership(target);
+                        trace("operator: leaving leader " + t.id + " hands over to " + target);
+                    }
+                    return false;
+                }
+                if (m.contains(t.id)) {
+                    MembershipPolicy.checkRemoval(m, t.id);
+                    leader.raft.proposeConfChange(ConfChange.remove(t.id));
+                    trace("operator: " + t.id + " asks to be removed");
+                    return false;
+                }
+                if (committed.contains(t.id)) {
+                    return false;
+                }
+                // Removal committed: the node stops serving and exits.
+                final SimNode leaver = nodes.get(t.id);
+                if (!leaver.crashed) {
+                    kill(leaver, "leave complete, exit");
+                }
+                slotToCurrent.remove(leaver.slot);
+                nodesLeft++;
+                return true;
+            }
+            case REMOVE -> {
+                if (m.contains(t.id)) {
+                    MembershipPolicy.checkRemoval(m, t.id);
+                    leader.raft.proposeConfChange(ConfChange.remove(t.id));
+                    trace("operator: remove dead " + t.id);
+                    return false;
+                }
+                if (committed.contains(t.id)) {
+                    return false;
+                }
+                nodesRemoved++;
+                return true;
+            }
+            default -> throw new IllegalStateException();
+        }
     }
 
     private void healAll() {
@@ -1274,17 +1463,20 @@ public final class Simulation {
             return "LIVENESS: no leader " + cfg.healPhaseMs() + "ms after healing; nodes: "
                     + liveCurrentNodes().stream().map(n -> n.raft.toString()).collect(Collectors.joining("; "));
         }
-        if (!replacements.isEmpty()) {
-            final Replacement r = replacements.peekFirst();
-            return "LIVENESS: replacement of " + r.oldId + " by " + r.newId + " never finished; leader config "
+        if (!memberTasks.isEmpty()) {
+            return "LIVENESS: membership task " + memberTasks.peekFirst() + " never finished; leader config "
                     + describe(leader.raft.membership());
+        }
+        final ConfChange pending = MembershipPolicy.nextChange(leader.raft);
+        if (pending != null) {
+            return "LIVENESS: leader policy still wants " + pending + "; config " + describe(leader.raft.membership());
         }
         if (!leader.sm.limits().equals(cfg.cache())) {
             return "LIVENESS: leader " + leader.id() + " has cache limits " + leader.sm.limits() + ", not " + cfg.cache();
         }
         final Membership m = leader.raft.membership();
-        if (m.voters().size() != cfg.nodes() || !m.learners().isEmpty()) {
-            return "LIVENESS: final configuration " + describe(m) + " is not " + cfg.nodes() + " voters";
+        if (m.voters().size() != targetVoters || !m.learners().isEmpty()) {
+            return "LIVENESS: final configuration " + describe(m) + " is not " + targetVoters + " voters";
         }
         for (String member : m.members()) {
             final SimNode n = nodes.get(member);
@@ -1301,7 +1493,7 @@ public final class Simulation {
             }
         }
         final long afterHeal = history.stream()
-                .filter(op -> op.isClientOp() && op.status == Op.Status.OK && op.invokeMs >= cfg.faultPhaseMs())
+                .filter(op -> op.isClientOp() && op.status == Op.Status.OK && op.invokeMs >= startMs + cfg.faultPhaseMs())
                 .count();
         if (afterHeal == 0 && cfg.clients() > 0) {
             return "LIVENESS: no client operation succeeded after healing";
@@ -1335,7 +1527,8 @@ public final class Simulation {
             fp = fp * 31 + Arrays.hashCode(n.sm.snapshot());
         }
         return new SimResult(cfg, violations, ok, failed, unknown, invariants.leaders().size(), maxTerm,
-                messagesSent, messagesDropped, faultsInjected, nodesReplaced,
+                messagesSent, messagesDropped, faultsInjected,
+                new SimResult.MemberStats(nodesReplaced, nodesJoined, nodesLeft, nodesRemoved),
                 new SimResult.CacheStats(evicted, expired, retriesDeduplicated, sessionsExpired, snapshotsRestored,
                         overloadRejections, staleLeaderReads, clockJumps, limitChanges, chunkedSnapshots),
                 fp, new ArrayList<>(trace));
@@ -1351,7 +1544,7 @@ public final class Simulation {
     /** A cluster with no clients, nemesis or operator; the test drives everything. */
     static Simulation scripted(SimConfig cfg) {
         final Simulation sim = new Simulation(cfg);
-        sim.startCluster();
+        sim.startCluster(false);
         return sim;
     }
 

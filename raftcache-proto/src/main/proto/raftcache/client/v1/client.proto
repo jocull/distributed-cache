@@ -27,6 +27,30 @@ service Cache {
   rpc Delete(DeleteRequest) returns (DeleteResponse);
   // A session makes retried writes apply exactly once (Raft thesis §6.3).
   rpc RegisterSession(RegisterSessionRequest) returns (RegisterSessionResponse);
+  // Discovery: the members this node knows, their client addresses, and the leader if known.
+  // Any node answers from its own view of the configuration (which may lag the leader's); a
+  // client starts from any seed address and follows NOT_LEADER redirects from there.
+  rpc Topology(TopologyRequest) returns (TopologyResponse);
+}
+
+message TopologyRequest {
+}
+
+message TopologyResponse {
+  string cluster_id = 1;
+  // Empty when this node knows no leader right now.
+  string leader_id = 2;
+  // The answering node's current term; of two answers, the higher term is the fresher.
+  uint64 term = 3;
+  repeated ClusterMember members = 4;
+}
+
+message ClusterMember {
+  // name#incarnation
+  string id = 1;
+  string client_address = 2;
+  // A learner is still catching up and doesn't vote yet; it serves no reads or writes either.
+  bool voter = 3;
 }
 
 message GetRequest {

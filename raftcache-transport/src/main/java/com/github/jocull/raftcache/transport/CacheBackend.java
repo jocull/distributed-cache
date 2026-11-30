@@ -3,6 +3,7 @@ package com.github.jocull.raftcache.transport;
 import com.github.jocull.raftcache.cache.CacheCommand;
 import com.github.jocull.raftcache.cache.CacheResult;
 import com.github.jocull.raftcache.cache.CacheValue;
+import com.github.jocull.raftcache.proto.client.v1.TopologyResponse;
 
 import java.util.Optional;
 import java.util.concurrent.CompletableFuture;
@@ -17,4 +18,7 @@ public interface CacheBackend {
 
     /** Replicates {@code command} (a Put, Delete or RegisterSession) and returns its result. */
     CompletableFuture<CacheResult> write(CacheCommand command);
+
+    /** This node's view of the cluster, for client discovery. */
+    CompletableFuture<TopologyResponse> topology();
 }

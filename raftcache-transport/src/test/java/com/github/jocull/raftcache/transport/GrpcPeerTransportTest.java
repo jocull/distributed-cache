@@ -102,6 +102,33 @@ class GrpcPeerTransportTest {
     }
 
     @Test
+    void aPeerMustBeNamedByItsCertificate() throws Exception {
+        final LinkedBlockingQueue<Message> inbox = new LinkedBlockingQueue<>();
+        final GrpcPeerTransport n2 = start("n2", "c1", 0, tls("n2"), inbox);
+        // A cluster certificate for n3, claiming to be n1: refused at the Hello.
+        final GrpcPeerTransport impostor = start("n1#7", "c1", 0, tls("n3"), new LinkedBlockingQueue<>());
+        impostor.setPeerAddress("n2", "127.0.0.1:" + n2.port());
+        for (int i = 0; i < 50; i++) {
+            impostor.send(new Message.TimeoutNow("n1#7", "n2", 99));
+            Thread.sleep(10);
+        }
+        assertEquals(0, n2.stats().received());
+        assertTrue(n2.stats().handshakesRejected() > 0);
+
+        // An incarnation of n3 with n3's certificate is fine.
+        final GrpcPeerTransport n3 = start("n3#4", "c1", 0, tls("n3"), new LinkedBlockingQueue<>());
+        n3.setPeerAddress("n2", "127.0.0.1:" + n2.port());
+        assertTrue(sendUntilReceived(n3, new Message.TimeoutNow("n3#4", "n2", 99), inbox) != null);
+
+        // Outgoing: n3 thinks n1 lives at n2's address. n2's certificate doesn't name n1, so
+        // the handshake fails and nothing is sent.
+        final LinkedBlockingQueue<Message> inbox2 = new LinkedBlockingQueue<>();
+        final GrpcPeerTransport n2b = start("n1", "c1", 0, tls("n2"), inbox2);
+        n3.setPeerAddress("n1", "127.0.0.1:" + n2b.port());
+        assertEquals(null, sendUntilReceived(n3, new Message.TimeoutNow("n3#4", "n1", 99), inbox2));
+    }
+
+    @Test
     void aPeerFromAnotherClusterIsRefusedAtTheHello() throws Exception {
         final LinkedBlockingQueue<Message> inbox = new LinkedBlockingQueue<>();
         final GrpcPeerTransport n2 = start("n2", "c1", 0, null, inbox);

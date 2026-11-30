@@ -144,4 +144,20 @@ message Noop {
 message Membership {
   repeated string voters = 1;
   repeated string learners = 2;
+  // The replicated address book (added in Phase 5; older readers ignore it). One entry per
+  // member that has anything known, sorted by id; a member without one has empty addresses
+  // and was a founding member (added_at 0).
+  repeated MemberInfo members = 3;
+}
+
+message MemberInfo {
+  string id = 1;
+  // host:port for Raft traffic.
+  string peer_address = 2;
+  // host:port for clients and admin calls.
+  string client_address = 3;
+  // The log index of the configuration entry that added the member; 0 for founding members.
+  // Of two members with the same name (the id before '#'), the later-added one is the newer
+  // incarnation.
+  uint64 added_at = 4;
 }

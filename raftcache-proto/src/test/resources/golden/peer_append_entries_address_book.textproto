@@ -1,0 +1,2 @@
+# proto-message: raftcache.peer.v1.PeerFrame
+message { from: "n1" to: "web#5f3a0c91d2e4" term: 7 append_entries { prev_log_index: 43 prev_log_term: 7 entries { index: 44 term: 7 config_change { voters: "n1" voters: "web#5f3a0c91d2e4" learners: "api#0b7e44a1c9f2" members { id: "api#0b7e44a1c9f2" peer_address: "api:7000" client_address: "api:8000" added_at: 44 } members { id: "n1" peer_address: "10.0.0.1:7000" client_address: "10.0.0.1:8000" } } } leader_commit: 43 } }

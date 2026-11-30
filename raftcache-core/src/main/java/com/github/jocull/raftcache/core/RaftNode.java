@@ -95,8 +95,15 @@ public final class RaftNode {
 
     /** A founding member of a new cluster. Every founding member must be given the same voters. */
     public static RaftNode bootstrap(String id, Iterable<String> voters, RaftConfig config, Random random) {
-        final Membership membership = Membership.ofVoters(voters);
-        if (!membership.isVoter(id)) {
+        return bootstrap(id, Membership.ofVoters(voters), config, random);
+    }
+
+    /**
+     * A founding member of a new cluster, with an address book. A server starts a cluster with
+     * itself as the only voter and adds everyone else through membership changes.
+     */
+    public static RaftNode bootstrap(String id, Membership membership, RaftConfig config, Random random) {
+        if (!membership.isVoter(id) || !membership.learners().isEmpty()) {
             throw new IllegalArgumentException(id + " must be one of the founding voters");
         }
         return new RaftNode(id, membership, config, random, new InMemoryLogStore());
@@ -161,6 +168,11 @@ public final class RaftNode {
     /** The entry at {@code index}, for snapshotIndex < index <= lastIndex. */
     public Entry entryAt(long index) {
         return log.entry(index);
+    }
+
+    /** The configuration as of the commit index: what a majority has already agreed on. */
+    public Membership committedMembership() {
+        return membershipAt(commitIndex);
     }
 
     /** The configuration in effect: the latest one in the log, committed or not. */
@@ -228,7 +240,8 @@ public final class RaftNode {
         }
         final Membership next;
         try {
-            next = membership().apply(change);
+            // appendAsLeader puts the entry right after the last one.
+            next = membership().apply(change, log.lastIndex() + 1);
         } catch (IllegalArgumentException ex) {
             throw new ProposalDroppedException(ex.getMessage());
         }

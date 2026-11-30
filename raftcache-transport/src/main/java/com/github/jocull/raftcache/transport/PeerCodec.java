@@ -1,6 +1,7 @@
 package com.github.jocull.raftcache.transport;
 
 import com.github.jocull.raftcache.core.Entry;
+import com.github.jocull.raftcache.core.MemberInfo;
 import com.github.jocull.raftcache.core.Membership;
 import com.github.jocull.raftcache.core.Message;
 import com.github.jocull.raftcache.proto.peer.v1.AppendEntries;
@@ -18,6 +19,7 @@ import com.google.protobuf.ByteString;
 
 import java.util.ArrayList;
 import java.util.List;
+import java.util.TreeMap;
 import java.util.TreeSet;
 
 /**
@@ -99,8 +101,16 @@ public final class PeerCodec {
     }
 
     static com.github.jocull.raftcache.proto.peer.v1.Membership encode(Membership m) {
-        return com.github.jocull.raftcache.proto.peer.v1.Membership.newBuilder()
-                .addAllVoters(m.voters()).addAllLearners(m.learners()).build();
+        final var b = com.github.jocull.raftcache.proto.peer.v1.Membership.newBuilder()
+                .addAllVoters(m.voters()).addAllLearners(m.learners());
+        m.info().forEach((id, info) -> {
+            if (!info.equals(MemberInfo.UNKNOWN)) {
+                b.addMembers(com.github.jocull.raftcache.proto.peer.v1.MemberInfo.newBuilder().setId(id)
+                        .setPeerAddress(info.peerAddress()).setClientAddress(info.clientAddress())
+                        .setAddedAt(info.addedAt()));
+            }
+        });
+        return b.build();
     }
 
     // endregion
@@ -238,7 +248,32 @@ public final class PeerCodec {
                 throw new InvalidMessageException(quote(v) + " is both voter and learner");
             }
         }
-        return new Membership(voters, learners);
+        if (m.getMembersCount() > voters.size() + learners.size()) {
+            throw new InvalidMessageException(m.getMembersCount() + " address book entries for "
+                    + (voters.size() + learners.size()) + " members");
+        }
+        final TreeMap<String, MemberInfo> book = new TreeMap<>();
+        for (com.github.jocull.raftcache.proto.peer.v1.MemberInfo mi : m.getMembersList()) {
+            final String id = mi.getId();
+            if (!voters.contains(id) && !learners.contains(id)) {
+                throw new InvalidMessageException("address book entry for non-member " + quote(id));
+            }
+            checkAddress(mi.getPeerAddress());
+            checkAddress(mi.getClientAddress());
+            final MemberInfo info = new MemberInfo(mi.getPeerAddress(), mi.getClientAddress(),
+                    unsigned("added_at", mi.getAddedAt()));
+            if (book.put(id, info) != null) {
+                throw new InvalidMessageException("duplicate address book entry for " + quote(id));
+            }
+        }
+        return new Membership(voters, learners, book);
+    }
+
+    /** An advertised address: empty, or printable ASCII up to the id length limit. */
+    private static void checkAddress(String address) throws InvalidMessageException {
+        if (!address.isEmpty()) {
+            checkId("address", address);
+        }
     }
 
     private static TreeSet<String> ids(String what, List<String> list) throws InvalidMessageException {
