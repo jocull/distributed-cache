@@ -193,10 +193,10 @@ A review of how hardened Phases 1–3 were found ten weaknesses; the tests could
 
 | # | Weakness | Where it gets handled | Pull forward if |
 |---|---|---|---|
-| H5 | A snapshot is sent as one message; with real data that is one huge message. | **Phase 4:** chunked `InstallSnapshot` with offsets and resumption, under the frame size limit. | Any state bigger than a few MB is planned before Phase 4 lands. |
-| H6 | The workload is toy-sized: 2–10 keys, values of a few bytes, 20 s runs. Snapshots copy the full state on the apply thread. No performance numbers exist. | **Phase 4–5:** a heavy simulator profile (10k+ keys, KB-to-MB values, minute-long runs); JMH for codec, apply and snapshot; incremental or off-thread snapshots if the numbers demand it. **Phase 10:** soak. | A user reports latency or memory trouble, or a value-size requirement appears. |
+| H5 | A snapshot is sent as one message; with real data that is one huge message. | ✅ **Done in Phase 4:** chunked, resumable, pipelined transfer; a compaction floor for followers catching up from one. Still in memory on both ends: streaming from disk comes with Phase 2. | — |
+| H6 | The workload is toy-sized: 2–10 keys, values of a few bytes, 20 s runs. Snapshots copy the full state on the apply thread. No performance numbers exist. | ✅ **Partly done in Phase 4:** the heavy profile and the JMH numbers are in place, and 10 ms snapshots of 100 MB don't yet justify off-thread snapshots. Still open: end-to-end load numbers with the real client (**Phase 6**) and soak (**Phase 10**). | Snapshot pauses show up in latency, or state grows past a few GB. |
 | H7 | The operator logic (crash replacement, promotion within 8 entries) and the client retry policy exist only in the simulator. | **Phase 5** (server admin and operator) and **Phase 6** (client retry rules in the client spec). Reuse the simulator's logic as a library the way `LeaderClock` was, so the simulated and real versions are the same code. | — |
-| H8 | The core enforces invariants by throwing, so a corrupt or misdirected message crashes the node. Codec fuzzing is 20,000 random mutations. | **Phase 4:** validate every decoded message at the transport boundary (from/to/term sanity, frame limits) before it reaches the core; coverage-guided fuzzing (Jazzer) of every decoder, as the Phase 4 exit already requires. Keep the core's assertions: they are fail-stop, which is correct for internal bugs. | — |
+| H8 | The core enforces invariants by throwing, so a corrupt or misdirected message crashes the node. Codec fuzzing is 20,000 random mutations. | ✅ **Done in Phase 4:** structural validation at the boundary and Jazzer on every decoder. By design, the core still fail-stops on well-formed but impossible messages from an authenticated peer (Raft assumes non-Byzantine peers). | — |
 | H9 | Documented limits: in-memory (losing a majority loses data, D1); one outstanding request per session; liveness asserted only with pre-vote and check-quorum. | **Phase 2** (disk, after Phase 6). Pipelined sessions in **Phase 6** if the client spec needs them. | A deployment needs to survive majority loss. |
 | H10 | One author wrote the code, the simulator and its checkers. | **Phase 5:** Jepsen (independent consistency checking); an outside code review before any release. | — |
 
@@ -206,6 +206,51 @@ A review of how hardened Phases 1–3 were found ten weaknesses; the tests could
 - Golden test vectors (encoded byte fixtures) checked by every language.
 - From the hardening register: chunked snapshot transfer (H5); validate decoded messages at the transport boundary so bad input is rejected, not thrown into the core (H8); a heavy simulator workload profile and first JMH numbers (H6).
 - *Exit:* decoder fuzzing; integration tests over real sockets with Toxiproxy faults.
+- ✅ **Done 2026-11-30.** New modules `raftcache-proto`, `raftcache-transport`, `raftcache-server` (the embeddable node; Phase 5 adds the process around it), `raftcache-it`, `raftcache-fuzz`, `raftcache-bench`. Results:
+  - **Protocols** (`docs/PROTOCOL.md`): `raftcache.peer.v1` and `raftcache.client.v1`. The package is the major version. Peer streams open with a `Hello` that carries the cluster id, both node ids and a protocol version range, and the receiver refuses a mismatch. Compatible and incompatible changes are listed. Client errors: application outcomes go in the response; routing and availability problems are gRPC statuses with an `ErrorDetail` trailer (leader hint, `OUTCOME_UNKNOWN`, and so on).
+  - **Golden vectors:** 24 text/binary pairs covering every peer message and client result. Java decodes and re-encodes them byte for byte, and protoc's C++ encoder reproduces every byte too.
+  - **Transport:** gRPC for both protocols. Peers use one stream per direction with mutual TLS, a frame limit of `RaftConfig.maxPayloadBytes()` plus overhead, drop-on-backpressure, and reconnects with exponential backoff and full jitter. Client calls each get a deadline (the client's, capped). **Decided by benchmark** (`TransportBenchmark`, localhost, one stream, 64-entry appends of 1 KB entries):
+
+    | Transport | TLS | Appends/s | MB/s | Heartbeat RTT p50 / p99 |
+    |---|---|---|---|---|
+    | gRPC stream | no | 38,000 | 2,520 | 35 / 66–92 µs |
+    | raw Netty frames | no | 69,500 | 4,600 | 35 / 47–53 µs |
+    | gRPC stream | yes | 19,000–20,000 | 1,250–1,320 | 39 / 54 µs |
+    | raw Netty frames | yes | 28,000 | 1,840–1,870 | 36 / 52–58 µs |
+
+    Raw Netty moves 1.4× (TLS) to 1.8× (plaintext) more bytes, at the same latency. **gRPC is kept:** one TLS stream already carries about what a 10 GbE link does, and gRPC brings HTTP/2 flow control, keepalive, TLS with ALPN and the client API's stack, all of which raw frames would need written by hand. Revisit in Phase 7 if many Raft groups sharing connections make the transport the bottleneck. (The first raw Netty run measured 0: writes from outside Netty's event loop are queued as tasks, so `isWritable()` never turned false and the sender queued 100 million writes. It now counts its own queued bytes, as gRPC does.)
+  - **H5, chunked snapshots** (core): each chunk repeats the snapshot's identity and CRC32C, and the follower always reports how much it holds. A transfer therefore resumes after loss or under a new leader. The leader pins the snapshot it is sending, pipelines up to `maxInflight` chunks, and resends only a missing chunk; the follower holds up to 64 chunks that arrive ahead of a gap. Appends are capped at `maxAppendBytes`, so every message fits under the frame limit. `RaftNode.compactionFloor()` tells the host which entries a follower catching up from a snapshot still needs. New mutation `SNAPSHOT_CHUNKS_IGNORE_OFFSETS` is caught (196 of 900 runs). The core is 2,043 lines, just over the ~2,000-line target.
+  - **What the simulator found in H5:**
+    - With small chunks, 97 seeds failed: followers installed snapshot after snapshot because the entries after each one were compacted away before they could be fetched. That led to the compaction floor.
+    - Holding the log for *every* lagging follower then failed 20 seeds the other way: a far-behind learner crawled through appends where one snapshot was faster. So only followers in a snapshot transfer, or catching up right after one, count.
+    - The heavy profile then failed 34 of 300 seeds. The simulator reorders every message, and dropping chunks that arrived ahead of a gap made transfers go-back-N; the fix was holding them and resending selectively. The rest were starved pipelines, explained under H6 below.
+  - **H8, validation at the boundary:** `PeerCodec` checks that ids match the stream's Hello, that uint64 values fit, that entries are contiguous with terms that never exceed the message term or go backwards, that memberships are well formed, and that chunks lie inside their snapshot. Anything else is dropped and counted, and the core never sees it. The core's assertions stay fail-stop: `CacheNode` stops if the core throws. Peers are authenticated by mTLS, and Raft assumes non-Byzantine peers: a well-formed but semantically impossible message, such as a heartbeat committing past the follower's log, still stops the node, by design.
+  - **Fuzzing** (Jazzer, coverage-guided, JDK 25 on Apple silicon). It found that snapshot restore accepted non-canonical input: a negative item count read as zero, and on inspection a repeated key would have counted its bytes twice. Restore and the log codec now accept exactly what they write. After the fix:
+    - peer frames: 22.9M inputs in 300 s, 2,222 edges
+    - client requests: 5.6M in 60 s
+    - log entries (byte-exact round trip): 5.9M in 60 s
+    - snapshots: 6.1M in 60 s
+
+    No findings after the fix. A normal build replays the corpus.
+  - **Integration tests over real sockets:**
+    - `raftcache-server`, 7 tests: TLS reads and writes with compare-and-set; redirects to the leader; exactly-once retries; leader death; a late node catching up from a 64-byte-chunk snapshot; a deadline without quorum; invalid requests.
+    - `raftcache-it`, 5 tests with Toxiproxy on every directed link: a partitioned leader; latency with TCP streams sliced into 4–28 byte segments; connections reset mid-stream; catch-up from a snapshot over a 64 KB/s link; and 20 s of chaos with four clients. The chaos test records the clients' history and checks it with the simulator's linearizability checker; every node must end byte-identical. Typical runs: 3–6 leaders, 18k–100k operations, all linearizable.
+    - **What the chaos test can catch:** a cache bug that needs no special timing (`IGNORE_VERSION_CHECK`) fails it. Four Raft mutations and `SKIP_SESSION_DEDUP` passed 20 s runs: they need interleavings that real-time chaos on three nodes rarely produces. The simulator stays the detector for those, and Jepsen (Phase 5) is the independent check.
+    - A first version put the Toxiproxy toxics on the control-frame direction; a reset test whose stream count never moved exposed it.
+  - **H6, heavy workload and numbers:**
+    - `SimConfig.heavy` (`SimRunner --heavy`): 10,000 keys, values from 100 bytes to 64 KB plus 1 MB in one write of a hundred, a 32 MB budget, minute-long runs. **300 seeds, 3/5/7 nodes, 0 failures** (2.6M operations).
+    - It uses the production pipeline (64 entries per append, 32 in flight). With the light swarm's starved pipelines, a lagging follower can't catch up with a saturating heavy load in any Raft: the commit rate is set by the fastest majority.
+    - JMH, on one core, 10,000 keys:
+
+      | Operation | 100 B values | 10 KB values |
+      |---|---|---|
+      | Decode and apply a put | 0.6 µs | 3.2 µs |
+      | Parse and validate a 64-entry append | 2.8 µs | 58 µs |
+      | Snapshot the whole cache | 0.6 ms | 10 ms |
+      | Restore it | 2.5 ms | 6.5 ms |
+
+      A 100 MB snapshot taking 10 ms on the node's thread doesn't justify off-thread or incremental snapshots yet (H6's trigger stands).
+  - **Sweeps after the last core change:** 100,000 seeds, 3/5/7 nodes, every fault type, **0 failures** (189.6M operations, 176 s). Local CI build: BUILD SUCCESS in 1:19 min, 196 tests (core 34, cache 38, proto 26, transport 9, server 7, sim 51, it 5, fuzz corpus 26). SpotBugs 0, Spotless clean.
 
 **Phase 5: Server process, single Raft group** (README phase 4)
 - Config file + env vars; cluster bootstrap and join; admin API and CLI (status, add/remove node, transfer leadership, snapshot, compact); Prometheus metrics (Micrometer); structured logs; OpenTelemetry tracing; health and readiness checks; graceful shutdown.
@@ -263,4 +308,5 @@ Deferred, pending D4: write-behind or eviction "to a consistent store" (README g
 | 1 Raft core + simulator | ✅ Done 2026-11-30 (100,000 seeds, 0 failures) |
 | 3 Cache state machine | ✅ Done 2026-11-30 (100,000 seeds, 0 failures; all 3 cache mutations caught) |
 | Hardening after Phase 3 | ✅ Done 2026-11-30 (H1–H4 fixed; H5–H10 assigned to later phases) |
-| 2, 4–10 | Not started. Next up is Phase 4, the wire protocol and networking (Phase 2, disk, is deferred per D1). D2, D4 and D5 aren't needed until Phase 9 or later. |
+| 4 Wire protocol and networking | ✅ Done 2026-11-30 (gRPC with mTLS; H5, H6 numbers and H8; fuzzing; Toxiproxy tests with linearizability checks) |
+| 2, 5–10 | Not started. Next up is Phase 5, the server process (Phase 2, disk, is deferred per D1). D2, D4 and D5 aren't needed until Phase 9 or later. |
