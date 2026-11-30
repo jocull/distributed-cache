@@ -2,9 +2,17 @@
 
 Status: **✅ SIGNED OFF (2026-11-29) — stage 1 LANDED 2026-11-29** (commits `0dc44ba` →
 `ec2f68d` → `b2f120f`: S0 green as specced; the shared driver additionally got its
-retryability fix + the regression test that pinned it — see the quick read below), full
-suite **507 tests / 0 failed / 1 skip**, wall 03:25. Stages 2–4 continue per §9; the
-parallel D-track is still at its first stage.
+retryability fix + the regression test that pinned it — see the quick read below),
+**stage 2 LANDED 2026-11-30** (commit `fa67e54`: `ChaosDirector` (test-scope, seeded,
+phase-fraction scheduled — never wall-clock timestamps) wired to `hardStop`/`restart`;
+**S1** kills the leader mid-steady at 0.60D — new leader ≤ 5 s (measured in-action,
+mid-workload), in-flight ops resolve cleanly, reads OK after, fold survives; **S2** kills
+a non-leader mid-burst at 0.95D — cluster keeps ACKing, then `restart(K)`s the victim
+into the cluster and verifies 100% convergence over all three live slots; any bar miss
+funnels through one dump + `AssertionError` so `target/chaos-dump-<scenario>.txt` always
+lands — the forensics path was exercised on a deliberately-failing local run and cleaned
+up), full suite **509 tests / 0 failed / 1 skip**, wall 04:24. Stages 3–4 continue per §9;
+the parallel D-track is still at its first stage.
 Companion to `REMOTE-CLIENT-D-PROCESS-BOUNDARY.md` (the two share the workload driver).
 
 ## Quick read (TLDR) — what it is, what's live, how to run it
