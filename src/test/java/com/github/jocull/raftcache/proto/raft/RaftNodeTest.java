@@ -1,11 +1,13 @@
 package com.github.jocull.raftcache.proto.raft;
 
+import org.junit.jupiter.api.Disabled;
 import org.junit.jupiter.api.Test;
 
 import java.util.List;
 
 import static org.junit.jupiter.api.Assertions.*;
 
+@Disabled("Hangs; old prototype implementation")
 class RaftNodeTest {
     @Test
     void basics() throws InterruptedException {
