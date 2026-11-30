@@ -143,6 +143,7 @@ Each phase ends with exit criteria that are tests, not feelings. Later phases do
 - A simulated disk that loses unsynced writes and tears the last write on crash.
 - *Exit:* crash-recovery DST (crashes at every step) green; WAL fuzzing; throughput benchmark recorded.
 - The storage interface from Phase 1 keeps this a drop-in change. Restarted nodes can then keep their identity instead of rejoining as new members.
+- Snapshots taken off the apply thread (H6: Phase 6 measured 30–80 ms leader stalls per compaction with 100 MB of state).
 
 **Phase 3: Cache state machine** (README phase 2)
 - Value model (D3): one opaque `byte[]` per key, plus a small optional metadata map (e.g. content type). The `Map<String, byte[]>` field model came from commit `07d4341` (2022) with no stated reason. Partitioning hashes only the key, every caller stores a single `"data"` field, and `Map.equals` compares `byte[]` values by reference, so it didn't work as an equality check anyway.
@@ -194,10 +195,10 @@ A review of how hardened Phases 1–3 were found ten weaknesses; the tests could
 | # | Weakness | Where it gets handled | Pull forward if |
 |---|---|---|---|
 | H5 | A snapshot is sent as one message; with real data that is one huge message. | ✅ **Done in Phase 4:** chunked, resumable, pipelined transfer; a compaction floor for followers catching up from one. Still in memory on both ends: streaming from disk comes with Phase 2. | — |
-| H6 | The workload is toy-sized: 2–10 keys, values of a few bytes, 20 s runs. Snapshots copy the full state on the apply thread. No performance numbers exist. | ✅ **Partly done in Phase 4:** the heavy profile and the JMH numbers are in place, and 10 ms snapshots of 100 MB don't yet justify off-thread snapshots. Still open: end-to-end load numbers with the real client (**Phase 6**) and soak (**Phase 10**). | Snapshot pauses show up in latency, or state grows past a few GB. |
-| H7 | The operator logic (crash replacement, promotion within 8 entries) and the client retry policy exist only in the simulator. | ✅ **Operator part done in Phase 5:** `MembershipPolicy` (core) promotes learners and replaces older incarnations, and both the server's leader and the simulator's operator call it. The client retry rules remain for **Phase 6** (client spec). | — |
+| H6 | The workload is toy-sized: 2–10 keys, values of a few bytes, 20 s runs. Snapshots copy the full state on the apply thread. No performance numbers exist. | ✅ **Numbers done in Phases 4 and 6:** the heavy profile, JMH, and end-to-end load through the real client (Phase 6 results). **Triggered in Phase 6:** with 100 MB of state, each compaction snapshot stalls the leader for tens of milliseconds (write p99 27 ms in-process, 5 ms on separate processes, against 0.4 ms with compaction off). Off-thread snapshots move to **Phase 2**, which rewrites snapshotting for disk anyway. Soak stays in **Phase 10**. | — (triggered) |
+| H7 | The operator logic (crash replacement, promotion within 8 entries) and the client retry policy exist only in the simulator. | ✅ **Done.** Operator part in Phase 5: `MembershipPolicy` (core), called by the server's leader and the simulator's operator. Client part in Phase 6: the retry rules are [CLIENT.md](CLIENT.md), the Java client implements them, and the conformance suite checks any client against them. | — |
 | H8 | The core enforces invariants by throwing, so a corrupt or misdirected message crashes the node. Codec fuzzing is 20,000 random mutations. | ✅ **Done in Phase 4:** structural validation at the boundary and Jazzer on every decoder. By design, the core still fail-stops on well-formed but impossible messages from an authenticated peer (Raft assumes non-Byzantine peers). | — |
-| H9 | Documented limits: in-memory (losing a majority loses data, D1); one outstanding request per session; liveness asserted only with pre-vote and check-quorum. | **Phase 2** (disk, after Phase 6). Pipelined sessions in **Phase 6** if the client spec needs them. | A deployment needs to survive majority loss. |
+| H9 | Documented limits: in-memory (losing a majority loses data, D1); one outstanding request per session; liveness asserted only with pre-vote and check-quorum. | **Phase 2** (disk, after Phase 6). **Pipelining decided in Phase 6: not needed.** A client gets concurrency from a pool of sessions, one request each (CLIENT.md §6); 32 sessions carried 30,000 requests/s at a 2 ms p99. | A deployment needs to survive majority loss. |
 | H10 | One author wrote the code, the simulator and its checkers. | ✅ **Jepsen done in Phase 5** (Knossos on its own client and nemesis, in Docker). Still open: an outside code review before any release. | — |
 
 **Phase 4: Wire protocol and networking** (README phase 3)
@@ -289,7 +290,7 @@ Turns the embeddable `CacheNode` from Phase 4 into a process you run, cluster an
 *Known limitations, written into the operations guide:*
 - no client authentication or authorization (D11);
 - in-memory only, so losing a majority at once loses data (D1);
-- one outstanding request per client session (H9);
+- one outstanding request per client session (H9; clients use a pool of sessions instead, CLIENT.md §6);
 - no automatic replacement of failed nodes (D10);
 - the admin API has no roles beyond holding a cluster certificate.
 
@@ -316,6 +317,25 @@ Turns the embeddable `CacheNode` from Phase 4 into a process you run, cluster an
 - A written client protocol spec: discovery, routing, leader redirects, retry and idempotency rules, timeouts, error codes.
 - Java client implementing it; a conformance suite that any client can run against a real cluster.
 - *Exit:* conformance suite green; the load generator uses the real client.
+
+- ✅ **Done 2026-11-30.** New modules `raftcache-client` and `raftcache-conformance`; [CLIENT.md](CLIENT.md) is the spec. Results:
+  - **The spec** ([CLIENT.md](CLIENT.md)): discovery (ask every seed for `Topology`, believe the highest-term answer that names a leader, never forget the seeds), routing (follow `NOT_LEADER` at once up to 3 times in a row, then back off), deadlines (5 s per attempt, 30 s per operation, sent as the gRPC deadline), backoff (exponential with equal jitter, 20 ms to 1 s), sessions (every write under one; one request per session; a retry resends the identical request; concurrency from a pool), how every answer is classified, and four error kinds for the application: `INVALID_REQUEST`, `UNAVAILABLE` (did not apply), `OUTCOME_UNKNOWN` (may have applied), `CLOSED`. The key rule is **may have applied**: only `NOT_LEADER`, `NO_LEADER`, `OVERLOADED`, `SHUTTING_DOWN`, `INVALID_REQUEST` and a refused connection prove a write didn't apply; everything else makes a later `SessionExpired`, or giving up, `OUTCOME_UNKNOWN`.
+  - **A server fix found by writing it:** a node that stopped failed its already-proposed writes with `SHUTTING_DOWN`, which tells a client the write never applied, though the next leader may still commit it. They now fail with `OUTCOME_UNKNOWN`. PROTOCOL.md also described `NO_LEADER` wrongly for an overwritten entry (that case is definitely not applied); corrected.
+  - **The Java client** (`raftcache-client`, depends only on the schemas and gRPC): blocking and `CompletableFuture` APIs, typed results (`Written`, `ConditionFailed`, `TooLarge`, `Deleted`), TLS and mutual TLS, a session pool (32 by default; writes beyond it wait within their deadline), periodic topology refresh, and `close()` that ends every operation in flight.
+  - **The conformance suite** (`raftcache-conformance`, in the plain build): a real three-node cluster in one JVM, each node behind a gRPC proxy whose address it advertises, so redirects and topology answers route through the proxies too. The proxies record every call and inject faults: fail before forwarding, lose the answer after forwarding, delay it, or replace it. Clients take part through a driver, a small gRPC service (`raftcache.conformance.v1.Driver`); the suite starts an external one from `-Dconformance.driver`. **21 scenarios, all green** (about 20 s), and after each one the recorded traffic must keep the session rules (every write has a session; one (session, sequence) never carries two requests; sequences never go back).
+  - **The suite catches broken clients:** 8 bugs reintroduced into the Java client, each caught by its scenario: a new sequence number per retry; ignoring "may have applied" when giving up; retrying after `SessionExpired` that followed a maybe-applied attempt; no backoff; treating an unknown response as success; retrying `INVALID_ARGUMENT`; an unbounded session pool; retrying a `StaleRequest`.
+  - **The load generator** (`LoadGenerator` in `raftcache-bench`) uses the real client: open loop, latency from each request's due time (no coordinated omission), HdrHistogram. **H6 numbers**, 18-core laptop, three plaintext server processes on localhost, 50% reads, 100-byte values over 10,000 keys, one client with 32 sessions:
+
+    | Offered | p50 | p99 | p99.9 | Errors |
+    |---|---|---|---|---|
+    | 10,000/s | 0.17 ms | 0.34 ms | 3.5 ms | 0 |
+    | 30,000/s | 0.43 ms | 1.9 ms | 4.2 ms | 0 |
+    | 40,000/s | saturated (queueing: p50 0.7 s) | | | 0 |
+
+    With 10 KB values at 5,000/s (100 MB of state) the write p99 rises to 5 ms and p99.9 to 25 ms: compaction snapshots (below). **The leader `kill -9`ed under 10,000/s: 0 errors in 200,000 operations**, worst latency 0.5 s (election plus rediscovery). In-process clusters (`--local`) give similar figures up to 30,000/s.
+  - **Finding (H6 trigger):** the latency spikes with large state are compaction. Snapshots every 10,000 entries over 100 MB stall the leader's thread for 30 to 80 ms in-process (write p99 27 ms; 0.43 ms with compaction off, same load). Off-thread snapshots are scheduled with Phase 2.
+  - **Not changed:** the integration and container suites keep `HistoryClient` and Jepsen keeps its own client. They must record every attempt's exact timing and outcome for the linearizability checkers, and an independent client is the point of Jepsen.
+  - **Build:** local CI `mvn -B -ntp clean verify`: BUILD SUCCESS in 1:59, 248 tests (core 40, cache 38, proto 27, transport 10, client 6, server 20, sim 51, it 5, conformance 25, fuzz corpus 26). SpotBugs 0, Spotless clean.
 
 **Phase 7: Partitioning (multi-Raft)** (README phase 5)
 - Fixed slots; a metadata Raft group holding the slot → group → replica map; one host process runs many groups (shared WAL or one per group, decided by benchmark); slot-aware client routing with redirect on a stale map.
@@ -368,4 +388,5 @@ Deferred, pending D4: write-behind or eviction "to a consistent store" (README g
 | Hardening after Phase 3 | ✅ Done 2026-11-30 (H1–H4 fixed; H5–H10 assigned to later phases) |
 | 4 Wire protocol and networking | ✅ Done 2026-11-30 (gRPC with mTLS; H5, H6 numbers and H8; fuzzing; Toxiproxy tests with linearizability checks) |
 | 5 Server process, single Raft group | ✅ Done 2026-11-30 (membership through Raft, join/leave/remove, restarts as new incarnations, admin CLI, metrics, Docker image; Testcontainers suite and first Jepsen run pass; H7 and Jepsen part of H10) |
-| 2, 6–10 | Not started. Next up is Phase 6, the Java client and client spec (Phase 2, disk, follows it per D1). D2, D4 and D5 aren't needed until Phase 9 or later. |
+| 6 Java client + client spec | ✅ Done 2026-11-30 (CLIENT.md; reference client; 21-scenario conformance suite, 8 client mutations caught; load generator on the real client; H6 numbers, H7 done, H9 pipelining not needed) |
+| 2, 7–10 | Not started. Next up is Phase 2, disk (D1); off-thread snapshots (H6) go with it. D2, D4 and D5 aren't needed until Phase 9 or later. |
