@@ -26,14 +26,17 @@ import java.util.TreeMap;
  * observed nothing, so neither is needed. INFO writes, if given, are treated as completing at
  * the end of time with the version they were proposed at.
  */
-final class LinearizabilityChecker {
+public final class LinearizabilityChecker {
+    private LinearizabilityChecker() {
+    }
+
     /** Search budget per key; exceeding it is reported rather than silently passing. */
     private static final long MAX_STEPS = 20_000_000L;
 
-    record Result(boolean ok, String key, String explanation) {
+    public record Result(boolean ok, String key, String explanation) {
     }
 
-    static Result check(List<Op> history) {
+    public static Result check(List<Op> history) {
         final TreeMap<String, List<Op>> byKey = new TreeMap<>();
         for (Op op : history) {
             if (op.type != Op.Type.REGISTER

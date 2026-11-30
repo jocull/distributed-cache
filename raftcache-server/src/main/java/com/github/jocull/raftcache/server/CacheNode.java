@@ -1,6 +1,7 @@
 package com.github.jocull.raftcache.server;
 
 import com.github.jocull.raftcache.cache.Applied;
+import com.github.jocull.raftcache.cache.CacheMutation;
 import com.github.jocull.raftcache.cache.CacheCodec;
 import com.github.jocull.raftcache.cache.CacheCommand;
 import com.github.jocull.raftcache.cache.CacheResult;
@@ -30,12 +31,15 @@ import org.slf4j.LoggerFactory;
 import java.io.IOException;
 import java.security.SecureRandom;
 import java.util.ArrayList;
+import java.util.Collections;
+import java.util.EnumSet;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
 import java.util.Random;
+import java.util.Set;
 import java.util.TreeMap;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
@@ -74,11 +78,23 @@ public final class CacheNode implements CacheBackend, AutoCloseable {
      * @param peerPort       0 picks a free port
      * @param clientPort     0 picks a free port
      * @param maxRequestMs   longest a client request may wait, whatever its deadline
+     * @param cacheMutations deliberate cache bugs, for testing the tests only (like RaftConfig's
+     *                       mutations); empty in real use
      */
     public record Config(String nodeId, String clusterId, List<String> voters, RaftConfig raft, long tickMs,
                          long clockTickMs, long compactEvery, long retainLimit, TlsConfig peerTls,
-                         TlsConfig clientTls, String bindHost, int peerPort, int clientPort, long maxRequestMs) {
+                         TlsConfig clientTls, String bindHost, int peerPort, int clientPort, long maxRequestMs,
+                         Set<CacheMutation> cacheMutations) {
+        public Config(String nodeId, String clusterId, List<String> voters, RaftConfig raft, long tickMs,
+                      long clockTickMs, long compactEvery, long retainLimit, TlsConfig peerTls,
+                      TlsConfig clientTls, String bindHost, int peerPort, int clientPort, long maxRequestMs) {
+            this(nodeId, clusterId, voters, raft, tickMs, clockTickMs, compactEvery, retainLimit, peerTls, clientTls,
+                    bindHost, peerPort, clientPort, maxRequestMs, EnumSet.noneOf(CacheMutation.class));
+        }
+
         public Config {
+            cacheMutations = cacheMutations.isEmpty() ? Collections.unmodifiableSet(EnumSet.noneOf(CacheMutation.class))
+                    : Collections.unmodifiableSet(EnumSet.copyOf(cacheMutations));
             Objects.requireNonNull(nodeId);
             Objects.requireNonNull(clusterId);
             voters = List.copyOf(voters);
@@ -98,17 +114,22 @@ public final class CacheNode implements CacheBackend, AutoCloseable {
 
         public Config withRaft(RaftConfig newRaft) {
             return new Config(nodeId, clusterId, voters, newRaft, tickMs, clockTickMs, compactEvery, retainLimit,
-                    peerTls, clientTls, bindHost, peerPort, clientPort, maxRequestMs);
+                    peerTls, clientTls, bindHost, peerPort, clientPort, maxRequestMs, cacheMutations);
         }
 
         public Config withCompaction(long newCompactEvery, long newRetainLimit) {
             return new Config(nodeId, clusterId, voters, raft, tickMs, clockTickMs, newCompactEvery, newRetainLimit,
-                    peerTls, clientTls, bindHost, peerPort, clientPort, maxRequestMs);
+                    peerTls, clientTls, bindHost, peerPort, clientPort, maxRequestMs, cacheMutations);
         }
 
         public Config withPorts(int newPeerPort, int newClientPort) {
             return new Config(nodeId, clusterId, voters, raft, tickMs, clockTickMs, compactEvery, retainLimit,
-                    peerTls, clientTls, bindHost, newPeerPort, newClientPort, maxRequestMs);
+                    peerTls, clientTls, bindHost, newPeerPort, newClientPort, maxRequestMs, cacheMutations);
+        }
+
+        public Config withCacheMutations(Set<CacheMutation> newMutations) {
+            return new Config(nodeId, clusterId, voters, raft, tickMs, clockTickMs, compactEvery, retainLimit,
+                    peerTls, clientTls, bindHost, peerPort, clientPort, maxRequestMs, newMutations);
         }
 
         /** Peers' frames carry at most raft.maxPayloadBytes() of payload, plus framing. */
@@ -130,8 +151,8 @@ public final class CacheNode implements CacheBackend, AutoCloseable {
 
     // Owned by the loop thread
     private final RaftNode raft;
-    private final CacheStateMachine sm = new CacheStateMachine();
-    private final LeaderClock leaderClock = new LeaderClock();
+    private final CacheStateMachine sm;
+    private final LeaderClock leaderClock;
     private final TreeMap<Long, PendingWrite> pendingWrites = new TreeMap<>();
     private final HashMap<Long, PendingRead> pendingReads = new HashMap<>();
     private long nextReadId;
@@ -148,6 +169,8 @@ public final class CacheNode implements CacheBackend, AutoCloseable {
 
     private CacheNode(Config config) throws IOException {
         this.config = config;
+        this.sm = new CacheStateMachine(config.cacheMutations());
+        this.leaderClock = new LeaderClock(config.cacheMutations());
         this.loop = Executors.newSingleThreadScheduledExecutor(r -> {
             final Thread t = new Thread(r, "raftcache-node-" + config.nodeId());
             t.setDaemon(true);
@@ -464,8 +487,11 @@ public final class CacheNode implements CacheBackend, AutoCloseable {
         log.info("{} stopped", config.nodeId());
     }
 
-    /** For tests: the state machine's snapshot bytes, taken on the node's thread. */
-    byte[] stateSnapshot() throws Exception {
+    /**
+     * The state machine's snapshot bytes, taken on the node's thread. Replicas that applied the
+     * same log produce identical bytes, so comparing them checks for divergence.
+     */
+    public byte[] stateSnapshot() throws Exception {
         return loop.submit(sm::snapshot).get(5, TimeUnit.SECONDS);
     }
 

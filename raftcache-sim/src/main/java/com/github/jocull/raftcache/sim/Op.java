@@ -1,8 +1,12 @@
 package com.github.jocull.raftcache.sim;
 
-/** One operation in the recorded history. Mutable while in flight. */
-final class Op {
-    enum Type {
+/**
+ * One operation in a recorded history, checked by {@link LinearizabilityChecker}. Mutable while
+ * in flight. Public so histories recorded against real processes (raftcache-it) can be checked
+ * by the same code as simulated ones.
+ */
+public final class Op {
+    public enum Type {
         READ, WRITE, CAS, DELETE,
         /** Synthetic: the state machine evicted or expired a key (as a side effect of a log entry). */
         REMOVE,
@@ -11,39 +15,39 @@ final class Op {
     }
 
     /** OK and FAIL are definite outcomes; INFO means it may or may not have taken effect. */
-    enum Status { PENDING, OK, FAIL, INFO }
+    public enum Status { PENDING, OK, FAIL, INFO }
 
-    static final int SCRIPTED = -1;
-    static final int SYSTEM = -2;
+    public static final int SCRIPTED = -1;
+    public static final int SYSTEM = -2;
 
-    final int id;
+    public final int id;
     /** Client number, or {@link #SCRIPTED} / {@link #SYSTEM}. */
-    final int client;
-    final Type type;
-    final String key;
+    public final int client;
+    public final Type type;
+    public final String key;
     /** WRITE, CAS: the value written. */
-    final String value;
+    public final String value;
     /** WRITE: time to live, 0 for none. */
-    final long ttlMs;
+    public final long ttlMs;
     /** CAS: the version expected. REMOVE: the version removed. */
-    final long expectedVersion;
+    public final long expectedVersion;
     /** The client session and sequence number (0 for none). */
-    long session;
-    long seq;
+    public long session;
+    public long seq;
 
-    long invokeMs = -1;
-    long completeMs = -1;
-    Status status = Status.PENDING;
+    public long invokeMs = -1;
+    public long completeMs = -1;
+    public Status status = Status.PENDING;
     /** READ: the value and version read (null and 0 for absent). */
-    String readValue;
-    long readVersion;
+    public String readValue;
+    public long readVersion;
     /** WRITE, successful CAS: the version written. */
-    long writtenVersion;
+    public long writtenVersion;
     /** CAS: whether it applied; if not, the version found instead. */
-    boolean casResult;
-    long observedVersion;
+    public boolean casResult;
+    public long observedVersion;
     /** DELETE: whether the key existed. */
-    boolean deleteExisted;
+    public boolean deleteExisted;
     /** The latest attempt: where it was proposed in the log (-1 if never proposed). */
     long proposedIndex = -1;
     long proposedTerm;
@@ -51,7 +55,7 @@ final class Op {
     /** The last attempt known to be lost (so a loss is acted on once). */
     int lostAttempt;
 
-    Op(int id, int client, Type type, String key, String value, long ttlMs, long expectedVersion) {
+    public Op(int id, int client, Type type, String key, String value, long ttlMs, long expectedVersion) {
         this.id = id;
         this.client = client;
         this.type = type;

@@ -16,6 +16,7 @@
         <module>raftcache-transport</module>
         <module>raftcache-server</module>
         <module>raftcache-sim</module>
+        <module>raftcache-it</module>
     </modules>
 
     <properties>
