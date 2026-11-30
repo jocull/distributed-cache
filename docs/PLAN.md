@@ -253,10 +253,52 @@ A review of how hardened Phases 1–3 were found ten weaknesses; the tests could
   - **Sweeps after the last core change:** 100,000 seeds, 3/5/7 nodes, every fault type, **0 failures** (189.6M operations, 176 s). Local CI build: BUILD SUCCESS in 1:19 min, 196 tests (core 34, cache 38, proto 26, transport 9, server 7, sim 51, it 5, fuzz corpus 26). SpotBugs 0, Spotless clean.
 
 **Phase 5: Server process, single Raft group** (README phase 4)
-- Config file + env vars; cluster bootstrap and join; admin API and CLI (status, add/remove node, transfer leadership, snapshot, compact); Prometheus metrics (Micrometer); structured logs; OpenTelemetry tracing; health and readiness checks; graceful shutdown.
-- A container image and docker-compose for local clusters. The image must run as any member of a cluster, configured by environment or config file. Kubernetes and systemd packaging wait for D5.
-- From the hardening register: the operator (crash replacement, learner promotion) and `LeaderClock` as shared code with the simulator (H7); Jepsen and an outside review (H10).
-- *Exit:* Testcontainers suite (kill, restart, partition, rolling restart) green; first Jepsen run green.
+
+Turns the embeddable `CacheNode` from Phase 4 into a process you run, cluster and operate. Decisions that shape it: D1 (in memory), D5 (one Docker image for now), D8 (Jepsen in Docker), D9 (membership and discovery), D10 (manual failure handling), D11 (no client authentication yet).
+
+*Membership and topology discovery (D9).* The cluster agrees on who is in it through Raft itself:
+- **Replicated address book.** A membership entry carries each member's id with its advertised peer and client addresses, so every node, and every client that asks, has the same view. This changes the core's `Membership` and `ConfChange`, the peer protocol (a compatible addition) and the simulator. Changes stay single-server (one at a time).
+- **Seeds.** A node is configured with seed addresses: a list, or a DNS name that resolves to several, as docker-compose service names do. It asks any reachable seed for the topology, which redirects to the leader. Nodes never need the full member list up front.
+- **Bootstrap.** Exactly one node starts a new cluster as a single voter (`--bootstrap`) and writes the initial cache limits to the log. Every other node joins. A cluster never forms twice by accident: a node with seeds never bootstraps on its own.
+- **Join** (command, and automatic at start when seeds are given). The node asks the leader to add it as a learner. It catches up from a snapshot and appends, and the leader promotes it to voter once it is within 8 entries of the commit index (the simulator's rule, now shared code: H7). The join reports done when the promotion commits.
+- **Leave** (command, and what `SIGTERM` does). A leader first hands leadership to an up-to-date voter. The node then asks the leader to remove it, waits for the removal to commit (with a timeout), stops serving and exits. With D1 a stopped node can't come back as itself, so stopping means leaving. A rolling restart is leave, then join, one node at a time, waiting for each to be promoted.
+- **Remove** (admin command, by id). Takes out a member that can't leave by itself, such as a crashed node. It refuses to remove the last voter, and warns when removal leaves an even number of voters or a cluster with no spare voter.
+- **Basic restarts.** Each process start is a new incarnation, with an id of the form `name#incarnation` (D1: a node that lost its memory must never vote under its old id). A restarted node joins through its seeds. Once its new incarnation is promoted, the leader removes any older incarnation *of the same name*. That is the only automatic removal, and it is safe because the operator, or Docker's restart policy, asserted the old process is gone by starting a new one with its name. The simulator's crash replacement already follows this rule; the shared operator code makes it the same code (H7).
+- **Client discovery.** A `Topology` RPC in the client API returns the members, their client addresses and the current leader. A client starts from any seed and follows redirects.
+
+*Failure handling (D10).* There is no automatic replacement of failed nodes. If a node dies and isn't restarted, a person or an outside tool removes it (`remove`) and adds capacity (`join`). Raft's leader election and log repair keep the remaining members consistent in the meantime. Documented, with the quorum arithmetic, in an operations guide.
+
+*Process:*
+- **Configuration:** a config file and environment variables, with the environment winning. It covers the node name, cluster id, listen and advertised addresses (separate, for Docker and NAT), seeds, the bootstrap flag, TLS file paths, Raft tuning, compaction policy, and the *initial* cache limits. The bootstrap leader writes those limits to the log once; later changes go through the admin API (`set-limits`), never through a node's file (H2: local limits make replicas diverge).
+- **Peer identity:** a peer's certificate must name it. The Hello's node name, without the incarnation suffix, must match the certificate's subject alternative name. Today any certificate from the cluster CA can claim any id.
+- **Admin API and CLI** over gRPC, served on the client port and authorized like peers (mTLS, certificate from the cluster CA): `status`, `members`, `join`, `leave`, `remove`, `transfer-leadership`, `snapshot`, `set-limits`.
+- **Observability:**
+  - Prometheus metrics (Micrometer): Raft role, term, commit and applied index, follower lag, elections, proposals and rejections, read latency, snapshot transfers, transport stats, cache size and evictions.
+  - Structured JSON logs.
+  - OpenTelemetry tracing of client requests through propose and apply.
+  - Health checks: *live* means the process is serving; *ready* means it's a member, knows a leader, and has applied within a bound of the leader's commit index.
+- **Shutdown:** `SIGTERM` runs leave (see above). A second signal, or the leave timeout, exits anyway.
+
+*Packaging (D5):* one Docker image, any member of any cluster, configured by environment or a mounted file. docker-compose brings up a three-node cluster (one bootstrap, two joining), and a fourth node can be joined on the command line. A script creates a development CA and per-node certificates for it.
+
+*From the hardening register:*
+- **H7:** learner promotion and restart replacement become a library used by both the server and the simulator.
+- **H10:** Jepsen in Docker (D8), with a gRPC client generated from the schemas (the Java client is Phase 6). Its nemeses: partitions, `kill -9` with restart (exercising rejoin and replacement), pauses, clock skew (libfaketime; `LeaderClock` should make it harmless), and membership changes (join and leave during the run). Checked with Knossos or Elle on the linearizable register model.
+- **H10:** an outside code review before any release.
+
+*Known limitations, written into the operations guide:*
+- no client authentication or authorization (D11);
+- in-memory only, so losing a majority at once loses data (D1);
+- one outstanding request per client session (H9);
+- no automatic replacement of failed nodes (D10);
+- the admin API has no roles beyond holding a cluster certificate.
+
+*Tests:* the container suites and Jepsen take minutes, so they run under a Maven profile (`-Pcontainers`, `-Pjepsen`). Plain `mvn verify` stays near its current length. Every simulator sweep keeps passing with the membership changes; the simulator's operator switches to the shared library; and join, leave and remove become simulator operations under faults, alongside crash and restart.
+
+*Exit:*
+- A Testcontainers suite on the real image passes: bootstrap and join, `kill -9` and restart (rejoin and replacement of the old incarnation), leave, remove of a dead node, partitions, and a rolling restart under client load. It reuses `raftcache-it`'s history checking: linearizable, with byte-identical state at the end.
+- The first Jepsen run passes.
+- 100,000 simulator seeds with join, leave and remove pass.
 
 **Phase 6: Java reference client + client spec**
 - A written client protocol spec: discovery, routing, leader redirects, retry and idempotency rules, timeouts, error codes.
@@ -291,6 +333,9 @@ Deferred, pending D4: write-behind or eviction "to a consistent store" (README g
 | D4 | **"Expire to a consistent store."** Which store, and is it in scope? | ❓ Open. Suggest deferring until after Phase 8, behind a store interface. |
 | D5 | **Deployment target.** Kubernetes, VMs, or both? | ⏸ Deferred 2026-11-30 until Phase 10. Phase 5 ships one basic Docker image that runs a whole cluster (docker-compose); no Helm chart, Kubernetes manifests or systemd unit until this is decided. |
 | D6 | **JDK floor.** | ✅ Decided 2026-11-30: Java 17. |
+| D9 | **Membership and discovery.** | ✅ Decided 2026-11-30: the cluster agrees on membership through Raft, with each member's addresses in the membership entries; nodes find the cluster through seed addresses; join, leave and remove are commands (Phase 5). |
+| D10 | **Failed nodes.** | ✅ Decided 2026-11-30: no automatic replacement. A person or outside tool removes a dead node and adds capacity. The one automatic case is a restarted process replacing an older incarnation of the same name. |
+| D11 | **Client authentication.** | ✅ Decided 2026-11-30: out of scope for now; a documented known limitation. Clients get TLS encryption only. |
 | D8 | **Where Jepsen runs.** | ✅ Decided 2026-11-30: Docker. Nodes run from the Phase 5 image in containers, with the Jepsen control node as one more container (Jepsen's standard Docker setup), so it runs locally like the rest of the build. |
 | D7 | **Eviction order** under a memory limit. | ✅ Defaulted 2026-11-30 (Phase 3): least recently written, computed from the log so replicas agree with no extra entries. True LRU (least recently read) is possible later by having the leader propose evictions, since reads aren't replicated. Change it if your workloads need LRU. |
 
