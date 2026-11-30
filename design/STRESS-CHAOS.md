@@ -1,8 +1,10 @@
 # Stress & chaos engineering — automated reliability harness
 
 Status: **✅ SIGNED OFF (2026-11-29) — stage 1 LANDED 2026-11-29** (commits `0dc44ba` →
-`ec2f68d` → `b2f120f`: S0 green as specced, full suite **502 tests / 0 failed / 1 skip**, wall
-03:16). Stages 2–4 continue per §9; the parallel D-track is still at its first stage.
+`ec2f68d` → `b2f120f`: S0 green as specced; the shared driver additionally got its
+retryability fix + the regression test that pinned it — see the quick read below), full
+suite **503 tests / 0 failed / 1 skip**, wall 03:23. Stages 2–4 continue per §9; the
+parallel D-track is still at its first stage.
 Companion to `REMOTE-CLIENT-D-PROCESS-BOUNDARY.md` (the two share the workload driver).
 
 ## Quick read (TLDR) — what it is, what's live, how to run it
@@ -27,6 +29,16 @@ mixed load, then verify. The hard bars (§5) all fail the test if violated:
    entire key space.
 
 Plus a **soft SLO** (p99 write-ACK ≤ 250 ms), which is *reported, never gated* (`SCOPE.md` #4).
+
+**Also landed with stage 1 (shared driver, D-track):** the retryability fix and the
+regression test that pinned it — `WorkloadDriverRetryTest` seals a healthy 3-node cluster
+after the first resolved PUT and asserts every abandoned write whose failure chain carries
+a retryable cause was retried. It is RED against the old driver: a silent-peer timeout is
+typed at the *terminal* frame under the client's unchecked `IllegalStateException` wrapper
+(`RemoteCacheClient#unwrap`), and the old single-frame `isRetryable` saw the wrapper and
+abandoned that write on attempt 1 with zero retries. The driver now walks the whole cause
+chain (cycle-safe).
+
 **S1–S6** (leader kill, non-leader kill under burst, seals incl. the split-brain headline,
 quorum-loss, churn soak) are specced in §6 and land in stages 2–4. **S7** (slow leader) is
 deferred by the user.
@@ -38,7 +50,7 @@ mvn -o -B test -Dtest=com.github.jocull.raftcache.lib.cache.StressScenarioS0Test
     # S0 alone — wall ~45 s (31 s is the test: 30 s workload + bring-up/quiesce/verification)
 
 mvn -o -B test
-    # full suite — ~3 min 20 s. This is the gate for any landing; S0 runs inside it.
+    # full suite — ~3 min 25 s. This is the gate for any landing; S0 runs inside it.
 ```
 
 **Knobs today:** none — the S0 test runs on `DriverOptions.defaults()` (30 s duration,

@@ -78,7 +78,10 @@ import java.util.concurrent.atomic.AtomicLong;
  * value check — and global seq makes each {@code (key, seq)} identity unique for the
  * per-key history fold). A write failing with a <em>retryable</em> cause —
  * {@link TimeoutException} (peer silent past the request timeout) or
- * {@link NoLeaderException} (discovery found no leader) — is retried with the <em>same
+ * {@link NoLeaderException} (discovery found no leader) — at <em>any level of the cause
+ * chain</em> (the client types the silent-peer timeout as the terminal cause under an
+ * unchecked wrapper, {@code RemoteCacheClient#unwrap}, which classification must walk
+ * through) is retried with the <em>same
  * key, fresh seq</em>, up to {@code maxAttempts} times; still failing after the final
  * attempt, it is <b>abandoned</b>: counted and surfaced via the listener, and
  * deliberately <em>not</em> recorded as resolved (the journal holds only resolved ops
@@ -636,8 +639,26 @@ public final class WorkloadDriver {
         return 2.0 * options.rate(); // burst window
     }
 
+    /**
+     * A retryable cause at <em>any</em> level of the cause chain: the client types the
+     * silent-peer timeout as the <em>terminal</em> cause ({@link TimeoutException}) under
+     * an unchecked {@code IllegalStateException} wrapper ({@code RemoteCacheClient#unwrap}
+     * cannot throw a checked cause from a completion lambda), so classifying only the
+     * single frame the driver directly receives would miss it. {@link NoLeaderException}
+     * (unchecked in its own right) is recognized wherever in the chain it sits; a plain
+     * {@code IllegalStateException} carrying no such frame stays non-retryable. The walk
+     * is cycle-safe: a self-referential cause chain must not hang the run.
+     */
     private static boolean isRetryable(Throwable t) {
-        return t instanceof TimeoutException || t instanceof NoLeaderException;
+        final Map<Throwable, Boolean> seen = new java.util.IdentityHashMap<>();
+        for (Throwable cause = t;
+             cause != null && seen.put(cause, Boolean.TRUE) == null;
+             cause = cause.getCause()) {
+            if (cause instanceof TimeoutException || cause instanceof NoLeaderException) {
+                return true;
+            }
+        }
+        return false;
     }
 
     private static Throwable unwrap(Throwable t) {
