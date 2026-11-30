@@ -17,6 +17,8 @@ public final class Op {
     /** OK and FAIL are definite outcomes; INFO means it may or may not have taken effect. */
     public enum Status { PENDING, OK, FAIL, INFO }
 
+    /** Separates a value from its padding in the stored bytes. */
+    public static final char PAD = '|';
     public static final int SCRIPTED = -1;
     public static final int SYSTEM = -2;
 
@@ -31,6 +33,11 @@ public final class Op {
     public final long ttlMs;
     /** CAS: the version expected. REMOVE: the version removed. */
     public final long expectedVersion;
+    /**
+     * WRITE, CAS: bytes of padding stored after the value (heavy workloads). The history keeps
+     * only the short value; reads strip the padding (see {@link #PAD}).
+     */
+    public int padBytes;
     /** The client session and sequence number (0 for none). */
     public long session;
     public long seq;

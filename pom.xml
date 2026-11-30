@@ -18,6 +18,7 @@
         <module>raftcache-sim</module>
         <module>raftcache-it</module>
         <module>raftcache-fuzz</module>
+        <module>raftcache-bench</module>
     </modules>
 
     <properties>

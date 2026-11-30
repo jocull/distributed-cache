@@ -20,6 +20,7 @@ import java.util.stream.Collectors;
  * <pre>
  * java -cp ... com.github.jocull.raftcache.sim.SimRunner --seeds 100000 --start 1 --nodes 3,5,7 --threads 16
  *   [--mutation COUNT_REJECTED_VOTES|SKIP_SESSION_DEDUP|...] [--fault-ms 10000] [--heal-ms 10000] [--replay SEED --trace]
+ *   [--heavy]   10,000 keys and values up to 1 MB (SimConfig.heavy); use few threads and longer phases
  * </pre>
  * Seed s runs with nodes[s % nodes.length], so a sweep covers every cluster size evenly.
  * Exits non-zero if any seed fails.
@@ -39,6 +40,7 @@ public final class SimRunner {
         long healMs = 10_000;
         Long replay = null;
         boolean fullTrace = false;
+        boolean heavy = false;
         for (int i = 0; i < args.length; i++) {
             switch (args[i]) {
                 case "--seeds" -> seeds = Long.parseLong(args[++i]);
@@ -57,11 +59,12 @@ public final class SimRunner {
                 case "--heal-ms" -> healMs = Long.parseLong(args[++i]);
                 case "--replay" -> replay = Long.parseLong(args[++i]);
                 case "--trace" -> fullTrace = true;
+                case "--heavy" -> heavy = true;
                 default -> throw new IllegalArgumentException("unknown argument " + args[i]);
             }
         }
         if (replay != null) {
-            final SimResult r = Simulation.run(configFor(replay, sizes, mutations, faultMs, healMs)
+            final SimResult r = Simulation.run(configFor(replay, sizes, mutations, faultMs, healMs, heavy)
                     .withCacheMutations(cacheMutations).withFullTrace(fullTrace));
             System.out.println(r.report());
             System.exit(r.passed() ? 0 : 1);
@@ -72,6 +75,7 @@ public final class SimRunner {
         final EnumSet<CacheMutation> finalCacheMutations = cacheMutations;
         final long finalFaultMs = faultMs;
         final long finalHealMs = healMs;
+        final boolean finalHeavy = heavy;
         final ExecutorService pool = Executors.newFixedThreadPool(threads);
         final AtomicInteger failures = new AtomicInteger();
         final AtomicLong done = new AtomicLong();
@@ -82,7 +86,8 @@ public final class SimRunner {
         for (long s = start; s < start + seeds; s++) {
             final long seed = s;
             futures.add(pool.submit(() -> {
-                final SimResult r = Simulation.run(configFor(seed, finalSizes, finalMutations, finalFaultMs, finalHealMs)
+                final SimResult r = Simulation.run(configFor(seed, finalSizes, finalMutations, finalFaultMs, finalHealMs,
+                        finalHeavy)
                         .withCacheMutations(finalCacheMutations));
                 ops.addAndGet(r.opsOk());
                 if (!r.passed()) {
@@ -110,8 +115,10 @@ public final class SimRunner {
         System.exit(failures.get() == 0 ? 0 : 1);
     }
 
-    static SimConfig configFor(long seed, int[] sizes, EnumSet<TestMutation> mutations, long faultMs, long healMs) {
+    static SimConfig configFor(long seed, int[] sizes, EnumSet<TestMutation> mutations, long faultMs, long healMs,
+                               boolean heavy) {
         final int nodes = sizes[(int) Math.floorMod(seed, (long) sizes.length)];
-        return SimConfig.defaults(seed, nodes).withMutations(mutations).withDurations(faultMs, healMs);
+        final SimConfig base = heavy ? SimConfig.heavy(seed, nodes) : SimConfig.defaults(seed, nodes);
+        return base.withMutations(mutations).withDurations(faultMs, healMs);
     }
 }

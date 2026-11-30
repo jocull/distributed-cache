@@ -481,6 +481,23 @@ class RaftNodeTest {
     }
 
     @Test
+    void chunksArrivingAheadOfAGapAreHeldUntilItFills() {
+        final RaftNode follower = RaftNode.join("n2", RaftConfig.defaults(), new Random(1));
+        final Membership members = new Membership(new java.util.TreeSet<>(List.of("n1", "n3")),
+                new java.util.TreeSet<>(List.of("n2")));
+        final byte[] data = bytes("abcdefghijkl");
+        final int crc = Snapshot.checksum(data);
+        follower.step(new Message.InstallSnapshot("n1", "n2", 1, 5, 1, members, 12, crc, 8, bytes("ijkl")));
+        follower.step(new Message.InstallSnapshot("n1", "n2", 1, 5, 1, members, 12, crc, 4, bytes("efgh")));
+        assertEquals(null, follower.ready().snapshotToRestore(), "the gap at 0 is still open");
+        follower.step(new Message.InstallSnapshot("n1", "n2", 1, 5, 1, members, 12, crc, 0, bytes("abcd")));
+        final Ready r = follower.ready();
+        assertEquals("abcdefghijkl", new String(r.snapshotToRestore().data(), StandardCharsets.UTF_8));
+        final Message.InstallSnapshotResponse done = (Message.InstallSnapshotResponse) r.messages().get(0);
+        assertEquals(5, done.lastIndex());
+    }
+
+    @Test
     void aSnapshotFailingItsChecksumIsDiscarded() {
         final RaftNode follower = RaftNode.join("n2", RaftConfig.defaults(), new Random(1));
         final Membership members = new Membership(new java.util.TreeSet<>(List.of("n1", "n3")),

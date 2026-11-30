@@ -761,18 +761,25 @@ public final class RaftNode {
         }
         final boolean ignoreOffsets = config.has(TestMutation.SNAPSHOT_CHUNKS_IGNORE_OFFSETS);
         if (incoming == null || !incoming.isFor(is)) {
-            if (is.offset() != 0 && !ignoreOffsets) {
+            // Every chunk names its snapshot, so any chunk can start a transfer; but only a
+            // first chunk replaces a transfer already under way.
+            if (incoming != null && is.offset() != 0 && !ignoreOffsets) {
                 send(new InstallSnapshotResponse(id, is.from(), term, is.index(), 0, 0));
                 return;
             }
             incoming = new IncomingSnapshot(is);
         }
         if (is.offset() != incoming.received() && !ignoreOffsets) {
-            // A duplicate, reordered or lost chunk: tell the leader where to continue.
+            // Ahead of a gap: keep it (bounded) for when the gap fills. Behind: a duplicate.
+            // Either way, tell the leader where the gap is.
+            if (is.offset() > incoming.received()) {
+                incoming.hold(is.offset(), is.chunk());
+            }
             send(new InstallSnapshotResponse(id, is.from(), term, is.index(), incoming.received(), 0));
             return;
         }
         incoming.append(is.chunk());
+        incoming.drainHeld();
         if (incoming.received() < incoming.totalBytes) {
             send(new InstallSnapshotResponse(id, is.from(), term, is.index(), incoming.received(), 0));
             return;
@@ -824,10 +831,12 @@ public final class RaftNode {
             pr.snapshotNext = Math.max(pr.snapshotNext, received);
             pr.snapshotProgressTick = leaderTicks;
         } else if (received == pr.snapshotAcked && received < pr.snapshotNext && pr.snapshotRewoundAt != received) {
-            // A repeated position while later chunks are out: one went missing. Resend from it,
-            // once; the chunks already in flight behind the gap will repeat it too.
-            pr.snapshotNext = received;
+            // A repeated position while later chunks are out: the chunk there went missing (or
+            // is late). The follower holds what arrived after it, so resend just that one, once;
+            // the stall timer covers the rest.
             pr.snapshotRewoundAt = received;
+            sendSnapshotChunk(peer, pr, received);
+            return;
         } else {
             return; // a duplicate or reordered reply: no news
         }
@@ -1279,12 +1288,36 @@ public final class RaftNode {
                     && is.checksum() == checksum && is.membership().equals(membership);
         }
 
+        // Chunks that arrived ahead of a gap, by offset; at most MAX_HELD of them
+        private final TreeMap<Long, byte[]> held = new TreeMap<>();
+        private static final int MAX_HELD = 64;
+
         long received() {
             return buffer.size();
         }
 
         void append(byte[] chunk) {
             buffer.write(chunk, 0, chunk.length);
+        }
+
+        void hold(long offset, byte[] chunk) {
+            if (held.size() < MAX_HELD && offset + chunk.length <= totalBytes) {
+                held.putIfAbsent(offset, chunk);
+            }
+        }
+
+        /** Appends held chunks that now continue the buffer. */
+        void drainHeld() {
+            while (!held.isEmpty()) {
+                final var first = held.firstEntry();
+                if (first.getKey() < received()) {
+                    held.pollFirstEntry(); // already covered
+                } else if (first.getKey() == received()) {
+                    append(held.pollFirstEntry().getValue());
+                } else {
+                    return;
+                }
+            }
         }
 
         byte[] bytes() {

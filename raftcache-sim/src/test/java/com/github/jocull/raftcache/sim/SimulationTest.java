@@ -29,7 +29,7 @@ class SimulationTest {
     private static final int THREADS = Math.max(2, Runtime.getRuntime().availableProcessors());
 
     private static SimConfig config(long seed, EnumSet<TestMutation> mutations) {
-        return SimRunner.configFor(seed, SIZES, mutations, 10_000, 10_000);
+        return SimRunner.configFor(seed, SIZES, mutations, 10_000, 10_000, false);
     }
 
     private static List<SimResult> runAll(List<SimConfig> configs) throws Exception {

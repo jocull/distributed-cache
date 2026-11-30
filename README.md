@@ -56,7 +56,13 @@ The plan to finish the project, with an evaluation of the original code, lives i
 |---|---|
 | `raftcache-core` | The Raft consensus core: a pure, single-threaded state machine with no threads, clocks, I/O or dependencies |
 | `raftcache-cache` | The cache state machine every replica applies: versioned values with metadata, compare-and-set, TTL on a replicated clock that wall-clock jumps can't move, memory-bounded eviction, limits set through the log, client sessions for exactly-once retries, snapshots |
+| `raftcache-proto` | The wire protocols as versioned protobuf schemas (peer and client), with golden byte vectors; rules in [docs/PROTOCOL.md](docs/PROTOCOL.md) |
+| `raftcache-transport` | The gRPC peer transport (mutual TLS, frame limits, drop-on-backpressure, reconnects with jitter), validation of every decoded message, and the gRPC client API service |
+| `raftcache-server` | `CacheNode`: one Raft group and its cache on a single thread, reachable by peers and clients over the network |
 | `raftcache-sim` | A deterministic simulator that runs whole clusters, each node running the real cache, in virtual time with injected faults, and checks safety, linearizability and liveness |
+| `raftcache-it` | Real nodes over real sockets with network faults from Toxiproxy (needs Docker; skipped without it), checking client histories for linearizability |
+| `raftcache-fuzz` | Coverage-guided fuzzing (Jazzer) of every decoder that takes outside bytes |
+| `raftcache-bench` | JMH microbenchmarks and the peer transport benchmark (not run by the build) |
 
 The original prototype (its Raft, topology and partitioned map) was replaced by these modules; git history keeps it.
 
@@ -69,6 +75,8 @@ Requires JDK 17 or newer and Maven 3.8+.
 mvn verify          # build, run all tests, SpotBugs and the whitespace check
 mvn spotless:apply  # fix whitespace problems
 ```
+
+The Toxiproxy tests in `raftcache-it` need Docker and are skipped without it.
 
 The test suite runs a 200-seed simulation sweep. Run larger sweeps with `SimRunner`:
 
@@ -86,6 +94,23 @@ java -cp $CP com.github.jocull.raftcache.sim.SimRunner --replay 1234 --trace
 java -cp $CP com.github.jocull.raftcache.sim.SimRunner --seeds 1000 --mutation COUNT_REJECTED_VOTES
 java -cp $CP com.github.jocull.raftcache.sim.SimRunner --seeds 300 --mutation SKIP_SESSION_DEDUP
 java -cp $CP com.github.jocull.raftcache.sim.SimRunner --seeds 300 --mutation WALL_CLOCK_STAMPS
+
+# the heavy profile: 10,000 keys, values up to 1 MB, minute-long runs (memory hungry: few threads)
+java -Xmx24g -cp $CP com.github.jocull.raftcache.sim.SimRunner --heavy --seeds 300 --threads 6 --fault-ms 30000 --heal-ms 30000
 ```
 
 Every run is reproducible from its seed: a failing seed replays identically.
+
+Fuzzing and benchmarks:
+
+```sh
+# fuzz one decoder (peerFrames, clientRequests, logEntries, snapshots); a plain build only replays the corpus
+JAZZER_FUZZ=1 mvn -pl raftcache-fuzz test -Dtest='DecoderFuzzTest#peerFrames' -Djazzer.max_duration=300s
+
+# benchmarks
+mvn -q install -DskipTests
+mvn -q -pl raftcache-bench dependency:build-classpath -Dmdep.outputFile=bench.cp
+BCP=raftcache-bench/target/classes:$(cat raftcache-bench/bench.cp)
+java -cp $BCP org.openjdk.jmh.Main CacheBenchmark
+java -cp $BCP com.github.jocull.raftcache.bench.TransportBenchmark
+```

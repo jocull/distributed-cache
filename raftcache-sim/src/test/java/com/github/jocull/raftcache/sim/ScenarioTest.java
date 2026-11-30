@@ -37,7 +37,7 @@ class ScenarioTest {
     private static SimConfig config(long seed, int nodes) {
         return new SimConfig(seed, nodes, 10_000, 10_000, 10, 1, 10, 0.0, 0.0, 0.0, 0, 3, 1000,
                 new RaftConfig(10, 2, 32, 16, true, true, EnumSet.noneOf(TestMutation.class)),
-                CacheLimits.DEFAULTS, EnumSet.noneOf(CacheMutation.class), 0, 0, EnumSet.noneOf(Fault.class), EnumSet.noneOf(TestMutation.class), true);
+                CacheLimits.DEFAULTS, EnumSet.noneOf(CacheMutation.class), 0, 0, EnumSet.noneOf(Fault.class), EnumSet.noneOf(TestMutation.class), true, 0);
     }
 
     private static String awaitLeader(Simulation sim) {

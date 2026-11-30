@@ -439,7 +439,7 @@ public final class Simulation {
                                 + " beyond applied " + node.appliedIndex);
                     }
                     final CacheValue v = node.sm.get(pr.op().key).orElse(null);
-                    pr.op().readValue = v == null ? null : new String(v.value(), StandardCharsets.UTF_8);
+                    pr.op().readValue = v == null ? null : unpad(v.value());
                     pr.op().readVersion = v == null ? CacheCommand.ABSENT : v.version();
                     complete(pr.op(), Op.Status.OK);
                 }
@@ -723,8 +723,30 @@ public final class Simulation {
         });
     }
 
+    /** The value as stored: the short value, then any padding after Op.PAD. */
+    private static byte[] padded(Op op) {
+        if (op.value == null) {
+            return null;
+        }
+        final byte[] head = op.value.getBytes(StandardCharsets.UTF_8);
+        if (op.padBytes == 0) {
+            return head;
+        }
+        final byte[] b = new byte[head.length + 1 + op.padBytes];
+        System.arraycopy(head, 0, b, 0, head.length);
+        Arrays.fill(b, head.length, b.length, (byte) 'x');
+        b[head.length] = (byte) Op.PAD;
+        return b;
+    }
+
+    private static String unpad(byte[] stored) {
+        final String s = new String(stored, StandardCharsets.UTF_8);
+        final int cut = s.indexOf(Op.PAD);
+        return cut < 0 ? s : s.substring(0, cut);
+    }
+
     private static CacheCommand command(Op op) {
-        final byte[] value = op.value == null ? null : op.value.getBytes(StandardCharsets.UTF_8);
+        final byte[] value = padded(op);
         return switch (op.type) {
             case REGISTER -> new CacheCommand.RegisterSession();
             case WRITE -> new CacheCommand.Put(op.session, op.seq, op.key, value, new TreeMap<>(), op.ttlMs,
@@ -829,6 +851,11 @@ public final class Simulation {
             op = new Op(id, c.id, Op.Type.CAS, key, value, 0, lastKnownVersion(key));
         } else {
             op = new Op(id, c.id, Op.Type.DELETE, key, null, 0, 0);
+        }
+        if (cfg.maxValueBytes() > 0 && op.value != null) {
+            // Log-uniform from 100 bytes to the maximum, and one write in a hundred of 1 MB.
+            op.padBytes = rnd.nextInt(100) == 0 ? 1024 * 1024
+                    : (int) Math.round(100 * Math.pow(cfg.maxValueBytes() / 100.0, rnd.nextDouble()));
         }
         op.session = c.session;
         op.seq = ++c.seq;
