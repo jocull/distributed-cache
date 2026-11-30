@@ -1,0 +1,61 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<project xmlns="http://maven.apache.org/POM/4.0.0"
+         xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
+         xsi:schemaLocation="http://maven.apache.org/POM/4.0.0 http://maven.apache.org/xsd/maven-4.0.0.xsd">
+    <modelVersion>4.0.0</modelVersion>
+
+    <parent>
+        <groupId>com.github.jocull</groupId>
+        <artifactId>raftcache-parent</artifactId>
+        <version>0.1-SNAPSHOT</version>
+    </parent>
+
+    <!--
+        The Jepsen test (Clojure, in src/jepsen), run in Docker by run.sh. Only built with
+        -Pjepsen: `mvn -Pjepsen verify` packages the server, then runs the test at the
+        integration-test phase and fails the build if Jepsen finds the history invalid.
+        Options for the test go in -Djepsen.args="..." (default: a 180 s run).
+    -->
+    <artifactId>raftcache-jepsen</artifactId>
+    <packaging>pom</packaging>
+
+    <properties>
+        <jepsen.args>--time-limit 180</jepsen.args>
+    </properties>
+
+    <dependencies>
+        <!-- Only for build order: the server must be packaged first. -->
+        <dependency>
+            <groupId>com.github.jocull</groupId>
+            <artifactId>raftcache-server</artifactId>
+            <version>${project.version}</version>
+            <scope>provided</scope>
+        </dependency>
+    </dependencies>
+
+    <build>
+        <plugins>
+            <plugin>
+                <groupId>org.codehaus.mojo</groupId>
+                <artifactId>exec-maven-plugin</artifactId>
+                <version>3.5.0</version>
+                <executions>
+                    <execution>
+                        <id>jepsen</id>
+                        <phase>integration-test</phase>
+                        <goals>
+                            <goal>exec</goal>
+                        </goals>
+                        <configuration>
+                            <executable>sh</executable>
+                            <commandlineArgs>-c "./run.sh ${jepsen.args}"</commandlineArgs>
+                            <environmentVariables>
+                                <SKIP_BUILD>1</SKIP_BUILD>
+                            </environmentVariables>
+                        </configuration>
+                    </execution>
+                </executions>
+            </plugin>
+        </plugins>
+    </build>
+</project>

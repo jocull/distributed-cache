@@ -88,6 +88,10 @@ public final class Main {
         }
         final org.slf4j.Logger log = org.slf4j.LoggerFactory.getLogger(Main.class);
         final String id = NodeIds.newIncarnation(cfg.name());
+        if (!cfg.raftMutations().isEmpty() || !cfg.cacheMutations().isEmpty()) {
+            log.warn("TESTING ONLY: running with deliberately reintroduced bugs {} {}", cfg.raftMutations(),
+                    cfg.cacheMutations());
+        }
         final PrometheusMeterRegistry registry = new PrometheusMeterRegistry(PrometheusConfig.DEFAULT);
         registry.config().commonTags("node", cfg.name(), "cluster", cfg.clusterId());
         final OpenTelemetry telemetry = cfg.tracing()

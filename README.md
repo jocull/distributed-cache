@@ -57,14 +57,27 @@ The plan to finish the project, with an evaluation of the original code, lives i
 | `raftcache-core` | The Raft consensus core: a pure, single-threaded state machine with no threads, clocks, I/O or dependencies |
 | `raftcache-cache` | The cache state machine every replica applies: versioned values with metadata, compare-and-set, TTL on a replicated clock that wall-clock jumps can't move, memory-bounded eviction, limits set through the log, client sessions for exactly-once retries, snapshots |
 | `raftcache-proto` | The wire protocols as versioned protobuf schemas (peer and client), with golden byte vectors; rules in [docs/PROTOCOL.md](docs/PROTOCOL.md) |
-| `raftcache-transport` | The gRPC peer transport (mutual TLS, frame limits, drop-on-backpressure, reconnects with jitter), validation of every decoded message, and the gRPC client API service |
-| `raftcache-server` | `CacheNode`: one Raft group and its cache on a single thread, reachable by peers and clients over the network |
+| `raftcache-transport` | The gRPC peer transport (mutual TLS, certificates that must name their node, frame limits, drop-on-backpressure, reconnects with jitter), validation of every decoded message, and the client and admin API services |
+| `raftcache-server` | The server process and the `raftcache` CLI: `CacheNode` (one Raft group and its cache on a single thread), joining through seeds, leaving, restarts as new incarnations, configuration, metrics, health checks, tracing, JSON logs |
 | `raftcache-sim` | A deterministic simulator that runs whole clusters, each node running the real cache, in virtual time with injected faults, and checks safety, linearizability and liveness |
 | `raftcache-it` | Real nodes over real sockets with network faults from Toxiproxy (needs Docker; skipped without it), checking client histories for linearizability |
 | `raftcache-fuzz` | Coverage-guided fuzzing (Jazzer) of every decoder that takes outside bytes |
 | `raftcache-bench` | JMH microbenchmarks and the peer transport benchmark (not run by the build) |
+| `raftcache-containers` | Real clusters of the Docker image under faults and membership changes, with client histories checked for linearizability (`-Pcontainers`) |
+| `raftcache-jepsen` | A Jepsen test in Docker: Knossos-checked registers under partitions, kill -9, pauses, membership changes and clock jumps (`-Pjepsen`) |
+| `docker/` | The Docker image, a three-node compose cluster, and a development CA script |
 
 The original prototype (its Raft, topology and partitioned map) was replaced by these modules; git history keeps it.
+
+Running a cluster, the configuration reference, membership changes, monitoring and known limitations: [docs/OPERATIONS.md](docs/OPERATIONS.md). The wire protocols: [docs/PROTOCOL.md](docs/PROTOCOL.md).
+
+```sh
+docker/dev-ca.sh                                       # development certificates
+mvn -q package -DskipTests -pl raftcache-server -am
+docker build -f docker/Dockerfile -t raftcache:dev raftcache-server/target
+docker compose -f docker/compose.yaml up -d            # three nodes: one bootstraps, two join
+docker compose -f docker/compose.yaml exec n1 raftcache members
+```
 
 Building and testing
 =====================
@@ -72,8 +85,10 @@ Building and testing
 Requires JDK 17 or newer and Maven 3.8+.
 
 ```sh
-mvn verify          # build, run all tests, SpotBugs and the whitespace check
-mvn spotless:apply  # fix whitespace problems
+mvn verify               # build, run all tests, SpotBugs and the whitespace check
+mvn spotless:apply       # fix whitespace problems
+mvn -Pcontainers verify  # also the Testcontainers suite on the real image (minutes; needs Docker)
+mvn -Pjepsen verify      # also the Jepsen test in Docker (minutes; see raftcache-jepsen/README.md)
 ```
 
 The Toxiproxy tests in `raftcache-it` need Docker and are skipped without it.

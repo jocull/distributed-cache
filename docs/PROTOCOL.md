@@ -1,11 +1,12 @@
 # RaftCache wire protocols
 
-Two protocols, both protobuf over gRPC (HTTP/2), each defined by one schema in `raftcache-proto/src/main/proto`:
+Three protocols, all protobuf over gRPC (HTTP/2), each defined by one schema in `raftcache-proto/src/main/proto`:
 
 | Protocol | Package | Schema | Who speaks it |
 |---|---|---|---|
-| Peer | `raftcache.peer.v1` | `raftcache/peer/v1/peer.proto` | Nodes of one cluster, to each other |
-| Client | `raftcache.client.v1` | `raftcache/client/v1/client.proto` | Applications, to any node |
+| Peer | `raftcache.peer.v1` | `raftcache/peer/v1/peer.proto` | Nodes of one cluster, to each other (peer port) |
+| Client | `raftcache.client.v1` | `raftcache/client/v1/client.proto` | Applications, to any node (client port) |
+| Admin | `raftcache.admin.v1` | `raftcache/admin/v1/admin.proto` | Operators, the CLI, and nodes joining or leaving (client port, cluster certificate required) |
 
 Log entries and snapshots inside the peer protocol carry the cache's own binary encoding (`CacheCodec`, format byte 1, and the snapshot format 2 in `CacheStateMachine`). Those formats are part of the replicated state, so they change only through a new format byte that every node understands before any node writes it.
 
@@ -39,6 +40,29 @@ Every implementation, in every language, must pass two checks:
 
 The vectors cover every peer message type, a negative `rejected_index` (a 10-byte varint), compare-and-set on an absent key (an `optional` field set to zero, which must differ from unset), and every client result. A `.bin` is never rewritten: changing one means the wire format changed. To add a case, write the `.textproto` and run `mvn -pl raftcache-proto test -Dgolden.write=true`.
 
+## Membership and discovery
+
+- **The address book is replicated.** Every configuration entry in the log (`Membership`) lists the voters and learners and, in `members`, each member's advertised peer address, client address, and `added_at`: the log index of the change that added it. So every node, and every client that asks, sees the same members at the same addresses, and the configuration needs no other source of truth. The `members` field was added to `peer.v1` compatibly: an older reader ignores it.
+- **Member ids are `name#incarnation`.** The name is the node's configured, stable name; the incarnation is new on every process start (48 random bits), because a process that lost its memory must never vote under an id that voted before. Of two members with the same name, the one with the larger `added_at` is the newer incarnation; once it is a voter, the leader removes the older one. That is the only automatic removal.
+- **Discovery.** `Cache.Topology` (client API, any node, no certificate) returns the members that node knows, their client addresses, whether each votes, the leader it knows and its term. A client starts from any address and follows `NOT_LEADER` redirects. An answer from a follower may lag the leader's view; of two answers, the one with the higher term is fresher.
+- **Joining.** A new node asks seeds for `Admin.Members` (any node answers from its own view), which also gives it the members' peer addresses so it can answer the leader as soon as replication starts. It then sends `Admin.Join` with its id and advertised addresses to any member; the call follows redirects to the leader. The leader adds it as a learner and answers once a committed configuration has it as a voter (the leader promotes learners within 8 entries of the commit index). Join is idempotent for one id.
+- **Leaving and removal.** `Admin.Leave` asks the receiving node to leave: it hands leadership over if it leads, sends `Admin.Remove` for itself to the leader, waits for the removal to commit, then stops. `Admin.Remove` (leader only, follows redirects) removes any member, answers when the removal commits, refuses the last voter, and warns when it leaves an even number of voters or no spare voter.
+
+## Admin API
+
+On the client port. With TLS, every admin call must present a client certificate that the port's trust store (the cluster CA) verifies; otherwise it fails with `UNAUTHENTICATED`. There are no finer-grained roles. Errors use the client protocol's `ErrorDetail` trailer; leader-only calls on a follower fail with `NOT_LEADER` naming the leader's client address.
+
+| RPC | Where | What |
+|---|---|---|
+| `Status` | any node | role, term, indexes, state (`JOINING`, `MEMBER`, `LEAVING`, `STOPPED`), cache size; with `include_state_digest`, a SHA-256 of the state machine (replicas at the same `applied_index` must match) |
+| `Members` | any node | the configuration as this node sees it, with addresses, `added_at`, and match indexes when it leads |
+| `Join` | leader | add a learner; answers when it is a promoted voter |
+| `Leave` | the leaving node | leave the cluster and stop |
+| `Remove` | leader | remove a member that can't leave by itself |
+| `TransferLeadership` | leader | hand leadership to a voter, or the most caught-up one |
+| `Snapshot` | any node | compact this node's log now |
+| `SetLimits` | leader | change cache limits through the log, so every replica changes together |
+
 ## Errors in the client protocol
 
 Outcomes the application handles are fields of the response: `ConditionFailed`, `TooLarge`, `SessionExpired`, `StaleRequest`. Routing and availability problems are gRPC status codes, with an `ErrorDetail` (binary protobuf) in the `raftcache-error-bin` trailer:
@@ -59,4 +83,4 @@ A write whose outcome is unknown is safe to retry only with its session and sequ
 - One stream per direction per pair of nodes. Raft messages are one-way, so a stream carries no acknowledgements. Raft already tolerates loss, duplication and reordering, so a sender that can't keep up **drops** messages instead of queueing without bound (backpressure), and Raft's own retries recover.
 - **Frame limit.** The largest message carries at most `RaftConfig.maxPayloadBytes()` of payload: a single command (`maxProposalBytes`, 8 MiB by default), an append batch (`maxAppendBytes`, 1 MiB), or a snapshot chunk (`maxSnapshotChunkBytes`, 1 MiB). The transport's inbound limit is that plus `RaftConfig.MESSAGE_OVERHEAD_BYTES`, and messages over it are rejected.
 - **Validation at the boundary.** Every decoded message is checked before it reaches the Raft core: ids match the stream's `Hello`, numbers are in range, entries are contiguous and start right after `prev_log_index`, entry terms never exceed the message term, and snapshot chunks lie inside the snapshot. A message that fails is dropped and counted, and the core never sees it. The core's own assertions stay as they are: they catch bugs in the core, and a node that trips one should stop.
-- **Security.** Peers authenticate each other with mutual TLS. A node accepts peer streams only from certificates issued by the cluster's CA.
+- **Security.** Peers authenticate each other with mutual TLS. A node accepts peer streams only from certificates issued by the cluster's CA, and **a peer's certificate must name it**: a `Hello` from `name#incarnation` is refused unless `name` is a DNS name in the sender's certificate, and a node connecting to a peer verifies the receiver's certificate against the peer's name, whatever address it reached it at. Without this, any holder of a cluster certificate could claim any id.

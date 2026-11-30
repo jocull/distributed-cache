@@ -1,0 +1,31 @@
+# Jepsen in Docker (docs/PLAN.md D8): five DB nodes and a control node on one network. Started
+# by run.sh, which builds everything first; not meant to be used by hand.
+x-node: &node
+  build: ./node
+  image: raftcache-jepsen-node
+  # iptables for partitions
+  cap_add: [NET_ADMIN]
+  volumes:
+    - ../../raftcache-server/target:/opt/raftcache:ro
+    - ./secret:/secret:ro
+
+services:
+  n1: { <<: *node, hostname: n1 }
+  n2: { <<: *node, hostname: n2 }
+  n3: { <<: *node, hostname: n3 }
+  n4: { <<: *node, hostname: n4 }
+  n5: { <<: *node, hostname: n5 }
+  control:
+    build:
+      context: ..
+      dockerfile: docker/control/Dockerfile
+    image: raftcache-jepsen-control
+    command: sleep infinity
+    working_dir: /jepsen
+    volumes:
+      - ../project.clj:/jepsen/project.clj:ro
+      - ../src:/jepsen/src:ro
+      - ./store:/jepsen/store
+      - ./secret:/secret:ro
+      - ../../raftcache-proto/target/classes:/raftcache/proto-classes:ro
+    depends_on: [n1, n2, n3, n4, n5]

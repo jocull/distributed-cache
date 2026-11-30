@@ -116,6 +116,16 @@
                 <module>raftcache-containers</module>
             </modules>
         </profile>
+        <!--
+            mvn -Pjepsen verify: also runs the Jepsen test in Docker (raftcache-jepsen/run.sh;
+            several minutes). On a network that intercepts TLS, set EXTRA_CA_CERT first.
+        -->
+        <profile>
+            <id>jepsen</id>
+            <modules>
+                <module>raftcache-jepsen</module>
+            </modules>
+        </profile>
     </profiles>
 
     <build>

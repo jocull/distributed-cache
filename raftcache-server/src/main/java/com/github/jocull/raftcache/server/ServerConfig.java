@@ -34,7 +34,8 @@ public record ServerConfig(String name, String clusterId, boolean bootstrap, Lis
                            int peerPort, int clientPort, int httpPort, String advertisePeer, String advertiseClient,
                            TlsConfig tls, RaftConfig raft, long tickMs, long clockTickMs, long compactEvery,
                            long retainLimit, long maxRequestMs, long leaveTimeoutMs, CacheLimits initialLimits,
-                           boolean tracing) {
+                           boolean tracing, java.util.Set<com.github.jocull.raftcache.core.TestMutation> raftMutations,
+                           java.util.Set<com.github.jocull.raftcache.cache.CacheMutation> cacheMutations) {
 
     /** Every key, with its default ("" for none). */
     public static final Map<String, String> KEYS = java.util.Collections.unmodifiableSortedMap(new TreeMap<>(Map.ofEntries(
@@ -65,12 +66,17 @@ public record ServerConfig(String name, String clusterId, boolean bootstrap, Lis
             Map.entry("cache.max-sessions", String.valueOf(CacheLimits.DEFAULTS.maxSessions())),
             Map.entry("cache.max-clock-step-ms", String.valueOf(CacheLimits.DEFAULTS.maxClockStepMs())),
             Map.entry("tracing.enabled", "false"),
+            // Test only: deliberately reintroduced bugs (TestMutation or CacheMutation names), to
+            // check that a test harness such as Jepsen catches them. Never set in real use.
+            Map.entry("testing.mutations", ""),
             // Read by logback.xml (RAFTCACHE_LOG_LEVEL) and the CLI (RAFTCACHE_ADMIN_NODE), not the server.
             Map.entry("log.level", "INFO"),
             Map.entry("admin.node", "localhost:7001"))));
 
     public ServerConfig {
         seeds = List.copyOf(seeds);
+        raftMutations = raftMutations.isEmpty() ? java.util.Set.of() : java.util.Set.copyOf(raftMutations);
+        cacheMutations = cacheMutations.isEmpty() ? java.util.Set.of() : java.util.Set.copyOf(cacheMutations);
     }
 
     public static String envName(String key) {
@@ -157,7 +163,39 @@ public record ServerConfig(String name, String clusterId, boolean bootstrap, Lis
                 orDefault(v.get("advertise.client"), name + ":" + v.get("listen.client-port")),
                 tls, raft, number(v, "raft.tick-ms"), number(v, "raft.clock-tick-ms"), number(v, "compaction.every"),
                 number(v, "compaction.retain"), number(v, "requests.max-ms"), number(v, "leave.timeout-ms"), limits,
-                bool(v, "tracing.enabled"));
+                bool(v, "tracing.enabled"), raftMutations(v.get("testing.mutations")),
+                cacheMutations(v.get("testing.mutations")));
+    }
+
+    private static java.util.Set<com.github.jocull.raftcache.core.TestMutation> raftMutations(String names) {
+        final java.util.Set<com.github.jocull.raftcache.core.TestMutation> set =
+                java.util.EnumSet.noneOf(com.github.jocull.raftcache.core.TestMutation.class);
+        for (String n : names.split(",")) {
+            if (!n.isBlank() && isRaftMutation(n.trim())) {
+                set.add(com.github.jocull.raftcache.core.TestMutation.valueOf(n.trim()));
+            }
+        }
+        return set;
+    }
+
+    private static java.util.Set<com.github.jocull.raftcache.cache.CacheMutation> cacheMutations(String names) {
+        final java.util.Set<com.github.jocull.raftcache.cache.CacheMutation> set =
+                java.util.EnumSet.noneOf(com.github.jocull.raftcache.cache.CacheMutation.class);
+        for (String n : names.split(",")) {
+            if (!n.isBlank() && !isRaftMutation(n.trim())) {
+                try {
+                    set.add(com.github.jocull.raftcache.cache.CacheMutation.valueOf(n.trim()));
+                } catch (IllegalArgumentException e) {
+                    throw new IllegalArgumentException("testing.mutations: no mutation named " + n.trim(), e);
+                }
+            }
+        }
+        return set;
+    }
+
+    private static boolean isRaftMutation(String name) {
+        return java.util.Arrays.stream(com.github.jocull.raftcache.core.TestMutation.values())
+                .anyMatch(m -> m.name().equals(name));
     }
 
     private static String orDefault(String value, String fallback) {
@@ -190,10 +228,11 @@ public record ServerConfig(String name, String clusterId, boolean bootstrap, Lis
 
     /** The node configuration for one process start, under a new incarnation id. */
     public CacheNode.Config nodeConfig(String nodeId) {
-        return new CacheNode.Config(nodeId, clusterId, List.of(), raft, tickMs, clockTickMs, compactEvery, retainLimit,
+        return new CacheNode.Config(nodeId, clusterId, List.of(), raft.withMutations(raftMutations), tickMs, clockTickMs, compactEvery, retainLimit,
                 tls, tls, listenHost, peerPort, clientPort, maxRequestMs)
                 .withAdvertised(advertisePeer, advertiseClient)
                 .withInitialLimits(initialLimits)
-                .withLeaveTimeoutMs(leaveTimeoutMs);
+                .withLeaveTimeoutMs(leaveTimeoutMs)
+                .withCacheMutations(cacheMutations);
     }
 }
