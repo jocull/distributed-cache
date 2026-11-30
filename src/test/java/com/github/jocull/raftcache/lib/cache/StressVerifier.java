@@ -25,8 +25,11 @@ import java.util.concurrent.TimeUnit;
  *   <li><b>at-most-one-leader-per-term</b> — re-asserted on the cluster's current node
  *       states ({@link StressCluster#assertAtMostOneLeaderPerTerm()});</li>
  *   <li><b>convergence</b> — wait for a single leader, take its applied index, and wait
- *       for <em>every</em> node's state machine to have applied it (followers apply
- *       commits asynchronously, so this is the "state settled" signal);</li>
+ *       Raft commit position to reach the leader's ({@link StressCluster#awaitCommittedAll(long,
+ *       String, long, TimeUnit)}): the applied-index counter cannot serve as the
+ *       post-restart signal (a rebuilt facade's bridge starts counting at 0 again),
+ *       while the commit position moves only with the full log and is never reset by a
+ *       facade swap. The state machine's data itself is bar 3's fold.</li>
  *   <li><b>durability + correctness</b> — the {@code DurabilityLedger} fold (last-wins per
  *       key: PUT sets the value, DELETE removes it, EXPIRE changes nothing) is the
  *       <em>expected final state</em>: each live node's local view must agree for the
@@ -35,10 +38,14 @@ import java.util.concurrent.TimeUnit;
  *       (identical view across live nodes), and never-touched keys being absent everywhere.</li>
  * </ol>
  *
- * <p>On any bar failure: a structured dump lands in {@code target/chaos-dump-&lt;scenario&gt;.txt}
- * (scenario, options/report, ledger counters + bounded samples of abandons and impossible
- * values, the mismatch lines), a WARN is logged, and an {@link AssertionError} carries the
- * first few mismatch lines so the JUnit output is self-contained.
+ * <p>On any bar failure — whether inside {@link #verify} or reported from a scenario via
+ * {@link #fail(String, DriverOptions, WorkloadDriver.RunReport, DurabilityLedger, List)}
+ * (bars that are measured mid-run, like S1's ≤ 5 s re-election, which cannot be re-checked
+ * after the run ends) — a structured dump lands in
+ * {@code target/chaos-dump-&lt;scenario&gt;.txt} (scenario, options/report, ledger counters +
+ * bounded samples of abandons and impossible values, the failure lines), a WARN is logged,
+ * and an {@link AssertionError} carries the first few failure lines so the JUnit output is
+ * self-contained.
  */
 public final class StressVerifier {
     private static final Logger LOGGER = LoggerFactory.getLogger(StressVerifier.class);
@@ -71,22 +78,27 @@ public final class StressVerifier {
         // Bar 1 — Raft safety, on the cluster's current states (throw on the bad sample).
         cluster.assertAtMostOneLeaderPerTerm();
 
-        // Bar 2 — convergence: one live leader, every node applied up to its index.
+        // Bar 2 — convergence: one live leader, every live slot's Raft commit position reached it.
+        // The commit position — not the facade's applied-index counter — is the signal that
+        // survives restarts: a rebuilt survivor facade's bridge counts only post-rebuild
+        // applies (it starts at 0 with nothing left to apply), while the commit position on
+        // the node log is never reset by a facade swap and moves only when the full log is
+        // in place. The state machine's data itself is bar 3's fold on the PartitionMap.
         final RaftNode leader = cluster.awaitLeader(
                 scenario + ": no leader elected before verification", WAIT_SECONDS, TimeUnit.SECONDS);
-        final int leaderIndex = cluster.indexOf(leader);
-        final long appliedIndex = cluster.cache(leaderIndex).getLastAppliedIndex();
-        cluster.awaitAppliedAll(appliedIndex,
-                scenario + ": cluster not converged to leader's applied index " + appliedIndex,
+        final long committedIndex = leader.getCommittedTermIndex().join().getIndex();
+        cluster.awaitCommittedAll(committedIndex,
+                scenario + ": cluster not converged to leader's committed index " + committedIndex,
                 WAIT_SECONDS, TimeUnit.SECONDS);
 
-        // Bar 3 — the byte-exact fold across the whole key space, every live node.
+        // Bar 3 — the byte-exact fold across the whole key space, every live node
+        // (a hard-stopped slot has no state machine left to read — S1's killed leader).
         final Map<String, byte[]> expected = ledger.expectedValues();
         final List<String> failures = new ArrayList<>();
-        final int nodes = cluster.nodeCount();
+        final List<Integer> live = cluster.liveNodes();
         final int keys = options.keySpace();
         outer:
-        for (int i = 0; i < nodes; i++) {
+        for (int i : live) {
             for (int k = 0; k < keys; k++) {
                 final String key = "k-" + k;
                 final byte[] want = expected.get(key);
@@ -117,13 +129,27 @@ public final class StressVerifier {
         }
 
         if (failures.isEmpty()) {
-            LOGGER.info("{} VERIFIED — ledger fold of {} keys byte-exact on all {} nodes; {} resolved writes, "
-                            + "{} retries, {} abandoned, {} impossible values; leader applied index {}",
-                    scenario, expected.size(), nodes, ledger.resolvedWrites(), ledger.retries(),
-                    ledger.abandoned(), ledger.rawViolations(), appliedIndex);
+            LOGGER.info("{} VERIFIED — ledger fold of {} keys byte-exact on all {} live nodes; {} resolved writes, "
+                            + "{} retries, {} abandoned, {} impossible values; leader committed index {}",
+                    scenario, expected.size(), live.size(), ledger.resolvedWrites(), ledger.retries(),
+                    ledger.abandoned(), ledger.rawViolations(), committedIndex);
             return;
         }
 
+        fail(scenario, options, report, ledger, failures);
+    }
+
+    /**
+     * Fails a scenario on bar violations a test itself recorded (e.g. S1's mid-run chaos
+     * bars, measured while the workload was still flowing — not re-checkable after the run):
+     * writes the same structured dump {@link #verify} would and throws.
+     *
+     * @param scenario the scenario name (the dump file is {@code chaos-dump-<scenario>.txt})
+     * @param failures the bar failures, in the order they were found (first 5 shown later)
+     * @throws AssertionError always, after the dump has been written
+     */
+    public void fail(String scenario, DriverOptions options, WorkloadDriver.RunReport report,
+                     DurabilityLedger ledger, List<String> failures) {
         final String dump = dump(scenario, options, report, ledger, failures);
         try {
             Files.createDirectories(dumpDir);
@@ -137,13 +163,13 @@ public final class StressVerifier {
             LOGGER.warn("{}: could not write failure dump {}: {}", scenario, dumpPath, e);
             dumpPath = Path.of("(write failed: " + e.getMessage() + ")");
         }
-        LOGGER.warn("{} FAILED the §5 bars — {} local-view mismatch(es) (first {} shown); "
+        LOGGER.warn("{} FAILED the bars — {} failure(s), first {} shown; "
                         + "abandoned={}, rawViolations={}; dump: {}",
                 scenario, failures.size(), Math.min(failures.size(), FAILURE_CAP),
                 ledger.abandoned(), ledger.rawViolations(), dumpPath);
         final String head = String.join("\n", failures.subList(0, Math.min(5, failures.size())));
-        throw new AssertionError(scenario + " verification failed (" + failures.size()
-                + " mismatch(es); first 5:\n" + head + "\nfull dump: " + dumpPath);
+        throw new AssertionError(scenario + " failed the bars (" + failures.size()
+                + " failure(s); first 5:\n" + head + "\nfull dump: " + dumpPath);
     }
 
     private String dump(String scenario, DriverOptions options, WorkloadDriver.RunReport report,

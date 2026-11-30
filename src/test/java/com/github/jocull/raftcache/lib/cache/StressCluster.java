@@ -16,7 +16,9 @@ import org.slf4j.LoggerFactory;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.TreeMap;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.TimeUnit;
 import java.util.stream.Collectors;
 
@@ -65,6 +67,18 @@ public class StressCluster implements AutoCloseable {
     /** The kit's clock (null = system UTC), reused for any state machine built after a restart. */
     private MutableClock sharedClock;
 
+    /**
+     * The slots currently up: initially all of them; {@link #hardStop(int)} removes its slot
+     * LAST (only after every close on it has completed), {@link #restart(int)} adds it back
+     * only after its fresh objects are fully live. Every whole-cluster operation
+     * ({@link #leaders()}, {@link #followers()}, {@link #assertAtMostOneLeaderPerTerm()},
+     * {@link #awaitLeader(String, long, TimeUnit)}, {@link #awaitAppliedAll},
+     * {@link #awaitCommittedAll},
+     * {@link #bootstrap()}) iterates live slots only — a hard-stopped slot holds a terminal
+     * executor whose async calls throw, so touching it would poison the poll loop.
+     */
+    private final Set<Integer> liveSlots;
+
     /** 3 nodes, system-UTC clocks — the {@code STRESS-CHAOS.md} scenario default. */
     public StressCluster() {
         this(3);
@@ -91,6 +105,10 @@ public class StressCluster implements AutoCloseable {
             throw new IllegalArgumentException("A Raft quorum cluster needs >= 3 nodes, got " + nodeCount);
         }
         this.nodeCount = nodeCount;
+        this.liveSlots = ConcurrentHashMap.newKeySet();
+        for (int i = 0; i < nodeCount; i++) {
+            liveSlots.add(i);
+        }
         this.middlewares = new ArrayList<>(nodeCount);
         this.discoveries = new ArrayList<>(nodeCount);
         this.managers = new ArrayList<>(nodeCount);
@@ -160,6 +178,28 @@ public class StressCluster implements AutoCloseable {
         return nodeCount;
     }
 
+    /**
+     * Whether slot {@code i} currently holds a live node: {@code false} between
+     * {@link #hardStop(int)} and a successful {@link #restart(int)} of that slot.
+     */
+    public boolean isUp(int i) {
+        return liveSlots.contains(i);
+    }
+
+    /**
+     * The indices of the slots currently up, ascending — the address space every
+     * whole-cluster operation iterates.
+     */
+    public List<Integer> liveNodes() {
+        final List<Integer> live = new ArrayList<>();
+        for (int i = 0; i < nodeCount; i++) {
+            if (liveSlots.contains(i)) {
+                live.add(i);
+            }
+        }
+        return live;
+    }
+
     public RaftNode node(int i) {
         return nodes.get(i);
     }
@@ -181,13 +221,18 @@ public class StressCluster implements AutoCloseable {
     }
 
     /**
-     * The dialable wire addresses of the CURRENT node objects (post-restart aware) — the
+     * The dialable wire addresses of the CURRENT node objects on the LIVE slots only
+     * (post-restart aware, hard-stopped slots excluded) — the
      * {@code WorkloadDriver}/{@code RemoteCacheClient} bootstrap list.
      */
     public List<NodeAddress> bootstrap() {
-        return nodes.stream()
-                .map(node -> new NodeAddress(node.getNodeAddress().getAddress()))
-                .collect(Collectors.toList());
+        final List<NodeAddress> addresses = new ArrayList<>();
+        for (int i = 0; i < nodeCount; i++) {
+            if (liveSlots.contains(i)) {
+                addresses.add(new NodeAddress(nodes.get(i).getNodeAddress().getAddress()));
+            }
+        }
+        return addresses;
     }
 
     /** The local state-machine view on node {@code i} only (what its own {@code get} sees). */
@@ -234,6 +279,9 @@ public class StressCluster implements AutoCloseable {
         closeQuietly(caches.get(i));       // unsubscribe from the bus before the executor dies
         closeQuietly(managers.get(i));     // terminal: stops the node
         closeQuietly(middlewares.get(i));  // idempotent: server socket + channels
+        // Mark the slot down only now: until the closes return, another thread may still
+        // legitimately be inside this slot's executors.
+        liveSlots.remove(i);
         LOGGER.info("StressCluster hard-stopped node slot {}: {}@{}",
                 i, nodes.get(i).getId(), nodes.get(i).getNodeAddress().getAddress());
     }
@@ -299,6 +347,8 @@ public class StressCluster implements AutoCloseable {
                     caches.set(j, new DistributedCache(managers.get(j).getEventBus(), clusterNodes, maps.get(j)));
                 }
             }
+            // Mark the slot live once every object on it is up; a failed restart never flips it.
+            liveSlots.add(i);
             LOGGER.info("StressCluster restarted slot {} as {}@{}", i, nodeNew.getId(), middlewareNew.getAddress());
         } catch (RuntimeException ex) {
             // Partial-failure cleanup: tear down what this call built; the old slot objects
@@ -332,7 +382,7 @@ public class StressCluster implements AutoCloseable {
         while (System.currentTimeMillis() < deadline) {
             assertAtMostOneLeaderPerTerm();
             final List<RaftNode> leaders = leaders();
-            if (leaders.size() == 1 && followers().size() == nodeCount - 1) {
+            if (leaders.size() == 1 && followers().size() == liveSlots.size() - 1) {
                 return leaders.get(0);
             }
             sleepMillis(POLL_MILLIS);
@@ -395,11 +445,57 @@ public class StressCluster implements AutoCloseable {
                 + " < " + appliedIndex + ")");
     }
 
-    /** {@link #awaitApplied} across the whole cluster (the leader leg is already satisfied). */
+    /**
+     * {@link #awaitApplied} across the whole cluster (the leader leg is already satisfied).
+     * Iterates the live slots only — a hard-stopped slot has no state machine to apply on.
+     */
     public void awaitAppliedAll(long appliedIndex, String message, long wait, TimeUnit unit) {
         for (int i = 0; i < nodeCount; i++) {
-            awaitApplied(i, appliedIndex, message, wait, unit);
+            if (liveSlots.contains(i)) {
+                awaitApplied(i, appliedIndex, message, wait, unit);
+            }
         }
+    }
+
+    /**
+     * Waits for every live slot's <b>Raft commit position</b> to reach {@code committedIndex}
+     * (leader and restarted survivors included) — the convergence signal that survives
+     * facades: {@link #restart(int)} rebuilds the survivors' facades, and each rebuilt
+     * facade's applied-index counter starts at 0 counting only <em>post-rebuild</em> applies,
+     * so {@link #awaitApplied} on a rebuilt slot would stall at 0 forever (no entries left to
+     * apply). The Raft commit position lives on the node's log and is never reset by a
+     * facade swap — a slot whose committed reached {@code committedIndex} has the full log,
+     * and its state machine applied those entries when the commit event fired (the
+     * verifier's fold on the {@code PartitionMap} data is the final word on the state).
+     *
+     * <p>Iterates the live slots only (a hard-stopped slot is not required to converge — it
+     * is down; its slot's log simply stops where it stopped).
+     */
+    public void awaitCommittedAll(long committedIndex, String message, long wait, TimeUnit unit) {
+        final long deadline = System.currentTimeMillis() + unit.toMillis(wait);
+        final StringBuilder lagging = new StringBuilder();
+        while (System.currentTimeMillis() < deadline) {
+            boolean allThere = true;
+            lagging.setLength(0);
+            for (int i = 0; i < nodeCount; i++) {
+                if (!liveSlots.contains(i)) {
+                    continue;
+                }
+                final long committed = nodes.get(i).getCommittedTermIndex().join().getIndex();
+                if (committed < committedIndex) {
+                    allThere = false;
+                    lagging.append("node ").append(i).append(" committed ").append(committed).append(" ");
+                }
+            }
+            if (allThere) {
+                return;
+            }
+            if (System.currentTimeMillis() >= deadline) {
+                break;
+            }
+            sleepMillis(POLL_MILLIS);
+        }
+        throw new AssertionError(message + " (lagging: " + lagging + ")");
     }
 
     // ---------------------------------------------------------------------------
@@ -407,15 +503,25 @@ public class StressCluster implements AutoCloseable {
     // ---------------------------------------------------------------------------
 
     public List<RaftNode> leaders() {
-        return nodes.stream()
-                .filter(node -> NodeStates.LEADER.equals(node.getNodeState().join()))
-                .collect(Collectors.toList());
+        final List<RaftNode> leaders = new ArrayList<>();
+        for (int i = 0; i < nodeCount; i++) {
+            final RaftNode node = nodes.get(i);
+            if (liveSlots.contains(i) && NodeStates.LEADER.equals(node.getNodeState().join())) {
+                leaders.add(node);
+            }
+        }
+        return leaders;
     }
 
     public List<RaftNode> followers() {
-        return nodes.stream()
-                .filter(node -> NodeStates.FOLLOWER.equals(node.getNodeState().join()))
-                .collect(Collectors.toList());
+        final List<RaftNode> followers = new ArrayList<>();
+        for (int i = 0; i < nodeCount; i++) {
+            final RaftNode node = nodes.get(i);
+            if (liveSlots.contains(i) && NodeStates.FOLLOWER.equals(node.getNodeState().join())) {
+                followers.add(node);
+            }
+        }
+        return followers;
     }
 
     /**
@@ -427,8 +533,9 @@ public class StressCluster implements AutoCloseable {
      */
     public void assertAtMostOneLeaderPerTerm() {
         final Map<Integer, List<String>> leadersByTerm = new TreeMap<>();
-        for (final RaftNode node : nodes) {
-            if (NodeStates.LEADER.equals(node.getNodeState().join())) {
+        for (int i = 0; i < nodeCount; i++) {
+            final RaftNode node = nodes.get(i);
+            if (liveSlots.contains(i) && NodeStates.LEADER.equals(node.getNodeState().join())) {
                 leadersByTerm.computeIfAbsent(node.getCurrentTermIndex().join().getTerm(), term -> new ArrayList<>())
                         .add(node.getId());
             }
