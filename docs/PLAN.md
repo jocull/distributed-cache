@@ -151,7 +151,7 @@ Each phase ends with exit criteria that are tests, not feelings. Later phases do
 - *Exit:* linearizability checker green on simulated histories with faults; snapshot/restore equivalence tested.
 - ✅ **Done 2026-11-30.** New module `raftcache-cache` (zero dependencies, 940 lines); `raftcache-legacy` removed (git history keeps it). Results:
   - **Commands:** put (with metadata and TTL), delete, compare-and-set and conditional delete by version, session registration, and a clock tick. Reads are local `get`s behind Raft ReadIndex. Versions are log indexes. Commands use a versioned binary encoding with a pinned test vector; Phase 4's protobuf is the client wire format, and this stays the log and snapshot format.
-  - **Time:** a replicated clock, the largest leader timestamp in the log, which never moves backwards when a new leader's clock is behind. Entries expire when an applied command moves that clock past their deadline. An idle leader proposes a tick, so expiry precision is the tick interval.
+  - **Time:** a replicated clock, the largest leader timestamp in the log, which never moves backwards when a new leader's clock is behind. Entries expire when an applied command moves that clock past their deadline. An idle leader proposes a tick, so expiry precision is the tick interval. (Leaders later stopped trusting wall clocks for this; see the hardening pass, H1.)
   - **Eviction (D7):** least recently *written* first, decided from the log alone, so every replica evicts the same entries at the same index without extra log entries. The plan said the leader would propose evictions; that is only needed for an order replicas can't see, like least recently *read* (true LRU), because reads aren't replicated. A value bigger than the whole budget is rejected.
   - **Sessions (thesis §6.3):** retries with the same session and sequence number return the remembered response. Sessions expire by inactivity in replicated time, or least-recently-active first past a cap.
   - **Tests:** 32 in the module. They cover each behavior, codec round trips and corruption fuzzing, and a reference model checked after every command of 300 random logs (results, removals, contents and memory accounting). Two more properties: at-most-once execution, and **snapshot/restore equivalence**, where a replica restored from a snapshot at any point of a random log stays byte-identical to the original.
@@ -165,19 +165,52 @@ Each phase ends with exit criteria that are tests, not feelings. Later phases do
   - **Reintroduced cache bugs** (`CacheMutation`): all 3 are caught by random seeds. Skipping session deduplication breaks exactly-once; ignoring the version check breaks linearizability; leaving sessions out of snapshots causes replica divergence.
   - **Sweep:** **100,000 seeds, 0 failures** (seeds 1–100,000, 3/5/7 nodes, every fault type, every node running the cache; 194.4 million successful client operations, 142 s on 16 threads). The 7 Raft `TestMutation`s are still all caught. Local CI build (`mvn -B -ntp clean verify`): BUILD SUCCESS in 12.8 s, 98 tests (core 24, cache 32, sim 42), SpotBugs 0, Spotless clean.
   - **What the sweeps taught:**
-    - A leader proposes a clock tick only when it has been idle for the tick interval *and* its log is fully committed. The first 100,000-seed sweep failed 5 seeds, all liveness and none safety, on slow, lossy configurations (one entry per append, reordering network). Ticks every 50 ms were taking the log's whole replication capacity, commit latency passed the client timeout, and retries piled on. A tick behind a backlog does nothing useful, since the clock only moves when entries commit. With the rule, at most one tick is ever in flight. The server (Phase 5) follows the same rule.
+    - A leader proposes a clock tick only when it has been idle for the tick interval *and* its log is fully committed. The first 100,000-seed sweep failed 5 seeds, all liveness and none safety, on slow, lossy configurations (one entry per append, reordering network). Ticks every 50 ms were taking the log's whole replication capacity, commit latency passed the client timeout, and retries piled on. A tick behind a backlog does nothing useful, since the clock only moves when entries commit. With the rule, at most one tick is ever in flight. The rule now lives in `LeaderClock` (cache module), so the server (Phase 5) uses the same code.
     - Learners are promoted within 8 entries of the commit index, since an exact match never happens while the log keeps growing (thesis §4.2.1).
     - Ticks stop with the clients, so the end-of-run convergence check sees a quiet cluster.
+
+**Hardening pass after Phase 3** ✅ Done 2026-11-30
+
+A review of how hardened Phases 1–3 were found ten weaknesses; the tests could see none of them, because the simulator never created their conditions. Items H1–H4 were fixed now. H5–H10 are assigned to the phases that must handle them (register below).
+
+- **H1. Replicated time trusted the leader's wall clock** (fixed). One leader with a clock an hour fast would expire every entry and session at once, and since replicated time never moves backwards, nothing would expire for the next hour. Now:
+  - `LeaderClock` stamps commands with elapsed *monotonic* time anchored to the replicated clock. The wall clock is read only to start a brand-new cluster's clock.
+  - `CacheLimits.maxClockStepMs` (default 60 s) caps how far one command can move the clock, as defense in depth.
+  - Trade-off: time without a leader isn't counted, so an outage extends TTLs by up to its length, never shortens them. TTLs count from when the leader accepted the write, not from commit.
+  - Tested by a `CLOCK_JUMP` fault (wall clocks jump hours to a day) and a new check that no entry expires much sooner than its TTL after the leader accepted it. A scripted scenario jumps the leader's clock a day ahead, and an entry with a minute to live survives. The `WALL_CLOCK_STAMPS` mutation, the old behavior, is caught.
+- **H2. Cache limits came from each node's local configuration** (fixed). Nodes configured differently would evict and expire differently and diverge. Now:
+  - `CacheLimits` (memory budget, session timeout and cap, clock step) are replicated state. Every replica starts from the same defaults and changes them only through a `SetLimits` command in the log. They travel in snapshots.
+  - Tested by a `LIMITS_CHANGE` fault that changes limits mid-run, and by random logs in the property tests that include `SetLimits`. Liveness requires the configured limits at the end. The `SNAPSHOT_OMITS_LIMITS` mutation is caught by the replica-divergence check.
+- **H3. No backpressure** (fixed). The core accepted proposals and reads without limit. Now:
+  - `RaftConfig` has `maxUncommittedEntries`, `maxPendingReads` and `maxProposalBytes` (defaults 1024, 1024, 8 MiB). Past them a leader refuses with `ProposalDroppedException("overloaded…")`, and it rejects oversized commands outright.
+  - An `OVERLOAD` fault floods the leader. It showed that a count cap bounds memory but not latency: 1024 entries on a two-deep pipeline took tens of seconds to drain, and clients starved. The sizing rule (cap ÷ commit throughput under the client timeout) is now in `RaftConfig`'s docs. The swarm caps uncommitted entries at 8 × `maxEntriesPerAppend` × min(`maxInflight`, 4), since on a lossy link a lost append drops the leader back to probing and the deep pipeline doesn't count in full. (The first 100,000-seed sweep after this pass failed 1 seed on exactly that. It also showed the simulator compounding two slow-node faults into multi-second delays that outlived healing; the slower end now decides the delay.)
+- **H4. Stale reads were barely detected** (fixed). The `STALE_READS` mutation was caught on 0.4% of seeds. Now:
+  - A `STALE_LEADER_PAUSE` fault freezes the leader past an election, then hands it a read before any network input, like a process waking from a GC pause.
+  - Random seeds now catch the mutation on 27–31% of seeds. Scripted scenarios show a correct leader refusing the read, and the mutated one returning the old value.
+- **Evidence:** **100,000 seeds, 0 failures** (seeds 1–100,000, 3/5/7 nodes, every fault type including the four new ones; 202.0 million successful client operations, 161 s on 16 threads). Local CI build: BUILD SUCCESS in 12.2 s, 115 tests (core 27, cache 38, sim 50), SpotBugs 0, Spotless clean. Mutations: all 7 Raft and all 5 cache mutations are caught. Coverage counters assert that sweeps hit clock jumps, limit changes, overload rejections and stale-leader reads.
+
+*Deferred hardening register.* Each item names the phase that must deal with it and the trigger that would pull it forward:
+
+| # | Weakness | Where it gets handled | Pull forward if |
+|---|---|---|---|
+| H5 | A snapshot is sent as one message; with real data that is one huge message. | **Phase 4:** chunked `InstallSnapshot` with offsets and resumption, under the frame size limit. | Any state bigger than a few MB is planned before Phase 4 lands. |
+| H6 | The workload is toy-sized: 2–10 keys, values of a few bytes, 20 s runs. Snapshots copy the full state on the apply thread. No performance numbers exist. | **Phase 4–5:** a heavy simulator profile (10k+ keys, KB-to-MB values, minute-long runs); JMH for codec, apply and snapshot; incremental or off-thread snapshots if the numbers demand it. **Phase 10:** soak. | A user reports latency or memory trouble, or a value-size requirement appears. |
+| H7 | The operator logic (crash replacement, promotion within 8 entries) and the client retry policy exist only in the simulator. | **Phase 5** (server admin and operator) and **Phase 6** (client retry rules in the client spec). Reuse the simulator's logic as a library the way `LeaderClock` was, so the simulated and real versions are the same code. | — |
+| H8 | The core enforces invariants by throwing, so a corrupt or misdirected message crashes the node. Codec fuzzing is 20,000 random mutations. | **Phase 4:** validate every decoded message at the transport boundary (from/to/term sanity, frame limits) before it reaches the core; coverage-guided fuzzing (Jazzer) of every decoder, as the Phase 4 exit already requires. Keep the core's assertions: they are fail-stop, which is correct for internal bugs. | — |
+| H9 | Documented limits: in-memory (losing a majority loses data, D1); one outstanding request per session; liveness asserted only with pre-vote and check-quorum. | **Phase 2** (disk, after Phase 6). Pipelined sessions in **Phase 6** if the client spec needs them. | A deployment needs to survive majority loss. |
+| H10 | One author wrote the code, the simulator and its checkers. | **Phase 5:** Jepsen (independent consistency checking); an outside code review before any release. | — |
 
 **Phase 4: Wire protocol and networking** (README phase 3)
 - Protobuf schemas for the peer and client protocols with explicit versioning and compatibility rules. gRPC for the client API (generated clients in most languages); peer transport behind the core's message interface (gRPC streams or Netty with length-prefixed frames, decided by benchmark).
 - TLS/mTLS, maximum frame sizes, backpressure, deadlines, reconnects with jitter.
 - Golden test vectors (encoded byte fixtures) checked by every language.
+- From the hardening register: chunked snapshot transfer (H5); validate decoded messages at the transport boundary so bad input is rejected, not thrown into the core (H8); a heavy simulator workload profile and first JMH numbers (H6).
 - *Exit:* decoder fuzzing; integration tests over real sockets with Toxiproxy faults.
 
 **Phase 5: Server process, single Raft group** (README phase 4)
 - Config file + env vars; cluster bootstrap and join; admin API and CLI (status, add/remove node, transfer leadership, snapshot, compact); Prometheus metrics (Micrometer); structured logs; OpenTelemetry tracing; health and readiness checks; graceful shutdown.
 - Container image, docker-compose for local clusters, systemd unit.
+- From the hardening register: the operator (crash replacement, learner promotion) and `LeaderClock` as shared code with the simulator (H7); Jepsen and an outside review (H10).
 - *Exit:* Testcontainers suite (kill, restart, partition, rolling restart) green; first Jepsen run green.
 
 **Phase 6: Java reference client + client spec**
@@ -229,4 +262,5 @@ Deferred, pending D4: write-behind or eviction "to a consistent store" (README g
 | 0 Foundation | ✅ Done 2026-11-30 |
 | 1 Raft core + simulator | ✅ Done 2026-11-30 (100,000 seeds, 0 failures) |
 | 3 Cache state machine | ✅ Done 2026-11-30 (100,000 seeds, 0 failures; all 3 cache mutations caught) |
+| Hardening after Phase 3 | ✅ Done 2026-11-30 (H1–H4 fixed; H5–H10 assigned to later phases) |
 | 2, 4–10 | Not started. Next up is Phase 4, the wire protocol and networking (Phase 2, disk, is deferred per D1). D2, D4 and D5 aren't needed until Phase 9 or later. |

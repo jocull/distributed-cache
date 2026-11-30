@@ -604,12 +604,15 @@ public final class Simulation {
     private void scheduleDelivery(Message m) {
         final SimNode from = nodes.get(m.from());
         final SimNode to = nodes.get(m.to());
+        // The slower end decides. Multiplying both ends' factors compounded two SLOW_NODE faults
+        // into delays of several seconds that outlived healing, stalling elections afterwards
+        // with stale same-term heartbeats (seed 11745): unbounded delay, not a Raft bug.
         double factor = 1.0;
         if (from != null) {
-            factor *= from.slowFactor;
+            factor = Math.max(factor, from.slowFactor);
         }
         if (to != null) {
-            factor *= to.slowFactor;
+            factor = Math.max(factor, to.slowFactor);
         }
         final int base = cfg.minDelayMs() + rnd.nextInt(cfg.maxDelayMs() - cfg.minDelayMs() + 1);
         schedule(Math.round(base * factor), () -> deliver(m));

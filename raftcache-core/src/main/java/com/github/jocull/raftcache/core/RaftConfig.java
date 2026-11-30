@@ -19,9 +19,11 @@ import java.util.Set;
  *                             entries are uncommitted (a slow or partitioned majority otherwise lets
  *                             the log, and every client's latency, grow without bound). It bounds
  *                             queueing delay only relative to commit throughput: size it so
- *                             cap / throughput stays under the client timeout. A few times
- *                             maxEntriesPerAppend * maxInflight is a sane ceiling (the simulator
- *                             found 1024 entries on a pipeline of 2 took tens of seconds to drain)
+ *                             cap / throughput stays under the client timeout, using throughput
+ *                             on a lossy link (a lost append drops the leader back to probing).
+ *                             A few times maxEntriesPerAppend * min(maxInflight, 4) is a sane
+ *                             ceiling (the simulator found 1024 entries on a pipeline of 2, and
+ *                             256 on a lossy pipeline of 32, took ten seconds or more to drain)
  * @param maxPendingReads      backpressure: a leader refuses reads while this many await confirmation
  * @param maxProposalBytes     largest command accepted; bigger ones are rejected outright
  */

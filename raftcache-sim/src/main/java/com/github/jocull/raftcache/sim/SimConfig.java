@@ -65,10 +65,11 @@ public record SimConfig(long seed, int nodes, long faultPhaseMs, long healPhaseM
         // too slow for a replacement node to ever catch up under load. Avoid that pairing.
         final int maxInflight = maxEntries == 1 ? pick(r, 2, 16) : pick(r, 1, 2, 16);
         // Backpressure limits from tight (constant rejections) to the production defaults, but no
-        // more uncommitted entries than the replication pipeline drains in a few round trips: the
-        // cap bounds queueing delay only relative to throughput (see RaftConfig).
+        // more uncommitted entries than replication drains in a few round trips: the cap bounds
+        // queueing delay only relative to throughput (see RaftConfig). On a lossy link a lost
+        // append drops the leader back to probing, so the deep pipeline is not counted in full.
         final int maxUncommitted = Math.min(pick(r, 16, 64, RaftConfig.DEFAULT_MAX_UNCOMMITTED_ENTRIES),
-                8 * maxEntries * maxInflight);
+                8 * maxEntries * Math.min(maxInflight, 4));
         final RaftConfig raft = new RaftConfig(electionTicks, heartbeatTicks, maxEntries, maxInflight,
                 preVoteAndCheckQuorum, preVoteAndCheckQuorum, EnumSet.noneOf(TestMutation.class))
                 .withBackpressure(maxUncommitted,
