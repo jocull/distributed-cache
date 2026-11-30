@@ -254,7 +254,7 @@ A review of how hardened Phases 1–3 were found ten weaknesses; the tests could
 
 **Phase 5: Server process, single Raft group** (README phase 4)
 - Config file + env vars; cluster bootstrap and join; admin API and CLI (status, add/remove node, transfer leadership, snapshot, compact); Prometheus metrics (Micrometer); structured logs; OpenTelemetry tracing; health and readiness checks; graceful shutdown.
-- Container image, docker-compose for local clusters, systemd unit.
+- A container image and docker-compose for local clusters. The image must run as any member of a cluster, configured by environment or config file. Kubernetes and systemd packaging wait for D5.
 - From the hardening register: the operator (crash replacement, learner promotion) and `LeaderClock` as shared code with the simulator (H7); Jepsen and an outside review (H10).
 - *Exit:* Testcontainers suite (kill, restart, partition, rolling restart) green; first Jepsen run green.
 
@@ -289,8 +289,9 @@ Deferred, pending D4: write-behind or eviction "to a consistent store" (README g
 | D2 | **Client languages** after Java? | ❓ Open. Driven by your consumers. Suggest one more (Go, Python, TypeScript or .NET) once the client spec is stable. Needed by Phase 9. |
 | D3 | **Value model.** | ✅ Decided 2026-11-30: a single `byte[]` per key with optional metadata, after checking that nothing (partitioning included) depends on the field map. |
 | D4 | **"Expire to a consistent store."** Which store, and is it in scope? | ❓ Open. Suggest deferring until after Phase 8, behind a store interface. |
-| D5 | **Deployment target.** Kubernetes, VMs, or both? | ❓ Open. Determines the Phase 10 packaging. |
+| D5 | **Deployment target.** Kubernetes, VMs, or both? | ⏸ Deferred 2026-11-30 until Phase 10. Phase 5 ships one basic Docker image that runs a whole cluster (docker-compose); no Helm chart, Kubernetes manifests or systemd unit until this is decided. |
 | D6 | **JDK floor.** | ✅ Decided 2026-11-30: Java 17. |
+| D8 | **Where Jepsen runs.** | ✅ Decided 2026-11-30: Docker. Nodes run from the Phase 5 image in containers, with the Jepsen control node as one more container (Jepsen's standard Docker setup), so it runs locally like the rest of the build. |
 | D7 | **Eviction order** under a memory limit. | ✅ Defaulted 2026-11-30 (Phase 3): least recently written, computed from the log so replicas agree with no extra entries. True LRU (least recently read) is possible later by having the leader propose evictions, since reads aren't replicated. Change it if your workloads need LRU. |
 
 ### 6. Working agreement
