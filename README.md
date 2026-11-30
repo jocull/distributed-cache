@@ -56,20 +56,22 @@ The plan to finish the project, with an evaluation of the original code, lives i
 |---|---|
 | `raftcache-core` | The Raft consensus core: a pure, single-threaded state machine with no threads, clocks, I/O or dependencies |
 | `raftcache-cache` | The cache state machine every replica applies: versioned values with metadata, compare-and-set, TTL on a replicated clock that wall-clock jumps can't move, memory-bounded eviction, limits set through the log, client sessions for exactly-once retries, snapshots |
-| `raftcache-proto` | The wire protocols as versioned protobuf schemas (peer and client), with golden byte vectors; rules in [docs/PROTOCOL.md](docs/PROTOCOL.md) |
+| `raftcache-proto` | The wire protocols as versioned protobuf schemas (peer, client, admin, and the conformance driver), with golden byte vectors; rules in [docs/PROTOCOL.md](docs/PROTOCOL.md) |
 | `raftcache-transport` | The gRPC peer transport (mutual TLS, certificates that must name their node, frame limits, drop-on-backpressure, reconnects with jitter), validation of every decoded message, and the client and admin API services |
+| `raftcache-client` | The Java reference client: discovery from seeds, leader routing, retries under sessions so a write applies at most once, timeouts and error kinds, as [docs/CLIENT.md](docs/CLIENT.md) specifies |
 | `raftcache-server` | The server process and the `raftcache` CLI: `CacheNode` (one Raft group and its cache on a single thread), joining through seeds, leaving, restarts as new incarnations, configuration, metrics, health checks, tracing, JSON logs |
 | `raftcache-sim` | A deterministic simulator that runs whole clusters, each node running the real cache, in virtual time with injected faults, and checks safety, linearizability and liveness |
 | `raftcache-it` | Real nodes over real sockets with network faults from Toxiproxy (needs Docker; skipped without it), checking client histories for linearizability |
+| `raftcache-conformance` | The client conformance suite: a real cluster behind fault-injecting proxies, driving any client through a small driver service |
 | `raftcache-fuzz` | Coverage-guided fuzzing (Jazzer) of every decoder that takes outside bytes |
-| `raftcache-bench` | JMH microbenchmarks and the peer transport benchmark (not run by the build) |
+| `raftcache-bench` | JMH microbenchmarks, the peer transport benchmark, and an open-loop load generator on the real client (not run by the build) |
 | `raftcache-containers` | Real clusters of the Docker image under faults and membership changes, with client histories checked for linearizability (`-Pcontainers`) |
 | `raftcache-jepsen` | A Jepsen test in Docker: Knossos-checked registers under partitions, kill -9, pauses, membership changes and clock jumps (`-Pjepsen`) |
 | `docker/` | The Docker image, a three-node compose cluster, and a development CA script |
 
 The original prototype (its Raft, topology and partitioned map) was replaced by these modules; git history keeps it.
 
-Running a cluster, the configuration reference, membership changes, monitoring and known limitations: [docs/OPERATIONS.md](docs/OPERATIONS.md). The wire protocols: [docs/PROTOCOL.md](docs/PROTOCOL.md).
+Running a cluster, the configuration reference, membership changes, monitoring and known limitations: [docs/OPERATIONS.md](docs/OPERATIONS.md). The wire protocols: [docs/PROTOCOL.md](docs/PROTOCOL.md). What a client must do, and the Java client: [docs/CLIENT.md](docs/CLIENT.md).
 
 ```sh
 docker/dev-ca.sh                                       # development certificates
@@ -77,6 +79,17 @@ mvn -q package -DskipTests -pl raftcache-server -am
 docker build -f docker/Dockerfile -t raftcache:dev raftcache-server/target
 docker compose -f docker/compose.yaml up -d            # three nodes: one bootstraps, two join
 docker compose -f docker/compose.yaml exec n1 raftcache members
+```
+
+Using the Java client:
+
+```java
+try (RaftCacheClient cache = RaftCacheClient.builder().seeds("cache-1:7001", "cache-2:7001")
+        .tls(Path.of("ca.pem")).build()) {
+    PutResult r = cache.put("greeting", "hello");                // Written(version)
+    Optional<Entry> e = cache.get("greeting");                   // linearizable
+    cache.compareAndSet("greeting", e.get().version(), "hi".getBytes(UTF_8));
+}
 ```
 
 Building and testing
@@ -128,4 +141,13 @@ mvn -q -pl raftcache-bench dependency:build-classpath -Dmdep.outputFile=bench.cp
 BCP=raftcache-bench/target/classes:$(cat raftcache-bench/bench.cp)
 java -cp $BCP org.openjdk.jmh.Main CacheBenchmark
 java -cp $BCP com.github.jocull.raftcache.bench.TransportBenchmark
+# open-loop load through the real client: against three in-process nodes, or a running cluster
+java -cp $BCP com.github.jocull.raftcache.bench.LoadGenerator --local 3 --rate 5000 --duration 30
+java -cp $BCP com.github.jocull.raftcache.bench.LoadGenerator --seeds h1:7001,h2:7001 --tls ca.pem client.pem client-key.pem
+```
+
+The client conformance suite runs in the plain build against the Java client; to run it against another client's driver (docs/CLIENT.md §10):
+
+```sh
+mvn -pl raftcache-conformance -am verify -Dconformance.driver="python3 my-driver.py"
 ```

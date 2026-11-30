@@ -13,8 +13,9 @@
     <!--
         Benchmarks, not run by the build. JMH microbenchmarks for the cache codec, state machine
         apply, snapshots and the peer codec; TransportBenchmark compares the gRPC peer transport
-        with raw Netty length-prefixed frames. See docs/PLAN.md (Phase 4) for how to run them
-        and the recorded numbers.
+        with raw Netty length-prefixed frames; LoadGenerator drives a cluster through the real
+        client, open loop, with HdrHistogram latencies. See docs/PLAN.md (Phases 4 and 6) for how
+        to run them and the recorded numbers.
     -->
     <artifactId>raftcache-bench</artifactId>
 
@@ -27,6 +28,22 @@
             <groupId>com.github.jocull</groupId>
             <artifactId>raftcache-transport</artifactId>
             <version>${project.version}</version>
+        </dependency>
+        <dependency>
+            <groupId>com.github.jocull</groupId>
+            <artifactId>raftcache-client</artifactId>
+            <version>${project.version}</version>
+        </dependency>
+        <dependency>
+            <!-- LoadGenerator's local mode runs nodes in-process. -->
+            <groupId>com.github.jocull</groupId>
+            <artifactId>raftcache-server</artifactId>
+            <version>${project.version}</version>
+        </dependency>
+        <dependency>
+            <groupId>org.hdrhistogram</groupId>
+            <artifactId>HdrHistogram</artifactId>
+            <version>2.2.2</version>
         </dependency>
         <dependency>
             <groupId>org.openjdk.jmh</groupId>
