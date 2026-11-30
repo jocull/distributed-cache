@@ -11,8 +11,19 @@ a non-leader mid-burst at 0.95D — cluster keeps ACKing, then `restart(K)`s the
 into the cluster and verifies 100% convergence over all three live slots; any bar miss
 funnels through one dump + `AssertionError` so `target/chaos-dump-<scenario>.txt` always
 lands — the forensics path was exercised on a deliberately-failing local run and cleaned
-up), full suite **509 tests / 0 failed / 1 skip**, wall 04:24. Stages 3–4 continue per §9;
-the parallel D-track is still at its first stage.
+up, full suite 509 tests / 0 failed / 1 skip, wall 04:24), **stage 3 LANDED 2026-11-30**
+(commits `b044a33` → `6f6db4d` → `7e38f56`: the seal family — **S3** seals a non-leader at
+0.60/0.70 (quorum intact ⇒ commit continues; the sealed node falls behind and catches up on
+restore); **S4** seals the leader (old leader a quorum-less LEADER zombie at the old term, a
+new leader commits through the whole window — pinned by an in-window canary write — and steps
+down on restore with **no torn value on any key**); **S5** seals two nodes (quorum lost,
+1 of 3) — **zero new write ACKs during the window** (the §8 hard bar, asserted on the
+in-window resolved-writes delta vs the in-flight grace — observed, not inferred), verbs fail
+and are counted (abandons expected, reported, never a bar), cluster re-live on restore, then
+the S1-style byte-exact durability pass over the window boundary; at-most-one-leader-per-term
+holds after every restore — full suite **512 tests / 0 failed / 1 skip** (the skip is
+pre-existing), wall 05:58). Stage 4 continues per §9; the parallel D-track is still at its
+first stage.
 Companion to `REMOTE-CLIENT-D-PROCESS-BOUNDARY.md` (the two share the workload driver).
 
 ## Quick read (TLDR) — what it is, what's live, how to run it
