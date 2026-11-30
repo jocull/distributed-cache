@@ -45,3 +45,43 @@ Development phases
     - Avoids any work to live repartition the data because it's complicated
 6. Partitioned distributed cache with the ability to repartition
     - Complete the above with the ability to finally add and remove shards from the cluster
+
+Where it stands
+=====================
+
+The plan to finish the project, with an evaluation of the original code, lives in
+[docs/PLAN.md](docs/PLAN.md). Its phase numbering supersedes the list above.
+
+| Module | What it is |
+|---|---|
+| `raftcache-core` | The Raft consensus core: a pure, single-threaded state machine with no threads, clocks, I/O or dependencies |
+| `raftcache-sim` | A deterministic simulator that runs whole clusters in virtual time with injected faults, and checks safety, linearizability and liveness |
+| `raftcache-legacy` | The original partitioned map, kept until the cache state machine replaces it |
+
+Building and testing
+=====================
+
+Requires JDK 17 or newer and Maven 3.8+.
+
+```sh
+mvn verify          # build, run all tests, SpotBugs and the whitespace check
+mvn spotless:apply  # fix whitespace problems
+```
+
+The test suite runs a 200-seed simulation sweep. Run larger sweeps with `SimRunner`:
+
+```sh
+mvn -q install -DskipTests
+CP=raftcache-sim/target/classes:raftcache-core/target/classes
+
+# 100,000 seeds across 3-, 5- and 7-node clusters, in parallel
+java -cp $CP com.github.jocull.raftcache.sim.SimRunner --seeds 100000 --nodes 3,5,7
+
+# replay one seed with a full event trace
+java -cp $CP com.github.jocull.raftcache.sim.SimRunner --replay 1234 --trace
+
+# check the simulator still catches a deliberately re-introduced bug
+java -cp $CP com.github.jocull.raftcache.sim.SimRunner --seeds 1000 --mutation COUNT_REJECTED_VOTES
+```
+
+Every run is reproducible from its seed: a failing seed replays identically.

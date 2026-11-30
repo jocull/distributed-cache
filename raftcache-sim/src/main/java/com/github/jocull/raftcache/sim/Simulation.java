@@ -68,6 +68,12 @@ public final class Simulation {
 
     private final ArrayDeque<Replacement> replacements = new ArrayDeque<>();
 
+    /** The first time any node applied each index; ground truth for resolving unknown outcomes. */
+    private record FirstApplied(long term, long timeMs, String result) {
+    }
+
+    private final HashMap<Long, FirstApplied> firstApplied = new HashMap<>();
+
     private final List<String> violations = new ArrayList<>();
     private final ArrayDeque<String> trace = new ArrayDeque<>();
     private long fingerprint = 17;
@@ -159,6 +165,7 @@ public final class Simulation {
             if (op.status == Op.Status.PENDING) {
                 op.status = Op.Status.INFO;
             }
+            resolveFromGroundTruth(op);
         }
         if (violations.isEmpty()) {
             final LinearizabilityChecker.Result lin = LinearizabilityChecker.check(history);
@@ -167,6 +174,33 @@ public final class Simulation {
             }
         }
         return result();
+    }
+
+    /**
+     * A client cannot tell whether a timed-out write took effect, but the simulator can see every
+     * node. If any node applied the write's exact (index, term), it committed: it is OK with its
+     * real result, and it took effect no later than that first application (commit precedes
+     * apply, so this interval still contains the true linearization point). If a different entry
+     * was applied at that index, it definitely failed. Fewer unknown outcomes keep the
+     * linearizability search tractable without weakening it.
+     */
+    private void resolveFromGroundTruth(Op op) {
+        if (op.status != Op.Status.INFO || op.proposedIndex < 0) {
+            return;
+        }
+        final FirstApplied applied = firstApplied.get(op.proposedIndex);
+        if (applied == null) {
+            return; // never committed anywhere we can see: genuinely unknown
+        }
+        if (applied.term() != op.proposedTerm) {
+            op.status = Op.Status.FAIL;
+            return;
+        }
+        op.status = Op.Status.OK;
+        op.completeMs = Math.max(op.invokeMs, applied.timeMs());
+        if (op.type == Op.Type.CAS) {
+            op.casResult = Boolean.parseBoolean(applied.result());
+        }
     }
 
     private void runUntil(long limitMs) {
@@ -296,6 +330,7 @@ public final class Simulation {
         String result = null;
         if (e.payload() instanceof Entry.Command c) {
             result = node.sm.apply(c.data());
+            firstApplied.putIfAbsent(e.index(), new FirstApplied(e.term(), now, result));
         } else if (e.payload() instanceof Entry.ConfigChange cc) {
             trace(node.id() + " applied config @" + e.index() + " " + describe(cc.membership()));
         }
@@ -436,6 +471,8 @@ public final class Simulation {
                         : KvStateMachine.cas(op.key, op.expected, op.value);
                 final Proposal p = target.raft.propose(command);
                 target.pendingWrites.put(p.index(), new SimNode.PendingWrite(op, p.term()));
+                op.proposedIndex = p.index();
+                op.proposedTerm = p.term();
             }
         } catch (NotLeaderException ex) {
             c.target = ex.leaderHint();
@@ -909,6 +946,8 @@ public final class Simulation {
         final Op op = new Op(history.size(), -1, Op.Type.WRITE, key, value, null);
         final Proposal p = n.raft.propose(KvStateMachine.write(key, value));
         n.pendingWrites.put(p.index(), new SimNode.PendingWrite(op, p.term()));
+        op.proposedIndex = p.index();
+        op.proposedTerm = p.term();
         op.invokeMs = now;
         history.add(op);
         drain(n);

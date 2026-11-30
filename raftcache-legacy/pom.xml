@@ -11,9 +11,9 @@
     </parent>
 
     <!--
-        The original single-module code, kept building while the rewrite replaces it.
-        See docs/PLAN.md: the Raft parts are removed when the new core lands (end of Phase 1),
-        and the data parts when the cache state machine lands (Phase 3).
+        What remains of the original code: the partitioned map and its data types. Its Raft
+        implementation was replaced by raftcache-core in Phase 1 (see git history); this module
+        goes away when the cache state machine lands in Phase 3 (docs/PLAN.md).
     -->
     <artifactId>raftcache-legacy</artifactId>
 
@@ -36,13 +36,6 @@
             <groupId>commons-codec</groupId>
             <artifactId>commons-codec</artifactId>
             <version>1.17.1</version>
-        </dependency>
-
-        <dependency>
-            <groupId>io.github.resilience4j</groupId>
-            <artifactId>resilience4j-retry</artifactId>
-            <version>1.7.1</version>
-            <scope>test</scope>
         </dependency>
         <dependency>
             <groupId>org.junit.jupiter</groupId>

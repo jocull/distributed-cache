@@ -1,0 +1,12 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- Every exclusion here needs a reason. -->
+<FindBugsFilter>
+    <!--
+        SimConfig.defaults builds a Random from the seed on purpose and draws every swarm setting
+        from it (through pick); a fresh, seeded generator per run is what makes runs reproducible.
+    -->
+    <Match>
+        <Class name="com.github.jocull.raftcache.sim.SimConfig"/>
+        <Bug pattern="DMI_RANDOM_USED_ONLY_ONCE"/>
+    </Match>
+</FindBugsFilter>

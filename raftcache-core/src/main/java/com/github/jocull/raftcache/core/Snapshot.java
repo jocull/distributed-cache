@@ -12,6 +12,12 @@ public record Snapshot(long index, long term, Membership membership, byte[] data
             throw new IllegalArgumentException("snapshot index and term must be >= 1");
         }
         Objects.requireNonNull(membership);
-        Objects.requireNonNull(data);
+        data = Objects.requireNonNull(data).clone();
+    }
+
+    /** A copy of the snapshot bytes; the snapshot itself is immutable. */
+    @Override
+    public byte[] data() {
+        return data.clone();
     }
 }

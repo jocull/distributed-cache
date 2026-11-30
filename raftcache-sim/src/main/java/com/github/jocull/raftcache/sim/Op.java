@@ -22,6 +22,9 @@ final class Op {
     String readResult;
     /** CAS: whether it swapped. */
     boolean casResult;
+    /** WRITE/CAS: where the proposal landed in the log (-1 if never proposed). */
+    long proposedIndex = -1;
+    long proposedTerm;
 
     Op(int id, int client, Type type, String key, String value, String expected) {
         this.id = id;

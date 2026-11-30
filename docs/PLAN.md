@@ -75,7 +75,7 @@ From the README, stated as checkable properties:
 
 ### 2. Target architecture
 
-Multi-module Maven project targeting **Java 17** (`maven.compiler.release=17`; builds on any newer JDK). Records and sealed types are available; switch pattern matching and virtual threads are not.
+Multi-module Maven project targeting **Java 17** (`maven.compiler.release=17`; builds on any newer JDK). Records and sealed types are available; switch pattern matching and virtual threads are not. Each module is created when its phase starts; `raftcache-core` and `raftcache-sim` exist now. The in-memory `LogStore` lives in the core for now and moves into `raftcache-storage` with the disk implementation.
 
 ```
 raftcache-core        Pure Raft state machine. No threads, I/O or clock. Zero dependencies.
@@ -121,6 +121,7 @@ Each phase ends with exit criteria that are tests, not feelings. Later phases do
 - Set the Java 17 floor with `release=17`; drop the Spring Boot 2.4 parent (end of life, unused by the core); split into modules; add a formatter, Error Prone/SpotBugs, and CI (GitHub Actions).
 - Move the old `lib/raft` and `proto` code out of the build (keep it in git history) once the new core replaces it.
 - *Exit:* clean build on CI under 2 minutes; the module layout above exists.
+- ✅ **Done 2026-11-30.** Parent POM with the Java 17 floor and an enforcer (JDK, Maven, dependency convergence); Spring Boot and Mockito removed (Mockito 5.14 can't run on JDK 25); CI on JDK 17 and 25. New modules compile with `-Xlint:all -Werror`, run SpotBugs 4.10 (effort max, threshold medium, zero findings; one documented exclusion in `spotbugs-exclude.xml`), and a Spotless whitespace check, plus `.editorconfig`. Error Prone was not added; SpotBugs covers that role. The formatter checks whitespace only, so it never rewrites the code wholesale. The old Raft, topology and `proto` code was removed once the new core passed (git history keeps it); `raftcache-legacy` now holds only the partitioned map. A full `mvn clean verify` takes about 9 s locally. CI timing hasn't been observed yet because nothing is pushed.
 
 **Phase 1: Deterministic Raft core + simulator** (README phase 1, done properly)
 - Core: elections with pre-vote and check-quorum; log replication tracking each follower's next index and match index, with a fast way to back up after a rejected append; the current-term commit rule; a storage interface (in-memory implementation now, disk later); snapshot install; ReadIndex reads; leadership transfer; single-server membership changes with non-voting learners (thesis §4).
@@ -128,6 +129,14 @@ Each phase ends with exit criteria that are tests, not feelings. Later phases do
 - Simulator with all the fault types in §3, the invariant checkers, a linearizability checker, and seed replay.
 - Port the existing `RaftNodeTest` scenarios to the simulator.
 - *Exit:* 100,000 seeds across 3/5/7-node clusters with all fault types and no invariant violations; every reintroduced bug (defects 1–3 and others) caught; core under ~2,000 lines.
+- ✅ **Done 2026-11-30.** Results:
+  - **100,000 seeds, 0 failures** (seeds 1–100,000, 3/5/7 nodes, every fault type, 201.6 million successful client operations, 106 s on 16 threads). Each seed also chooses its own Raft and network tuning (swarm testing).
+  - **Core: 1,648 lines**, 24 unit tests. Safe restart without disk works as designed: crashed nodes are replaced by new incarnations (learner, then promote), exercised in every sweep.
+  - **Reintroduced bugs** (`TestMutation`): 6 of 8 are caught by random seeds (`SimulationTest`). Figure 8 (`COMMIT_PRIOR_TERM_ENTRIES`, defect 3) needs a precise four-step interleaving, so a scripted simulator scenario catches it (`ScenarioTest`). `FOLLOWER_COMMIT_BEYOND_VERIFIED` cannot be triggered through this leader's replication logic; the core unit test `followerCommitIsBoundedByWhatTheMessageVerified` guards it directly. `STALE_READS` is caught only rarely by random seeds (about 0.4% of them), since check-quorum leases mostly mask it.
+  - **The simulator found three real liveness bugs in the new core**, all with pre-vote off, all fixed by following Raft's Figure 2 more closely: a rejected higher-term vote request reset the election timer; stale vote requests and stale appends went unanswered, so lagging nodes never learned the current term.
+  - **Liveness is asserted only with pre-vote and check-quorum on** (the production configuration). Without them, Raft's liveness is only probabilistic: a voter with a stale log or configuration can stall elections for a long time. Those runs are still checked for safety and linearizability.
+  - Unknown client outcomes are resolved from the simulator's view of every node before the linearizability check. This keeps the check tractable without weakening it. A history too concurrent to search is reported as a failure, never a pass.
+  - The original `RaftNodeTest` scenarios are ported into `ScenarioTest`.
 
 **Phase 2: Durable storage (deferred per D1; scheduled after Phase 6)**
 - Segmented WAL with CRC per record, persisted term/vote, snapshot files, recovery that truncates torn tails, configurable fsync policy, group commit.
@@ -199,4 +208,6 @@ Deferred, pending D4: write-behind or eviction "to a consistent store" (README g
 | Phase | State |
 |---|---|
 | Evaluation | Done (this document) |
-| 0–10 | Not started. D0, D1, D3 and D6 are decided; D2, D4 and D5 aren't needed until Phase 9 or later. |
+| 0 Foundation | ✅ Done 2026-11-30 |
+| 1 Raft core + simulator | ✅ Done 2026-11-30 (100,000 seeds, 0 failures) |
+| 2–10 | Not started. Next up is Phase 3, the cache state machine (Phase 2, disk, is deferred per D1). D2, D4 and D5 aren't needed until Phase 9 or later. |

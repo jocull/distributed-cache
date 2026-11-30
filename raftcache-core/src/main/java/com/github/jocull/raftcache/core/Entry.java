@@ -17,10 +17,22 @@ public record Entry(long index, long term, Payload payload) {
     public sealed interface Payload {
     }
 
-    /** An opaque application command. The array must not be modified after proposing. */
+    /**
+     * An opaque application command. The bytes are copied in and out, so no caller can change
+     * an entry after it has been proposed or replicated (which would make logs diverge).
+     */
     public record Command(byte[] data) implements Payload {
         public Command {
-            Objects.requireNonNull(data);
+            data = Objects.requireNonNull(data).clone();
+        }
+
+        @Override
+        public byte[] data() {
+            return data.clone();
+        }
+
+        public int size() {
+            return data.length;
         }
     }
 
