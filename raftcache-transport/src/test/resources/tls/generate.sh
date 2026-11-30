@@ -15,6 +15,6 @@ mkleaf() {
 }
 mkca ca "raftcache test cluster CA"
 mkca rogue-ca "some other CA"
-for n in n1 n2 n3 client; do mkleaf "$n" ca; done
+for n in n1 n2 n3 n4 n5 client; do mkleaf "$n" ca; done
 mkleaf rogue rogue-ca
 rm -f ./*.srl ca-key.pem rogue-ca-key.pem
