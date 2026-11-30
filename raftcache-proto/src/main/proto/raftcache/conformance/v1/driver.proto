@@ -1,0 +1,96 @@
+// The conformance driver (docs/CLIENT.md §10). A client library takes part in the conformance
+// suite by wrapping itself in a small gRPC server that implements Driver: the suite opens
+// client instances through it, runs operations, and checks the outcomes. Operations may be
+// called concurrently, on one client instance or several.
+syntax = "proto3";
+
+package raftcache.conformance.v1;
+
+import "raftcache/client/v1/client.proto";
+
+option java_multiple_files = true;
+option java_package = "com.github.jocull.raftcache.proto.conformance.v1";
+option java_outer_classname = "DriverProto";
+
+service Driver {
+  // Creates a client instance with these settings (docs/CLIENT.md §2), plaintext.
+  rpc Open(OpenRequest) returns (OpenResponse);
+  rpc Close(CloseRequest) returns (CloseResponse);
+  rpc Get(GetCall) returns (Outcome);
+  rpc Put(PutCall) returns (Outcome);
+  rpc Delete(DeleteCall) returns (Outcome);
+}
+
+message OpenRequest {
+  repeated string seeds = 1;
+  // 0 means the client's default for each.
+  uint64 attempt_timeout_ms = 2;
+  uint64 request_timeout_ms = 3;
+  uint32 max_sessions = 4;
+}
+
+message OpenResponse {
+  string client_id = 1;
+}
+
+message CloseRequest {
+  string client_id = 1;
+}
+
+message CloseResponse {
+}
+
+message GetCall {
+  string client_id = 1;
+  string key = 2;
+}
+
+message PutCall {
+  string client_id = 1;
+  string key = 2;
+  bytes value = 3;
+  map<string, string> metadata = 4;
+  uint64 ttl_ms = 5;
+  optional uint64 if_version = 6;
+}
+
+message DeleteCall {
+  string client_id = 1;
+  string key = 2;
+  optional uint64 if_version = 3;
+}
+
+// What the client returned to the application: exactly one of these.
+message Outcome {
+  oneof outcome {
+    Found found = 1;
+    NotFound not_found = 2;
+    raftcache.client.v1.Written written = 3;
+    raftcache.client.v1.Deleted deleted = 4;
+    raftcache.client.v1.ConditionFailed condition_failed = 5;
+    raftcache.client.v1.TooLarge too_large = 6;
+    Error error = 7;
+  }
+}
+
+message Found {
+  bytes value = 1;
+  map<string, string> metadata = 2;
+  uint64 version = 3;
+}
+
+message NotFound {
+}
+
+message Error {
+  // The error kinds of docs/CLIENT.md §8.
+  enum Kind {
+    KIND_UNSPECIFIED = 0;
+    INVALID_REQUEST = 1;
+    UNAVAILABLE = 2;
+    OUTCOME_UNKNOWN = 3;
+    CLOSED = 4;
+  }
+  Kind kind = 1;
+  string message = 2;
+}

@@ -14,9 +14,11 @@
         <module>raftcache-cache</module>
         <module>raftcache-proto</module>
         <module>raftcache-transport</module>
+        <module>raftcache-client</module>
         <module>raftcache-server</module>
         <module>raftcache-sim</module>
         <module>raftcache-it</module>
+        <module>raftcache-conformance</module>
         <module>raftcache-fuzz</module>
         <module>raftcache-bench</module>
     </modules>
