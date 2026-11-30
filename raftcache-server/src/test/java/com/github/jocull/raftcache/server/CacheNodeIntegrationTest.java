@@ -1,5 +1,7 @@
 package com.github.jocull.raftcache.server;
 
+import com.github.jocull.raftcache.cache.CacheCommand;
+import com.github.jocull.raftcache.cache.CacheResult;
 import com.github.jocull.raftcache.core.RaftConfig;
 import com.github.jocull.raftcache.proto.client.v1.CacheGrpc;
 import com.github.jocull.raftcache.proto.client.v1.DeleteRequest;
@@ -11,6 +13,7 @@ import com.github.jocull.raftcache.proto.client.v1.PutResponse;
 import com.github.jocull.raftcache.proto.client.v1.RegisterSessionRequest;
 import com.github.jocull.raftcache.proto.client.v1.WriteSession;
 import com.github.jocull.raftcache.transport.CacheGrpcService;
+import com.github.jocull.raftcache.transport.CacheUnavailableException;
 import com.google.protobuf.ByteString;
 import io.grpc.Status;
 import io.grpc.StatusRuntimeException;
@@ -19,6 +22,9 @@ import org.junit.jupiter.api.Test;
 
 import java.nio.charset.StandardCharsets;
 import java.util.Set;
+import java.util.TreeMap;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.ExecutionException;
 import java.util.concurrent.TimeUnit;
 
 import static org.junit.jupiter.api.Assertions.assertArrayEquals;
@@ -165,6 +171,25 @@ class CacheNodeIntegrationTest {
         assertTrue(Set.of(Status.Code.DEADLINE_EXCEEDED, Status.Code.UNAVAILABLE).contains(e.getStatus().getCode()),
                 e.getStatus().toString());
         assertTrue(tookMs < 2_000, "took " + tookMs + " ms");
+    }
+
+    @Test
+    void aWriteProposedWhenItsNodeStopsHasAnUnknownOutcome() throws Exception {
+        cluster = new LocalCluster(3, c -> c).start();
+        final CacheNode leader = cluster.awaitLeader();
+        cluster.nodes.keySet().stream().filter(id -> !id.equals(leader.id())).toList().forEach(cluster::stop);
+        // Proposed but not committed: the next leader may still commit it, so this is not "retry freely".
+        final CompletableFuture<CacheResult> write = leader.write(
+                new CacheCommand.Put(0, 0, "k", new byte[] {1}, new TreeMap<>(), 0, CacheCommand.ANY_VERSION));
+        Thread.sleep(100);
+        assertFalse(write.isDone());
+        leader.close();
+        final ExecutionException e = assertThrows(ExecutionException.class, () -> write.get(5, TimeUnit.SECONDS));
+        assertEquals(CacheUnavailableException.Code.OUTCOME_UNKNOWN, ((CacheUnavailableException) e.getCause()).code());
+        // A request that arrives after the stop was never proposed.
+        final ExecutionException after = assertThrows(ExecutionException.class,
+                () -> leader.read("k").get(5, TimeUnit.SECONDS));
+        assertEquals(CacheUnavailableException.Code.SHUTTING_DOWN, ((CacheUnavailableException) after.getCause()).code());
     }
 
     @Test

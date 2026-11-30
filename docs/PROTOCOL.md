@@ -70,13 +70,13 @@ Outcomes the application handles are fields of the response: `ConditionFailed`, 
 | Status | `ErrorDetail.code` | Meaning | Client action |
 |---|---|---|---|
 | `FAILED_PRECONDITION` | `NOT_LEADER` | This node is not the leader; `leader_id` and `leader_address` name it when known | Retry at the leader |
-| `UNAVAILABLE` | `NO_LEADER`, `SHUTTING_DOWN` | No leader right now, or this node is stopping | Retry with backoff, possibly elsewhere |
-| `UNAVAILABLE` | `OUTCOME_UNKNOWN` | The write was proposed, but this node lost track of whether it applied: a new leader overwrote its log entry, or a snapshot covered it | Retry with the **same** session and sequence number |
+| `UNAVAILABLE` | `NO_LEADER`, `SHUTTING_DOWN` | No leader right now, or this node is stopping. The request was not applied: it was never proposed, or its entry lost to another leader's | Retry with backoff, possibly elsewhere |
+| `UNAVAILABLE` | `OUTCOME_UNKNOWN` | The write was proposed, but this node lost track of whether it applied: a snapshot covered its entry, or the node stopped first | Retry with the **same** session and sequence number |
 | `RESOURCE_EXHAUSTED` | `OVERLOADED` | Backpressure: too many uncommitted writes or pending reads | Retry with backoff |
 | `INVALID_ARGUMENT` | `INVALID_REQUEST` | The request can never succeed (bad key, oversized value, bad session numbers) | Don't retry |
 | `DEADLINE_EXCEEDED` | none | The deadline passed; a write may or may not have applied | Retry with the **same** session and sequence number |
 
-A write whose outcome is unknown is safe to retry only with its session and sequence number: the cache then applies it at most once and returns the original result. Without a session, a retried write may apply twice.
+A write whose outcome is unknown is safe to retry only with its session and sequence number: the cache then applies it at most once and returns the original result. Without a session, a retried write may apply twice. How clients route, retry and report outcomes is specified in [CLIENT.md](CLIENT.md).
 
 ## Peer streams
 

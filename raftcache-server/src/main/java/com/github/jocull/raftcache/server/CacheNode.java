@@ -1187,7 +1187,11 @@ public final class CacheNode implements CacheBackend, AdminBackend, AutoCloseabl
         }
         stopped = true;
         final CacheUnavailableException e = shuttingDown();
-        pendingWrites.values().forEach(pw -> pw.future().completeExceptionally(e));
+        // A proposed write may still commit through the next leader: its outcome is unknown,
+        // and a client must retry it with the same session and sequence (docs/CLIENT.md).
+        final CacheUnavailableException unknown = new CacheUnavailableException(Code.OUTCOME_UNKNOWN,
+                "the node stopped before the write's outcome was seen");
+        pendingWrites.values().forEach(pw -> pw.future().completeExceptionally(unknown));
         pendingWrites.clear();
         pendingReads.values().forEach(pr -> pr.future().completeExceptionally(e));
         pendingReads.clear();
