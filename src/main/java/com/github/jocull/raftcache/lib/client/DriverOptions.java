@@ -100,17 +100,22 @@ public final class DriverOptions {
      * Parses {@code --flag value} (or {@code --flag=value}) pairs on top of
      * {@link #defaults()}. {@code --duration} is required.
      *
-     * @throws IllegalArgumentException on an unknown flag, a malformed value, or a missing
-     *         {@code --duration}
+     * @throws IllegalArgumentException on an unknown flag, a malformed value, a missing
+     *         {@code --duration}, or a given value the constructor rejects (e.g.
+     *         {@code --rate 0}) — an explicit value is never silently replaced by a default
      */
     public static DriverOptions fromFlags(String... args) {
+        // Presence, not value, marks "unspecified": the sentinels are the nulls, so an
+        // explicit 0 for --rate/--keyspace/--threads/--attempts (or any seed, including
+        // Long.MIN_VALUE) is honored as typed and validated by the constructor instead
+        // of being silently replaced by the default.
         Duration duration = null;
-        int rate = 0;
-        int keySpace = 0;
-        int threads = 0;
-        int attempts = 0;
-        int burst = 0;
-        long seed = Long.MIN_VALUE;
+        Integer rate = null;
+        Integer keySpace = null;
+        Integer threads = null;
+        Integer attempts = null;
+        Integer burst = null;
+        Long seed = null;
         int[] mix = null;
         Duration timeout = null;
 
@@ -146,16 +151,16 @@ public final class DriverOptions {
         final DriverOptions d = defaults();
         return new DriverOptions(
                 duration,
-                rate == 0 ? d.rate() : rate,
+                rate == null ? d.rate() : rate,
                 mix == null ? d.mixPut() : mix[0],
                 mix == null ? d.mixGet() : mix[1],
                 mix == null ? d.mixDelete() : mix[2],
                 mix == null ? d.mixExpire() : mix[3],
-                seed == Long.MIN_VALUE ? d.seed() : seed,
-                keySpace == 0 ? d.keySpace() : keySpace,
-                threads == 0 ? d.threads() : threads,
-                attempts == 0 ? d.maxAttempts() : attempts,
-                burst,
+                seed == null ? d.seed() : seed,
+                keySpace == null ? d.keySpace() : keySpace,
+                threads == null ? d.threads() : threads,
+                attempts == null ? d.maxAttempts() : attempts,
+                burst == null ? d.burstPercent() : burst,
                 timeout == null ? d.requestTimeout() : timeout);
     }
 

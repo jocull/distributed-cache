@@ -3,7 +3,7 @@
 Status: **✅ SIGNED OFF (2026-11-29) — stage 1 LANDED 2026-11-29** (commits `0dc44ba` →
 `ec2f68d` → `b2f120f`: S0 green as specced; the shared driver additionally got its
 retryability fix + the regression test that pinned it — see the quick read below), full
-suite **503 tests / 0 failed / 1 skip**, wall 03:23. Stages 2–4 continue per §9; the
+suite **507 tests / 0 failed / 1 skip**, wall 03:25. Stages 2–4 continue per §9; the
 parallel D-track is still at its first stage.
 Companion to `REMOTE-CLIENT-D-PROCESS-BOUNDARY.md` (the two share the workload driver).
 
@@ -38,6 +38,14 @@ typed at the *terminal* frame under the client's unchecked `IllegalStateExceptio
 (`RemoteCacheClient#unwrap`), and the old single-frame `isRetryable` saw the wrapper and
 abandoned that write on attempt 1 with zero retries. The driver now walks the whole cause
 chain (cycle-safe).
+
+The same stage-1 audit caught and pinned one more defect in the shared driver:
+`DriverOptions.fromFlags` marked "unspecified" by *value* (`0` for `--rate`/`--keyspace`/
+`--threads`/`--attempts`, `Long.MIN_VALUE` for `--seed`), so an explicitly typed `0` — or a
+`Long.MIN_VALUE` seed, which is a perfectly valid seed — was silently replaced by the default
+instead of rejected or honored; the parser now marks *presence* instead of value (the
+constructor's own validation surfaces on the bad values), and `DriverOptionsTest` pins the
+flag grammar (red before, green after).
 
 **S1–S6** (leader kill, non-leader kill under burst, seals incl. the split-brain headline,
 quorum-loss, churn soak) are specced in §6 and land in stages 2–4. **S7** (slow leader) is
