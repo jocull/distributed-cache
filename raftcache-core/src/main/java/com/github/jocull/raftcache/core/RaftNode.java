@@ -332,7 +332,8 @@ public final class RaftNode {
     /**
      * Records that the application has a snapshot of its state through {@code index} (which it
      * must already have applied) and discards the log up to there. Hosts should stay at or
-     * below {@link #compactionFloor()}.
+     * below {@link #compactionFloor()}. The node keeps {@code data} itself, without copying:
+     * don't modify it afterwards.
      */
     public void compact(long index, byte[] data) {
         if (index <= log.snapshotIndex()) {

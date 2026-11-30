@@ -367,37 +367,95 @@ public final class CacheStateMachine {
 
     /** The complete state; restoring it on any replica reproduces this one exactly. */
     public byte[] snapshot() {
-        final ByteArrayOutputStream bytes = new ByteArrayOutputStream();
-        try (DataOutputStream out = new DataOutputStream(bytes)) {
-            out.writeByte(SNAPSHOT_FORMAT);
-            out.writeLong(appliedIndex);
-            out.writeLong(clockMs);
-            out.writeBoolean(clockStarted);
-            CacheCodec.writeLimits(out, has(CacheMutation.SNAPSHOT_OMITS_LIMITS) ? CacheLimits.DEFAULTS : limits);
-            out.writeInt(items.size());
-            for (var e : items.entrySet()) {
-                final Item item = e.getValue();
-                CacheCodec.writeString(out, e.getKey());
-                CacheCodec.writeBytes(out, item.value);
-                CacheCodec.writeMetadata(out, item.metadata);
-                out.writeLong(item.version);
-                out.writeLong(item.expiresAtMs);
+        return freeze().write();
+    }
+
+    /**
+     * The state as of now, frozen so that {@link Frozen#write()} can serialize it on another
+     * thread while this replica keeps applying. Costs one reference copy per key and session,
+     * not a copy of the values: entries are immutable, and sessions (which change in place)
+     * are copied.
+     */
+    public Frozen freeze() {
+        final List<FrozenSession> frozenSessions = new ArrayList<>(sessions.size());
+        if (!has(CacheMutation.SNAPSHOT_OMITS_SESSIONS)) {
+            for (Session s : sessions.values()) {
+                frozenSessions.add(new FrozenSession(s.id, s.lastSeq, s.lastActiveMs, s.lastResult));
             }
-            final boolean omitSessions = has(CacheMutation.SNAPSHOT_OMITS_SESSIONS);
-            out.writeInt(omitSessions ? 0 : sessions.size());
-            for (Session s : omitSessions ? List.<Session>of() : sessions.values()) {
-                out.writeLong(s.id);
-                out.writeLong(s.lastSeq);
-                out.writeLong(s.lastActiveMs);
-                out.writeBoolean(s.lastResult != null);
-                if (s.lastResult != null) {
-                    CacheCodec.writeResult(out, s.lastResult);
-                }
-            }
-        } catch (IOException e) {
-            throw new UncheckedIOException(e);
         }
-        return bytes.toByteArray();
+        // Keys and values, not the map's entries: TreeMap entries change when the map does.
+        final String[] keys = new String[items.size()];
+        final Item[] values = new Item[items.size()];
+        int i = 0;
+        for (var e : items.entrySet()) {
+            keys[i] = e.getKey();
+            values[i++] = e.getValue();
+        }
+        return new Frozen(appliedIndex, clockMs, clockStarted,
+                has(CacheMutation.SNAPSHOT_OMITS_LIMITS) ? CacheLimits.DEFAULTS : limits, keys, values, frozenSessions);
+    }
+
+    private record FrozenSession(long id, long lastSeq, long lastActiveMs, CacheResult lastResult) {
+    }
+
+    /** A replica's state at one applied index; serializes to what {@link #snapshot()} returned then. */
+    public static final class Frozen {
+        private final long appliedIndex;
+        private final long clockMs;
+        private final boolean clockStarted;
+        private final CacheLimits limits;
+        private final String[] keys;
+        private final Item[] items;
+        private final List<FrozenSession> sessions;
+
+        private Frozen(long appliedIndex, long clockMs, boolean clockStarted, CacheLimits limits, String[] keys,
+                       Item[] items, List<FrozenSession> sessions) {
+            this.appliedIndex = appliedIndex;
+            this.clockMs = clockMs;
+            this.clockStarted = clockStarted;
+            this.limits = limits;
+            this.keys = keys;
+            this.items = items;
+            this.sessions = sessions;
+        }
+
+        public long appliedIndex() {
+            return appliedIndex;
+        }
+
+        /** The snapshot bytes. Safe on any thread, any number of times. */
+        public byte[] write() {
+            final ByteArrayOutputStream bytes = new ByteArrayOutputStream();
+            try (DataOutputStream out = new DataOutputStream(bytes)) {
+                out.writeByte(SNAPSHOT_FORMAT);
+                out.writeLong(appliedIndex);
+                out.writeLong(clockMs);
+                out.writeBoolean(clockStarted);
+                CacheCodec.writeLimits(out, limits);
+                out.writeInt(items.length);
+                for (int i = 0; i < items.length; i++) {
+                    final Item item = items[i];
+                    CacheCodec.writeString(out, keys[i]);
+                    CacheCodec.writeBytes(out, item.value);
+                    CacheCodec.writeMetadata(out, item.metadata);
+                    out.writeLong(item.version);
+                    out.writeLong(item.expiresAtMs);
+                }
+                out.writeInt(sessions.size());
+                for (FrozenSession s : sessions) {
+                    out.writeLong(s.id());
+                    out.writeLong(s.lastSeq());
+                    out.writeLong(s.lastActiveMs());
+                    out.writeBoolean(s.lastResult() != null);
+                    if (s.lastResult() != null) {
+                        CacheCodec.writeResult(out, s.lastResult());
+                    }
+                }
+            } catch (IOException e) {
+                throw new UncheckedIOException(e);
+            }
+            return bytes.toByteArray();
+        }
     }
 
     /**

@@ -165,6 +165,5 @@ Port `listen.http-port` serves:
 - **In memory only** (D1): losing a majority of voters at once loses the data. Disk persistence is Phase 2.
 - **No automatic replacement of failed nodes** (D10).
 - **One outstanding request per client session** (H9): a session's requests must be sequential. Clients get concurrency from a pool of sessions ([CLIENT.md](CLIENT.md) §6; the Java client holds up to 32 by default), so size `cache.max-sessions` for clients × their pool size: past the cap, the least recently used sessions expire, and their clients must register new ones.
-- **Compaction pauses the leader** (H6): each snapshot copies the state on the node's thread, about 30–80 ms per 100 MB. Raise `compaction.every` to make them rarer on large caches. Off-thread snapshots come with Phase 2.
 - **No deployment manifests** beyond the Docker image and compose file (D5, deferred to Phase 10).
 - **A leave is bounded only by its timeout**: a second SIGTERM does not cut it short; use SIGKILL (Docker sends it after the stop grace period).

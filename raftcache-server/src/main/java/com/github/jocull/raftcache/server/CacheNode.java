@@ -76,6 +76,7 @@ import java.util.Set;
 import java.util.TreeMap;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.ScheduledExecutorService;
@@ -246,6 +247,9 @@ public final class CacheNode implements CacheBackend, AdminBackend, AutoCloseabl
     private final Counter evicted;
     private final Counter expired;
     private final Counter compactions;
+    /** Serializes compaction snapshots off the node's thread (frozen there, written here). */
+    private final ExecutorService snapshotWriter;
+    private boolean compacting; // node thread only
     /** Leader only: how far each member's log is behind the commit index. */
     private final Map<String, Long> followerLag = new ConcurrentHashMap<>();
     private final Map<String, Gauge> lagGauges = new ConcurrentHashMap<>();
@@ -305,6 +309,11 @@ public final class CacheNode implements CacheBackend, AdminBackend, AutoCloseabl
         this.leaderClock = new LeaderClock(config.cacheMutations());
         this.loop = Executors.newSingleThreadScheduledExecutor(r -> {
             final Thread t = new Thread(r, "raftcache-node-" + config.nodeId());
+            t.setDaemon(true);
+            return t;
+        });
+        this.snapshotWriter = Executors.newSingleThreadExecutor(r -> {
+            final Thread t = new Thread(r, "raftcache-snapshot-" + config.nodeId());
             t.setDaemon(true);
             return t;
         });
@@ -1082,13 +1091,56 @@ public final class CacheNode implements CacheBackend, AdminBackend, AutoCloseabl
         }
     }
 
+    /**
+     * Compacts the log when it has grown enough. The state is frozen here (a reference copy per
+     * key), serialized on the snapshot thread, and the log compacted back here once the bytes
+     * exist; meanwhile the node keeps applying (H6: serializing on this thread stalled it).
+     */
     private void maybeCompact() {
+        if (compacting) {
+            return;
+        }
         final long applied = raft.commitIndex();
         final long floor = raft.compactionFloor();
         if (applied - raft.snapshotIndex() >= config.compactEvery()
                 && (applied <= floor || applied - floor > config.retainLimit())) {
-            raft.compact(applied, sm.snapshot());
+            final CacheStateMachine.Frozen frozen = sm.freeze();
+            compacting = true;
+            try {
+                snapshotWriter.execute(() -> {
+                    byte[] data = null;
+                    try {
+                        data = frozen.write();
+                    } catch (RuntimeException e) {
+                        log.error("{} could not write a snapshot", config.nodeId(), e);
+                    }
+                    final byte[] written = data;
+                    onLoopQuietly(() -> finishCompaction(applied, written));
+                });
+            } catch (RejectedExecutionException e) {
+                compacting = false; // stopping
+            }
+        }
+    }
+
+    private void finishCompaction(long index, byte[] data) {
+        compacting = false;
+        // A snapshot installed meanwhile may already cover the index.
+        if (!stopped && data != null && index > raft.snapshotIndex()) {
+            raft.compact(index, data);
             compactions.increment();
+        }
+    }
+
+    private void onLoopQuietly(Runnable task) {
+        try {
+            loop.execute(() -> {
+                if (!stopped) {
+                    guarded(task);
+                }
+            });
+        } catch (RejectedExecutionException ignored) {
+            // shut down
         }
     }
 
@@ -1219,6 +1271,7 @@ public final class CacheNode implements CacheBackend, AdminBackend, AutoCloseabl
         }
         clientServer.shutdownNow();
         transport.close();
+        snapshotWriter.shutdownNow();
         loop.shutdownNow();
         try {
             clientServer.awaitTermination(5, TimeUnit.SECONDS);

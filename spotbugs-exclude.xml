@@ -21,4 +21,13 @@
         </Or>
         <Bug pattern="EI_EXPOSE_REP2"/>
     </Match>
+    <!--
+        A Snapshot takes ownership of its (possibly huge) data array instead of copying it: the
+        copy stalled the node's thread for tens of milliseconds per compaction (H6). Its callers
+        build a fresh array for it; readers still get copies.
+    -->
+    <Match>
+        <Class name="com.github.jocull.raftcache.core.Snapshot"/>
+        <Bug pattern="EI_EXPOSE_REP2"/>
+    </Match>
 </FindBugsFilter>

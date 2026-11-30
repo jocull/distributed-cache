@@ -262,6 +262,32 @@ class CacheStateMachineTest {
     }
 
     @Test
+    void aFrozenStateIsUnmovedByLaterWrites() {
+        final Replica r = replica();
+        final long session = r.register();
+        for (int i = 0; i < 200; i++) {
+            r.run(put("k" + i, "v" + i));
+        }
+        r.run(new CacheCommand.Put(session, 1, "s", b("x")));
+        final byte[] expected = r.sm.snapshot();
+        final CacheStateMachine.Frozen frozen = r.sm.freeze();
+        assertEquals(r.index, frozen.appliedIndex());
+        // Overwrite, delete (TreeMap deletion moves entries between nodes), add, advance the session.
+        for (int i = 0; i < 200; i += 2) {
+            r.run(put("k" + i, "changed"));
+            r.run(new CacheCommand.Delete(0, 0, "k" + (i + 1), CacheCommand.ANY_VERSION));
+        }
+        r.run(put("new", "n"));
+        r.run(new CacheCommand.Put(session, 2, "s", b("y")));
+        r.run(new CacheCommand.SetLimits(new CacheLimits(10_000_000, 5_000, 9, 999)));
+        assertArrayEquals(expected, frozen.write(), "the frozen state serializes as it was");
+        assertFalse(java.util.Arrays.equals(expected, r.sm.snapshot()));
+        final CacheStateMachine restored = new CacheStateMachine();
+        restored.restore(frozen.write());
+        assertEquals("v0", new String(restored.get("k0").orElseThrow().value(), StandardCharsets.UTF_8));
+    }
+
+    @Test
     void limitsTravelInSnapshots() {
         final Replica r = replica();
         final CacheLimits custom = new CacheLimits(10_000, 1_234, 7, 999);

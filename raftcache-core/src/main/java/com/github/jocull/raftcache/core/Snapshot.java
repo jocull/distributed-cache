@@ -7,6 +7,10 @@ import java.util.zip.CRC32C;
 /**
  * The application state as of {@code index} (inclusive), together with the configuration in
  * effect at that point. {@code data} is opaque to Raft.
+ *
+ * <p>The snapshot takes ownership of {@code data} rather than copying it: a snapshot can be
+ * hundreds of megabytes, and copying it on the node's thread stalled the node (H6). Whoever
+ * builds one must not modify the array afterwards. Readers still get copies.
  */
 public record Snapshot(long index, long term, Membership membership, byte[] data) {
     public Snapshot {
@@ -14,7 +18,7 @@ public record Snapshot(long index, long term, Membership membership, byte[] data
             throw new IllegalArgumentException("snapshot index and term must be >= 1");
         }
         Objects.requireNonNull(membership);
-        data = Objects.requireNonNull(data).clone();
+        Objects.requireNonNull(data);
     }
 
     /** A copy of the snapshot bytes; the snapshot itself is immutable. */
