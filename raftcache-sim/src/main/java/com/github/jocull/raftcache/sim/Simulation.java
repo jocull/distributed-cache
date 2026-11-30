@@ -123,6 +123,7 @@ public final class Simulation {
     private long retriesDeduplicated;
     private long sessionsExpired;
     private long snapshotsRestored;
+    private long chunkedSnapshots;
     private long overloadRejections;
     private long staleLeaderReads;
     private long clockJumps;
@@ -415,6 +416,9 @@ public final class Simulation {
                 node.appliedIndex = r.snapshotToRestore().index();
                 trace(node.id() + " restored snapshot @" + node.appliedIndex);
                 snapshotsRestored++;
+                if (r.snapshotToRestore().size() > cfg.raft().maxSnapshotChunkBytes()) {
+                    chunkedSnapshots++;
+                }
                 // Writes waiting on entries the snapshot covers: their results were never seen here.
                 for (var it = node.pendingWrites.entrySet().iterator(); it.hasNext(); ) {
                     final var pw = it.next();
@@ -457,7 +461,12 @@ public final class Simulation {
             for (Message m : r.messages()) {
                 send(m);
             }
-            if (node.appliedIndex - node.raft.snapshotIndex() >= cfg.compactEvery()) {
+            // Compaction policy: every compactEvery entries, but keep the entries a live follower
+            // still needs (RaftNode.compactionFloor) unless that means retaining too many.
+            final long retainLimit = Math.max(200, 4L * cfg.compactEvery());
+            final long floor = node.raft.compactionFloor();
+            if (node.appliedIndex - node.raft.snapshotIndex() >= cfg.compactEvery()
+                    && (node.appliedIndex <= floor || node.appliedIndex - floor > retainLimit)) {
                 node.raft.compact(node.appliedIndex, node.sm.snapshot());
             }
         }
@@ -1301,7 +1310,7 @@ public final class Simulation {
         return new SimResult(cfg, violations, ok, failed, unknown, invariants.leaders().size(), maxTerm,
                 messagesSent, messagesDropped, faultsInjected, nodesReplaced,
                 new SimResult.CacheStats(evicted, expired, retriesDeduplicated, sessionsExpired, snapshotsRestored,
-                        overloadRejections, staleLeaderReads, clockJumps, limitChanges),
+                        overloadRejections, staleLeaderReads, clockJumps, limitChanges, chunkedSnapshots),
                 fp, new ArrayList<>(trace));
     }
 

@@ -25,4 +25,6 @@ public enum TestMutation {
     SKIP_PREV_LOG_CHECK,
     /** Leaders answer reads without confirming they are still leader. */
     STALE_READS,
+    /** Followers append snapshot chunks in arrival order, ignoring offsets and the checksum. */
+    SNAPSHOT_CHUNKS_IGNORE_OFFSETS,
 }

@@ -60,7 +60,12 @@ public record SimConfig(long seed, int nodes, long faultPhaseMs, long healPhaseM
         final int electionTicks = Math.max(10,
                 (int) Math.ceil((3 * slowHeartbeatMs + 2 * maxDelay) / (tickMs * (1 - drift))));
         final boolean preVoteAndCheckQuorum = r.nextInt(4) != 0;
-        final int maxEntries = pick(r, 1, 2, 4, 32);
+        // Byte caps small enough that appends split by size and snapshots cross the network in
+        // many chunks (simulated state is a few hundred bytes to a few KB).
+        final int maxAppendBytes = pick(r, 256, 4096, RaftConfig.DEFAULT_MAX_APPEND_BYTES);
+        final int maxChunkBytes = pick(r, 16, 64, 256, RaftConfig.DEFAULT_MAX_SNAPSHOT_CHUNK_BYTES);
+        // An entry is about 100 bytes, so the byte cap can bind before the entry count does.
+        final int maxEntries = Math.min(pick(r, 1, 2, 4, 32), Math.max(1, maxAppendBytes / 100));
         // One entry per message with one message in flight replicates at one entry per round trip:
         // too slow for a replacement node to ever catch up under load. Avoid that pairing.
         final int maxInflight = maxEntries == 1 ? pick(r, 2, 16) : pick(r, 1, 2, 16);
@@ -73,7 +78,8 @@ public record SimConfig(long seed, int nodes, long faultPhaseMs, long healPhaseM
         final RaftConfig raft = new RaftConfig(electionTicks, heartbeatTicks, maxEntries, maxInflight,
                 preVoteAndCheckQuorum, preVoteAndCheckQuorum, EnumSet.noneOf(TestMutation.class))
                 .withBackpressure(maxUncommitted,
-                        pick(r, 4, 64, RaftConfig.DEFAULT_MAX_PENDING_READS), RaftConfig.DEFAULT_MAX_PROPOSAL_BYTES);
+                        pick(r, 4, 64, RaftConfig.DEFAULT_MAX_PENDING_READS), RaftConfig.DEFAULT_MAX_PROPOSAL_BYTES)
+                .withMessageLimits(maxAppendBytes, maxChunkBytes);
         final int clients = pick(r, 2, 4, 8);
         final int keys = pick(r, 2, 5, 10);
         // An entry here is about 72 bytes, so the small budgets hold only a few keys and evict constantly.
@@ -148,11 +154,12 @@ public record SimConfig(long seed, int nodes, long faultPhaseMs, long healPhaseM
     public String describe() {
         return String.format("delay=%d-%dms loss=%.2f dup=%.2f drift=±%.0f%% clients=%d keys=%d compactEvery=%d "
                         + "raft[election=%d heartbeat=%d maxEntries=%d maxInflight=%d preVote=%s checkQuorum=%s"
-                        + " maxUncommitted=%d maxPendingReads=%d] "
+                        + " maxUncommitted=%d maxPendingReads=%d maxAppendBytes=%d chunkBytes=%d] "
                         + "cache[maxBytes=%s sessionTimeout=%d maxSessions=%d mutations=%s] skew=±%dms clockTick=%dms",
                 minDelayMs, maxDelayMs, lossRate, duplicateRate, driftSpread * 100, clients, keys, compactEvery,
                 raft.electionTicks(), raft.heartbeatTicks(), raft.maxEntriesPerAppend(), raft.maxInflight(),
                 raft.preVote(), raft.checkQuorum(), raft.maxUncommittedEntries(), raft.maxPendingReads(),
+                raft.maxAppendBytes(), raft.maxSnapshotChunkBytes(),
                 cache.maxBytes() == Long.MAX_VALUE ? "unlimited" : String.valueOf(cache.maxBytes()),
                 cache.sessionTimeoutMs(), cache.maxSessions(), cacheMutations, clockSkewMs, clockTickMs)
                 + (raft.preVote() && raft.checkQuorum() ? "" : " (liveness not asserted)");

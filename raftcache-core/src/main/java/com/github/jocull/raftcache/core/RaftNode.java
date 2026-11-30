@@ -68,6 +68,8 @@ public final class RaftNode {
 
     // Latest snapshot, sent to followers that have fallen behind the compacted log
     private Snapshot snapshot;
+    // A snapshot being received in chunks; survives leader changes so transfers can resume
+    private IncomingSnapshot incoming;
 
     // Output collected for the next Ready
     private final ArrayList<Message> outbox = new ArrayList<>();
@@ -284,8 +286,40 @@ public final class RaftNode {
     }
 
     /**
+     * The lowest log index that a follower catching up from a snapshot still needs from this
+     * leader's log: the index of a snapshot being sent, or the match index of a follower that
+     * installed one and is now fetching the entries after it. Long.MAX_VALUE if there is none,
+     * or if this node is not the leader. Followers that went silent for two election timeouts
+     * don't count.
+     *
+     * <p>Hosts should compact past it only when the log would otherwise grow too long.
+     * Otherwise a follower whose snapshot takes longer to arrive than the log takes to outgrow
+     * the compaction threshold never catches up: by the time it installs one snapshot, the
+     * entries after it are gone and it needs another. (The simulator found this with small
+     * chunks on a lossy link.) Other lagging followers don't hold the log back: one far behind
+     * catches up faster from a snapshot than through appends.
+     */
+    public long compactionFloor() {
+        long floor = Long.MAX_VALUE;
+        if (role == Role.LEADER) {
+            for (Progress pr : progress.values()) {
+                if (leaderTicks - pr.lastHeardTick > 2L * config.electionTicks()) {
+                    continue;
+                }
+                if (pr.state == ProgressState.SNAPSHOT) {
+                    floor = Math.min(floor, pr.sending.index());
+                } else if (pr.catchingUpFromSnapshot) {
+                    floor = Math.min(floor, pr.match);
+                }
+            }
+        }
+        return floor;
+    }
+
+    /**
      * Records that the application has a snapshot of its state through {@code index} (which it
-     * must already have applied) and discards the log up to there.
+     * must already have applied) and discards the log up to there. Hosts should stay at or
+     * below {@link #compactionFloor()}.
      */
     public void compact(long index, byte[] data) {
         if (index <= log.snapshotIndex()) {
@@ -636,6 +670,7 @@ public final class RaftNode {
         if (pr == null) {
             return; // not (or no longer) a member
         }
+        pr.lastHeardTick = leaderTicks;
         if (m instanceof AppendEntriesResponse r) {
             pr.recentActive = true;
             if (r.success()) {
@@ -648,11 +683,7 @@ public final class RaftNode {
             handleHeartbeatResponse(r.from(), pr, r);
         } else if (m instanceof InstallSnapshotResponse r) {
             pr.recentActive = true;
-            if (pr.state == ProgressState.SNAPSHOT) {
-                pr.match = Math.max(pr.match, r.lastIndex());
-                pr.becomeProbe(pr.match + 1);
-                sendAppend(r.from());
-            }
+            handleSnapshotResponse(r.from(), pr, r);
         }
     }
 
@@ -715,17 +746,46 @@ public final class RaftNode {
     }
 
     private void handleInstallSnapshot(InstallSnapshot is) {
-        final Snapshot s = is.snapshot();
-        if (s.index() <= commitIndex) {
-            send(new InstallSnapshotResponse(id, is.from(), term, commitIndex));
+        if (is.index() <= commitIndex) {
+            if (incoming != null && incoming.index <= commitIndex) {
+                incoming = null;
+            }
+            send(new InstallSnapshotResponse(id, is.from(), term, is.index(), 0, commitIndex));
             return;
         }
-        if (matchesTerm(s.index(), s.term())) {
+        if (matchesTerm(is.index(), is.snapshotTerm())) {
             // We already hold the snapshot's last entry, so our log matches through it.
-            commitTo(s.index());
-            send(new InstallSnapshotResponse(id, is.from(), term, s.index()));
+            commitTo(is.index());
+            send(new InstallSnapshotResponse(id, is.from(), term, is.index(), 0, is.index()));
             return;
         }
+        final boolean ignoreOffsets = config.has(TestMutation.SNAPSHOT_CHUNKS_IGNORE_OFFSETS);
+        if (incoming == null || !incoming.isFor(is)) {
+            if (is.offset() != 0 && !ignoreOffsets) {
+                send(new InstallSnapshotResponse(id, is.from(), term, is.index(), 0, 0));
+                return;
+            }
+            incoming = new IncomingSnapshot(is);
+        }
+        if (is.offset() != incoming.received() && !ignoreOffsets) {
+            // A duplicate, reordered or lost chunk: tell the leader where to continue.
+            send(new InstallSnapshotResponse(id, is.from(), term, is.index(), incoming.received(), 0));
+            return;
+        }
+        incoming.append(is.chunk());
+        if (incoming.received() < incoming.totalBytes) {
+            send(new InstallSnapshotResponse(id, is.from(), term, is.index(), incoming.received(), 0));
+            return;
+        }
+        final IncomingSnapshot done = incoming;
+        incoming = null;
+        final byte[] data = done.bytes();
+        if (data.length != done.totalBytes
+                || (Snapshot.checksum(data) != done.checksum && !ignoreOffsets)) {
+            send(new InstallSnapshotResponse(id, is.from(), term, is.index(), 0, 0)); // start over
+            return;
+        }
+        final Snapshot s = new Snapshot(done.index, done.term, done.membership, data);
         log.reset(s.index(), s.term());
         unpersisted.clear();
         configHistory.clear();
@@ -735,13 +795,52 @@ public final class RaftNode {
         appliedIndex = s.index();
         snapshot = s;
         snapshotToRestore = s;
-        send(new InstallSnapshotResponse(id, is.from(), term, s.index()));
+        send(new InstallSnapshotResponse(id, is.from(), term, s.index(), s.size(), s.index()));
+    }
+
+    private void handleSnapshotResponse(String peer, Progress pr, InstallSnapshotResponse r) {
+        if (pr.state != ProgressState.SNAPSHOT) {
+            return;
+        }
+        if (r.lastIndex() > 0) {
+            pr.match = Math.max(pr.match, r.lastIndex());
+            pr.becomeProbe(pr.match + 1);
+            pr.catchingUpFromSnapshot = true;
+            sendAppend(peer);
+            return;
+        }
+        if (r.snapshotIndex() != pr.sending.index()) {
+            return; // about a transfer we abandoned
+        }
+        final long received = r.receivedBytes();
+        if (pr.snapshotAcked < 0) {
+            // Probing: the follower's answer is the truth about where to continue.
+            pr.snapshotAcked = received;
+            pr.snapshotNext = received;
+            pr.snapshotRewoundAt = -1;
+            pr.snapshotProgressTick = leaderTicks;
+        } else if (received > pr.snapshotAcked) {
+            pr.snapshotAcked = received;
+            pr.snapshotNext = Math.max(pr.snapshotNext, received);
+            pr.snapshotProgressTick = leaderTicks;
+        } else if (received == pr.snapshotAcked && received < pr.snapshotNext && pr.snapshotRewoundAt != received) {
+            // A repeated position while later chunks are out: one went missing. Resend from it,
+            // once; the chunks already in flight behind the gap will repeat it too.
+            pr.snapshotNext = received;
+            pr.snapshotRewoundAt = received;
+        } else {
+            return; // a duplicate or reordered reply: no news
+        }
+        fillSnapshotWindow(peer, pr);
     }
 
     private void handleAppendSuccess(String peer, Progress pr, long matchIndex) {
         if (matchIndex > pr.match) {
             pr.match = matchIndex;
             pr.lastProgressTick = leaderTicks;
+        }
+        if (pr.match >= commitIndex) {
+            pr.catchingUpFromSnapshot = false;
         }
         pr.next = Math.max(pr.next, pr.match + 1);
         pr.freeInflightThrough(matchIndex);
@@ -813,8 +912,13 @@ public final class RaftNode {
                 }
             }
             case SNAPSHOT -> {
-                if (leaderTicks - pr.snapshotSentTick >= config.electionTicks()) {
-                    pr.becomeProbe(pr.match + 1); // snapshot was probably lost; start over
+                if (leaderTicks - pr.snapshotProgressTick >= stallTicks) {
+                    // No progress: chunks or replies were lost. Probe with one chunk; the
+                    // follower answers with how much it really holds.
+                    final long from = Math.max(0, pr.snapshotAcked);
+                    pr.snapshotAcked = -1;
+                    pr.snapshotProgressTick = leaderTicks;
+                    sendSnapshotChunk(peer, pr, from);
                 }
             }
         }
@@ -926,8 +1030,9 @@ public final class RaftNode {
             sendSnapshot(peer, pr);
             return;
         }
-        final long last = Math.min(log.lastIndex(), prev + config.maxEntriesPerAppend());
-        final List<Entry> entries = log.entries(prev + 1, last);
+        final List<Entry> entries = boundedBySize(
+                log.entries(prev + 1, Math.min(log.lastIndex(), prev + config.maxEntriesPerAppend())));
+        final long last = prev + entries.size();
         if (entries.isEmpty() && pr.state == ProgressState.REPLICATE) {
             return; // nothing new; heartbeats carry the commit index
         }
@@ -940,13 +1045,51 @@ public final class RaftNode {
         }
     }
 
+    /** The longest prefix within maxAppendBytes, but always at least one entry. */
+    private List<Entry> boundedBySize(List<Entry> entries) {
+        long bytes = 0;
+        for (int i = 0; i < entries.size(); i++) {
+            if (entries.get(i).payload() instanceof Entry.Command c) {
+                bytes += c.size();
+            }
+            if (bytes > config.maxAppendBytes() && i > 0) {
+                return entries.subList(0, i);
+            }
+        }
+        return entries;
+    }
+
     private void sendSnapshot(String peer, Progress pr) {
         if (snapshot == null) {
             throw new IllegalStateException(id + " compacted its log without a snapshot");
         }
-        send(new InstallSnapshot(id, peer, term, snapshot));
+        // Pin this snapshot for the whole transfer: switching to every newer one would restart
+        // a slow transfer forever while the log keeps compacting.
         pr.state = ProgressState.SNAPSHOT;
-        pr.snapshotSentTick = leaderTicks;
+        pr.sending = snapshot;
+        pr.sendingChecksum = snapshot.checksum();
+        pr.snapshotAcked = -1; // probe first: the follower may already hold part of it
+        pr.snapshotProgressTick = leaderTicks;
+        sendSnapshotChunk(peer, pr, 0);
+    }
+
+    /** Streams chunks from snapshotNext, keeping at most maxInflight chunks unacknowledged. */
+    private void fillSnapshotWindow(String peer, Progress pr) {
+        final long window = (long) config.maxInflight() * config.maxSnapshotChunkBytes();
+        final int size = pr.sending.size();
+        while (pr.snapshotNext < size && pr.snapshotNext - pr.snapshotAcked < window) {
+            pr.snapshotNext += sendSnapshotChunk(peer, pr, pr.snapshotNext);
+        }
+    }
+
+    /** Sends the chunk at {@code offset}, returning its length. */
+    private int sendSnapshotChunk(String peer, Progress pr, long offset) {
+        final Snapshot s = pr.sending;
+        final int from = (int) Math.min(offset, s.size());
+        final int length = Math.min(config.maxSnapshotChunkBytes(), s.size() - from);
+        send(new InstallSnapshot(id, peer, term, s.index(), s.term(), s.membership(), s.size(),
+                pr.sendingChecksum, from, s.slice(from, length)));
+        return length;
     }
 
     /** Brings leader progress tracking in line with the current configuration. */
@@ -1074,14 +1217,27 @@ public final class RaftNode {
         boolean probeSent;
         boolean recentActive;
         long lastProgressTick;
-        long snapshotSentTick;
         final ArrayDeque<Long> inflight = new ArrayDeque<>();
+        // SNAPSHOT state: the snapshot being sent and its checksum; the most the follower has
+        // reported holding (-1 while probing for it); the next offset to send; the offset last
+        // resent after a gap; and when the transfer last made progress
+        Snapshot sending;
+        int sendingChecksum;
+        long snapshotAcked = -1;
+        long snapshotNext;
+        long snapshotRewoundAt = -1;
+        long snapshotProgressTick;
+        // When this follower last answered anything
+        long lastHeardTick;
+        // Installed a snapshot and hasn't yet caught up with the commit index
+        boolean catchingUpFromSnapshot;
 
         void becomeProbe(long newNext) {
             state = ProgressState.PROBE;
             next = newNext;
             probeSent = false;
             inflight.clear();
+            sending = null;
         }
 
         void becomeReplicate(long now) {
@@ -1090,12 +1246,49 @@ public final class RaftNode {
             probeSent = false;
             inflight.clear();
             lastProgressTick = now;
+            sending = null;
         }
+
 
         void freeInflightThrough(long index) {
             while (!inflight.isEmpty() && inflight.peekFirst() <= index) {
                 inflight.removeFirst();
             }
+        }
+    }
+
+    /** A snapshot arriving in chunks, identified by everything its chunks repeat. */
+    private static final class IncomingSnapshot {
+        final long index;
+        final long term;
+        final Membership membership;
+        final long totalBytes;
+        final int checksum;
+        private final java.io.ByteArrayOutputStream buffer = new java.io.ByteArrayOutputStream();
+
+        IncomingSnapshot(InstallSnapshot first) {
+            index = first.index();
+            term = first.snapshotTerm();
+            membership = first.membership();
+            totalBytes = first.totalBytes();
+            checksum = first.checksum();
+        }
+
+        boolean isFor(InstallSnapshot is) {
+            return is.index() == index && is.snapshotTerm() == term && is.totalBytes() == totalBytes
+                    && is.checksum() == checksum && is.membership().equals(membership);
+        }
+
+        long received() {
+            return buffer.size();
+        }
+
+        void append(byte[] chunk) {
+            buffer.write(chunk, 0, chunk.length);
+        }
+
+        byte[] bytes() {
+            return buffer.toByteArray();
         }
     }
 

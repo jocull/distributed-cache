@@ -391,6 +391,186 @@ class RaftNodeTest {
         assertEquals(4, n4.membership().voters().size());
     }
 
+    /** A cluster whose every node compacted to the same commit index with a 50-byte snapshot. */
+    private static TestCluster compactedCluster(RaftConfig config) {
+        final TestCluster c = TestCluster.of(3, config, 1);
+        c.awaitLeader();
+        for (int i = 0; i < 10; i++) {
+            c.propose("v" + i);
+        }
+        c.tick(2);
+        c.nodes.values().forEach(n -> n.compact(n.commitIndex(), snapshotData(n.commitIndex())));
+        return c;
+    }
+
+    private static byte[] snapshotData(long index) {
+        return bytes(String.format("state-through-%04d/%s", index, "x".repeat(31)));
+    }
+
+    private static List<Message.InstallSnapshot> chunksTo(TestCluster c, String to) {
+        return c.delivered.stream().filter(m -> m instanceof Message.InstallSnapshot && m.to().equals(to))
+                .map(Message.InstallSnapshot.class::cast).collect(Collectors.toList());
+    }
+
+    @Test
+    void snapshotsTravelInChunksAndArriveIntact() {
+        final TestCluster c = compactedCluster(RaftConfig.defaults().withMessageLimits(1024, 4));
+        final RaftNode leader = c.awaitLeader();
+        c.join("n4");
+        leader.proposeConfChange(ConfChange.addLearner("n4"));
+        c.deliver();
+        c.tick(5);
+
+        final List<Message.InstallSnapshot> chunks = chunksTo(c, "n4");
+        assertEquals(13, chunks.size(), "50 bytes in chunks of 4");
+        assertTrue(chunks.stream().allMatch(ch -> ch.chunkSize() <= 4));
+        assertEquals("snapshot@" + leader.snapshotIndex() + ":"
+                + new String(snapshotData(leader.snapshotIndex()), StandardCharsets.UTF_8), c.applied.get("n4").get(0));
+        c.propose("after");
+        c.tick(2);
+        assertEquals("after", last(c.applied.get("n4")));
+    }
+
+    @Test
+    void aLostChunkIsResentWithoutStartingOver() {
+        final TestCluster c = compactedCluster(RaftConfig.defaults().withMessageLimits(1024, 4));
+        final RaftNode leader = c.awaitLeader();
+        final boolean[] dropped = {false};
+        c.drop = m -> {
+            if (m instanceof Message.InstallSnapshot is && is.offset() == 20 && !dropped[0]) {
+                dropped[0] = true;
+                return true;
+            }
+            return false;
+        };
+        c.join("n4");
+        leader.proposeConfChange(ConfChange.addLearner("n4"));
+        c.deliver();
+        c.tick(20);
+
+        assertTrue(dropped[0]);
+        assertTrue(c.applied.get("n4").get(0).startsWith("snapshot@"));
+        final List<Long> offsets = chunksTo(c, "n4").stream().map(Message.InstallSnapshot::offset)
+                .collect(Collectors.toList());
+        assertEquals(1, offsets.stream().filter(o -> o == 0).count(), "resumed, not restarted: " + offsets);
+        assertEquals(1, offsets.stream().filter(o -> o == 20).count(), "the lost chunk was resent: " + offsets);
+    }
+
+    @Test
+    void aNewLeaderResumesTheTransferWhereTheOldOneStopped() {
+        final TestCluster c = compactedCluster(RaftConfig.defaults().withMessageLimits(1024, 4));
+        final RaftNode first = c.awaitLeader();
+        c.drop = m -> m instanceof Message.InstallSnapshot is && is.offset() >= 20;
+        c.join("n4");
+        first.proposeConfChange(ConfChange.addLearner("n4"));
+        c.deliver();
+        c.tick(3);
+        assertTrue(c.applied.get("n4").isEmpty(), "transfer is stuck at 20 bytes");
+
+        c.isolated.add(first.id());
+        c.drop = m -> false;
+        c.delivered.clear();
+        final RaftNode second = c.awaitLeader();
+        assertNotEquals(first.id(), second.id());
+        c.tick(10);
+
+        assertTrue(c.applied.get("n4").get(0).startsWith("snapshot@"));
+        final List<Long> offsets = chunksTo(c, "n4").stream().map(Message.InstallSnapshot::offset)
+                .collect(Collectors.toList());
+        assertTrue(offsets.stream().noneMatch(o -> o > 0 && o < 20), "already-held bytes were resent: " + offsets);
+    }
+
+    @Test
+    void aSnapshotFailingItsChecksumIsDiscarded() {
+        final RaftNode follower = RaftNode.join("n2", RaftConfig.defaults(), new Random(1));
+        final Membership members = new Membership(new java.util.TreeSet<>(List.of("n1", "n3")),
+                new java.util.TreeSet<>(List.of("n2")));
+        final byte[] data = bytes("abcdefgh");
+        final int wrong = Snapshot.checksum(data) + 1;
+        follower.step(new Message.InstallSnapshot("n1", "n2", 1, 5, 1, members, 8, wrong, 0, bytes("abcd")));
+        follower.step(new Message.InstallSnapshot("n1", "n2", 1, 5, 1, members, 8, wrong, 4, bytes("efgh")));
+        final Ready r = follower.ready();
+        assertEquals(null, r.snapshotToRestore());
+        final Message.InstallSnapshotResponse last = (Message.InstallSnapshotResponse) r.messages().get(1);
+        assertEquals(0, last.lastIndex());
+        assertEquals(0, last.receivedBytes(), "the leader must start over");
+        assertEquals(0, follower.commitIndex());
+    }
+
+    @Test
+    void compactionFloorHoldsTheLogForFollowersCatchingUpFromASnapshot() {
+        final TestCluster c = compactedCluster(RaftConfig.defaults().withMessageLimits(1024, 4));
+        final RaftNode leader = c.awaitLeader();
+        assertEquals(Long.MAX_VALUE, leader.compactionFloor(), "nobody is catching up");
+
+        // A lagging follower that never needed a snapshot doesn't hold the log back.
+        final String lagger = c.nodes.keySet().stream().filter(id -> !id.equals(leader.id())).findFirst().orElseThrow();
+        c.drop = m -> m.to().equals(lagger) && m instanceof AppendEntries a && !a.entries().isEmpty();
+        c.propose("x");
+        c.tick(2);
+        assertEquals(Long.MAX_VALUE, leader.compactionFloor());
+        c.drop = m -> false;
+        c.tick(5);
+
+        // Mid-transfer: the snapshot's index.
+        c.drop = m -> m instanceof Message.InstallSnapshot is && is.offset() >= 20;
+        c.join("n4");
+        leader.proposeConfChange(ConfChange.addLearner("n4"));
+        c.deliver();
+        c.tick(3);
+        final long snapshotIndex = leader.snapshotIndex();
+        assertEquals(snapshotIndex, leader.compactionFloor(), "a transfer in progress");
+
+        // Installed, but the entries after the snapshot haven't arrived: its match index.
+        c.drop = m -> m.to().equals("n4") && m instanceof AppendEntries a && !a.entries().isEmpty();
+        c.tick(5);
+        assertTrue(c.applied.get("n4").get(0).startsWith("snapshot@"));
+        assertEquals(snapshotIndex, leader.compactionFloor(), "installed, still fetching what follows");
+
+        // Caught up: released.
+        c.drop = m -> false;
+        c.tick(5);
+        assertEquals(Long.MAX_VALUE, leader.compactionFloor());
+
+        // A follower that goes silent mid-transfer stops holding the log back.
+        c.drop = m -> m instanceof Message.InstallSnapshot is && is.offset() >= 20;
+        c.join("n5");
+        leader.proposeConfChange(ConfChange.addLearner("n5"));
+        c.deliver();
+        c.tick(3);
+        assertTrue(leader.compactionFloor() < Long.MAX_VALUE);
+        c.isolated.add("n5");
+        c.tick(4 * RaftConfig.defaults().electionTicks());
+        assertEquals(Long.MAX_VALUE, leader.compactionFloor());
+        assertEquals(Long.MAX_VALUE, c.node(lagger).compactionFloor(), "only leaders hold the log back");
+    }
+
+    @Test
+    void appendsAreBoundedByBytesButAlwaysCarryOneEntry() {
+        final TestCluster c = TestCluster.of(3, RaftConfig.defaults().withMessageLimits(10, 1024), 1);
+        final RaftNode leader = c.awaitLeader();
+        final String lagger = c.nodes.keySet().stream().filter(id -> !id.equals(leader.id())).findFirst().orElseThrow();
+        c.isolated.add(lagger);
+        for (int i = 0; i < 4; i++) {
+            c.propose("six-" + i);
+        }
+        c.propose("a command far bigger than ten bytes");
+        c.isolated.remove(lagger);
+        c.delivered.clear();
+        c.tick(10);
+
+        final List<AppendEntries> appends = c.delivered.stream()
+                .filter(m -> m instanceof AppendEntries a && a.to().equals(lagger) && !a.entries().isEmpty())
+                .map(AppendEntries.class::cast).collect(Collectors.toList());
+        assertFalse(appends.isEmpty());
+        for (AppendEntries a : appends) {
+            final int bytes = a.entries().stream()
+                    .mapToInt(e -> e.payload() instanceof Entry.Command cmd ? cmd.size() : 0).sum();
+            assertTrue(bytes <= 10 || a.entries().size() == 1, "append of " + bytes + " bytes: " + a);
+        }
+        assertEquals(last(c.applied.get(leader.id())), last(c.applied.get(lagger)));
+    }
+
     @Test
     void onlyOneConfigurationChangeAtATime() {
         final TestCluster c = TestCluster.of(3);

@@ -70,10 +70,12 @@ class SimulationTest {
                 a.evicted() + b.evicted(), a.expired() + b.expired(), a.retriesDeduplicated() + b.retriesDeduplicated(),
                 a.sessionsExpired() + b.sessionsExpired(), a.snapshotsRestored() + b.snapshotsRestored(),
                 a.overloadRejections() + b.overloadRejections(), a.staleLeaderReads() + b.staleLeaderReads(),
-                a.clockJumps() + b.clockJumps(), a.limitChanges() + b.limitChanges())).orElseThrow();
+                a.clockJumps() + b.clockJumps(), a.limitChanges() + b.limitChanges(),
+                a.chunkedSnapshots() + b.chunkedSnapshots())).orElseThrow();
         assertTrue(totals.evicted() > 100 && totals.expired() > 100 && totals.retriesDeduplicated() > 10
                 && totals.sessionsExpired() > 10 && totals.snapshotsRestored() > 10 && totals.overloadRejections() > 100
-                && totals.staleLeaderReads() > 10 && totals.clockJumps() > 10 && totals.limitChanges() > 10,
+                && totals.staleLeaderReads() > 10 && totals.clockJumps() > 10 && totals.limitChanges() > 10
+                && totals.chunkedSnapshots() > 10,
                 totals.toString());
     }
 

@@ -1,6 +1,8 @@
 package com.github.jocull.raftcache.core;
 
+import java.util.Arrays;
 import java.util.Objects;
+import java.util.zip.CRC32C;
 
 /**
  * The application state as of {@code index} (inclusive), together with the configuration in
@@ -19,5 +21,25 @@ public record Snapshot(long index, long term, Membership membership, byte[] data
     @Override
     public byte[] data() {
         return data.clone();
+    }
+
+    public int size() {
+        return data.length;
+    }
+
+    /** A copy of {@code length} bytes starting at {@code offset}. */
+    public byte[] slice(int offset, int length) {
+        return Arrays.copyOfRange(data, offset, offset + length);
+    }
+
+    /** CRC32C of the data, carried with every chunk so a reassembled snapshot can be verified. */
+    public int checksum() {
+        return checksum(data);
+    }
+
+    public static int checksum(byte[] bytes) {
+        final CRC32C crc = new CRC32C();
+        crc.update(bytes);
+        return (int) crc.getValue();
     }
 }

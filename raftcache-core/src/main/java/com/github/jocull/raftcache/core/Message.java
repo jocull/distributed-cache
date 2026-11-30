@@ -48,13 +48,50 @@ public sealed interface Message {
     record HeartbeatResponse(String from, String to, long term, long readContext) implements Message {
     }
 
-    record InstallSnapshot(String from, String to, long term, Snapshot snapshot) implements Message {
+    /**
+     * One chunk of a snapshot (Raft paper Figure 13). Every chunk repeats the snapshot's identity
+     * (index, term, membership, size and CRC32C checksum), so a follower can resume a transfer
+     * from another leader, or after losses, from the bytes it already holds. The transfer is
+     * done when {@code offset + chunk.length == totalBytes}.
+     */
+    record InstallSnapshot(String from, String to, long term, long index, long snapshotTerm,
+                           Membership membership, long totalBytes, int checksum, long offset, byte[] chunk)
+            implements Message {
         public InstallSnapshot {
-            Objects.requireNonNull(snapshot);
+            Objects.requireNonNull(membership);
+            chunk = Objects.requireNonNull(chunk).clone();
+            if (index < 1 || snapshotTerm < 1) {
+                throw new IllegalArgumentException("snapshot index and term must be >= 1");
+            }
+            if (totalBytes < 0 || totalBytes > Integer.MAX_VALUE - 8 || offset < 0
+                    || offset + chunk.length > totalBytes) {
+                throw new IllegalArgumentException("chunk [" + offset + ", +" + chunk.length
+                        + ") outside snapshot of " + totalBytes + " bytes");
+            }
+        }
+
+        @Override
+        public byte[] chunk() {
+            return chunk.clone();
+        }
+
+        public int chunkSize() {
+            return chunk.length;
+        }
+
+        public boolean isLast() {
+            return offset + chunk.length == totalBytes;
         }
     }
 
-    record InstallSnapshotResponse(String from, String to, long term, long lastIndex) implements Message {
+    /**
+     * Progress of a snapshot transfer. {@code receivedBytes} is how much of snapshot
+     * {@code snapshotIndex} the follower holds, so the leader sends from there. A positive
+     * {@code lastIndex} means the follower's log now matches the leader's through it (the
+     * snapshot was installed, or wasn't needed) and the transfer is over.
+     */
+    record InstallSnapshotResponse(String from, String to, long term, long snapshotIndex, long receivedBytes,
+                                   long lastIndex) implements Message {
     }
 
     /** Leadership transfer: tells an up-to-date follower to start an election immediately. */
