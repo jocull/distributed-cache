@@ -660,8 +660,10 @@ public final class RaftNode {
             }
         }
         final long lastVerified = ae.prevLogIndex() + entries.size();
-        final long commitBound = config.has(TestMutation.FOLLOWER_COMMIT_BEYOND_VERIFIED) ? log.lastIndex() : lastVerified;
-        commitTo(Math.min(ae.leaderCommit(), commitBound));
+        // Bound the commit by what this message verified, not by our last index: entries past
+        // lastVerified may be a stale tail from an older term. (This leader's replication never
+        // sends such a message today, but the rule is cheap and keeps the follower safe alone.)
+        commitTo(Math.min(ae.leaderCommit(), lastVerified));
         send(new AppendEntriesResponse(id, ae.from(), term, true, lastVerified, 0, 0, 0));
     }
 

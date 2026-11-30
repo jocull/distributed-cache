@@ -6,6 +6,11 @@ package com.github.jocull.raftcache.core;
  * Several reproduce defects from the original implementation (see docs/PLAN.md, Part 1).
  */
 public enum TestMutation {
+    // Only mutations an outside observer can detect belong here. A follower committing beyond
+    // what a message verified was tried and removed: no message flow this leader produces, even
+    // with arbitrary delay and duplication, makes it observable. The rule is still enforced in
+    // RaftNode and pinned by the unit test followerCommitIsBoundedByWhatTheMessageVerified.
+
     /** Candidates count rejected votes as granted (original defect 1). */
     COUNT_REJECTED_VOTES,
     /** Stepping down to follower discards uncommitted entries (original defect 2). */
@@ -18,8 +23,6 @@ public enum TestMutation {
     SKIP_UP_TO_DATE_CHECK,
     /** Followers accept entries without checking the previous entry matches. */
     SKIP_PREV_LOG_CHECK,
-    /** Followers advance commit to the leader's commit even beyond what this message verified. */
-    FOLLOWER_COMMIT_BEYOND_VERIFIED,
     /** Leaders answer reads without confirming they are still leader. */
     STALE_READS,
 }

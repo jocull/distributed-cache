@@ -74,13 +74,11 @@ class SimulationTest {
 
     /**
      * The simulator must catch deliberately re-introduced bugs within a bounded number of
-     * random seeds. Two mutations are covered elsewhere: COMMIT_PRIOR_TERM_ENTRIES needs the
-     * precise Figure 8 interleaving (ScenarioTest), and FOLLOWER_COMMIT_BEYOND_VERIFIED cannot
-     * be reached through this leader's replication logic, so the core unit test
-     * followerCommitIsBoundedByWhatTheMessageVerified guards it directly.
+     * random seeds. COMMIT_PRIOR_TERM_ENTRIES needs the precise Figure 8 interleaving, which
+     * ScenarioTest scripts; together the two cover every TestMutation.
      */
     @ParameterizedTest
-    @EnumSource(value = TestMutation.class, names = {"COMMIT_PRIOR_TERM_ENTRIES", "FOLLOWER_COMMIT_BEYOND_VERIFIED"},
+    @EnumSource(value = TestMutation.class, names = {"COMMIT_PRIOR_TERM_ENTRIES"},
             mode = EnumSource.Mode.EXCLUDE)
     void randomSeedsCatchInjectedBug(TestMutation mutation) throws Exception {
         final int maxSeeds = mutation == TestMutation.STALE_READS ? 4000 : 300;
