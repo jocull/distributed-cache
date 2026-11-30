@@ -11,6 +11,7 @@
 
     <modules>
         <module>raftcache-core</module>
+        <module>raftcache-cache</module>
         <module>raftcache-sim</module>
         <module>raftcache-legacy</module>
     </modules>
@@ -121,7 +122,7 @@
                         </execution>
                     </executions>
                 </plugin>
-                <!-- Static analysis for the new modules (raftcache-core, raftcache-sim). -->
+                <!-- Static analysis for the new modules (raftcache-core, raftcache-cache, raftcache-sim). -->
                 <plugin>
                     <groupId>com.github.spotbugs</groupId>
                     <artifactId>spotbugs-maven-plugin</artifactId>
