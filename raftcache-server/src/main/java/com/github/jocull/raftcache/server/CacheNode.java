@@ -45,6 +45,18 @@ import com.github.jocull.raftcache.transport.GrpcPeerTransport;
 import com.github.jocull.raftcache.transport.TlsConfig;
 import io.grpc.Server;
 import io.grpc.StatusRuntimeException;
+import io.micrometer.core.instrument.Counter;
+import io.micrometer.core.instrument.Gauge;
+import io.micrometer.core.instrument.MeterRegistry;
+import io.micrometer.core.instrument.Timer;
+import io.micrometer.core.instrument.simple.SimpleMeterRegistry;
+import io.opentelemetry.api.OpenTelemetry;
+import io.opentelemetry.api.common.AttributeKey;
+import io.opentelemetry.api.common.Attributes;
+import io.opentelemetry.api.trace.Span;
+import io.opentelemetry.api.trace.SpanKind;
+import io.opentelemetry.api.trace.StatusCode;
+import io.opentelemetry.api.trace.Tracer;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -227,6 +239,17 @@ public final class CacheNode implements CacheBackend, AdminBackend, AutoCloseabl
     }
 
     private final Config config;
+    private final MeterRegistry metrics;
+    private final Tracer tracer;
+    private final Counter electionsStarted;
+    private final Counter leadershipsWon;
+    private final Counter evicted;
+    private final Counter expired;
+    private final Counter compactions;
+    /** Leader only: how far each member's log is behind the commit index. */
+    private final Map<String, Long> followerLag = new ConcurrentHashMap<>();
+    private final Map<String, Gauge> lagGauges = new ConcurrentHashMap<>();
+    private volatile Throwable failure;
     private final ScheduledExecutorService loop;
     private final Map<String, String> clientAddresses = new ConcurrentHashMap<>();
     private final GrpcPeerTransport transport;
@@ -264,8 +287,20 @@ public final class CacheNode implements CacheBackend, AdminBackend, AutoCloseabl
     private record MemberWaiter(Predicate<Membership> done, Runnable complete, CompletableFuture<?> future) {
     }
 
-    private CacheNode(Config config) throws IOException {
+    private CacheNode(Config config, MeterRegistry metrics, Tracer tracer) throws IOException {
         this.config = config;
+        this.metrics = metrics;
+        this.tracer = tracer;
+        this.electionsStarted = Counter.builder("raftcache.raft.elections.started")
+                .description("Times this node became a candidate").register(metrics);
+        this.leadershipsWon = Counter.builder("raftcache.raft.leaderships.won")
+                .description("Times this node became leader").register(metrics);
+        this.evicted = Counter.builder("raftcache.cache.evictions").description("Entries evicted for memory")
+                .register(metrics);
+        this.expired = Counter.builder("raftcache.cache.expirations").description("Entries expired by TTL")
+                .register(metrics);
+        this.compactions = Counter.builder("raftcache.raft.compactions").description("Log compactions into a snapshot")
+                .register(metrics);
         this.sm = new CacheStateMachine(config.cacheMutations());
         this.leaderClock = new LeaderClock(config.cacheMutations());
         this.loop = Executors.newSingleThreadScheduledExecutor(r -> {
@@ -315,7 +350,13 @@ public final class CacheNode implements CacheBackend, AdminBackend, AutoCloseabl
      * with {@link #setMember}); without, it waits for {@link #bootstrap()} or a join.
      */
     public static CacheNode start(Config config) throws IOException {
-        final CacheNode node = new CacheNode(config);
+        return start(config, new SimpleMeterRegistry(), OpenTelemetry.noop());
+    }
+
+    /** Starts a node that reports to {@code metrics} and traces requests with {@code telemetry}. */
+    public static CacheNode start(Config config, MeterRegistry metrics, OpenTelemetry telemetry) throws IOException {
+        final CacheNode node = new CacheNode(config, metrics, telemetry.getTracer("raftcache"));
+        node.registerGauges();
         node.loop.scheduleAtFixedRate(node::onTick, config.tickMs(), config.tickMs(), TimeUnit.MILLISECONDS);
         log.info("{} started: peers on {} ({}), clients on {} ({}){}", config.nodeId(), node.peerPort(),
                 node.advertisedPeer, node.clientPort(), node.advertisedClient,
@@ -325,6 +366,75 @@ public final class CacheNode implements CacheBackend, AdminBackend, AutoCloseabl
 
     public String id() {
         return config.nodeId();
+    }
+
+    /** True if the node stopped on its own because the Raft core or state machine threw. */
+    public boolean failed() {
+        return failure != null;
+    }
+
+    private void registerGauges() {
+        Gauge.builder("raftcache.raft.term", this, n -> n.status.term()).register(metrics);
+        Gauge.builder("raftcache.raft.role", this, n -> n.status.role().ordinal())
+                .description("0 follower, 1 pre-candidate, 2 candidate, 3 leader (Role order)").register(metrics);
+        Gauge.builder("raftcache.raft.leader", this, n -> n.status.role() == Role.LEADER ? 1 : 0).register(metrics);
+        Gauge.builder("raftcache.raft.commit.index", this, n -> n.status.commitIndex()).register(metrics);
+        Gauge.builder("raftcache.raft.applied.index", this, n -> n.status.appliedIndex()).register(metrics);
+        Gauge.builder("raftcache.raft.last.index", this, n -> n.status.lastIndex()).register(metrics);
+        Gauge.builder("raftcache.raft.snapshot.index", this, n -> n.status.snapshotIndex()).register(metrics);
+        Gauge.builder("raftcache.raft.voters", this, n -> n.status.voters()).register(metrics);
+        Gauge.builder("raftcache.raft.learners", this, n -> n.status.learners()).register(metrics);
+        Gauge.builder("raftcache.raft.snapshots.installed", this, n -> n.status.snapshotsInstalled())
+                .description("Snapshots received from a leader and installed").register(metrics);
+        Gauge.builder("raftcache.node.state", this, n -> n.status.state().ordinal())
+                .description("0 joining, 1 member, 2 leaving, 3 stopped").register(metrics);
+        Gauge.builder("raftcache.cache.bytes", this, n -> n.status.cacheBytes()).register(metrics);
+        Gauge.builder("raftcache.cache.keys", this, n -> n.status.cacheKeys()).register(metrics);
+        io.micrometer.core.instrument.FunctionCounter.builder("raftcache.transport.sent", transport,
+                t -> t.stats().sent()).register(metrics);
+        io.micrometer.core.instrument.FunctionCounter.builder("raftcache.transport.dropped", transport,
+                t -> t.stats().dropped()).description("Messages dropped on backpressure or with no route").register(metrics);
+        io.micrometer.core.instrument.FunctionCounter.builder("raftcache.transport.received", transport,
+                t -> t.stats().received()).register(metrics);
+        io.micrometer.core.instrument.FunctionCounter.builder("raftcache.transport.rejected", transport,
+                t -> t.stats().rejected()).description("Invalid messages dropped").register(metrics);
+        io.micrometer.core.instrument.FunctionCounter.builder("raftcache.transport.handshakes.rejected", transport,
+                t -> t.stats().handshakesRejected()).register(metrics);
+        io.micrometer.core.instrument.FunctionCounter.builder("raftcache.transport.streams.opened", transport,
+                t -> t.stats().streamsOpened()).register(metrics);
+    }
+
+    /**
+     * Times a client request, counts its outcome, and traces it from receipt through propose
+     * (or leadership confirmation, for reads) to apply.
+     */
+    private <T> CompletableFuture<T> observed(String op, CompletableFuture<T> future, Span span) {
+        final long start = System.nanoTime();
+        return future.whenComplete((v, e) -> {
+            final String outcome = e == null ? "ok" : outcomeOf(e);
+            Timer.builder("raftcache.requests").tag("op", op).tag("outcome", outcome)
+                    .description("Client requests, by operation and outcome").register(metrics)
+                    .record(System.nanoTime() - start, TimeUnit.NANOSECONDS);
+            span.setAttribute("raftcache.outcome", outcome);
+            if (e != null) {
+                span.setStatus(StatusCode.ERROR, outcome);
+            }
+            span.end();
+        });
+    }
+
+    private static String outcomeOf(Throwable e) {
+        final Throwable cause = e instanceof java.util.concurrent.CompletionException && e.getCause() != null
+                ? e.getCause() : e;
+        if (cause instanceof CacheUnavailableException u) {
+            return u.code().name().toLowerCase(java.util.Locale.ROOT);
+        }
+        return cause instanceof java.util.concurrent.TimeoutException ? "timeout" : "error";
+    }
+
+    private Span startSpan(String name) {
+        return tracer.spanBuilder(name).setSpanKind(SpanKind.SERVER)
+                .setAttribute("raftcache.node", config.nodeId()).startSpan();
     }
 
     public Config config() {
@@ -409,6 +519,7 @@ public final class CacheNode implements CacheBackend, AdminBackend, AutoCloseabl
     @Override
     public CompletableFuture<Optional<CacheValue>> read(String key) {
         final CompletableFuture<Optional<CacheValue>> future = new CompletableFuture<>();
+        final Span span = startSpan("raftcache.read");
         execute(future, () -> {
             if (raft.role() != Role.LEADER) {
                 future.completeExceptionally(notLeader());
@@ -424,15 +535,18 @@ public final class CacheNode implements CacheBackend, AdminBackend, AutoCloseabl
                 future.completeExceptionally(notLeader());
                 return;
             }
+            span.addEvent("leadership check sent", Attributes.of(AttributeKey.longKey("raftcache.read_id"), id));
             pendingReads.put(id, new PendingRead(key, future));
             drain();
         });
-        return future;
+        return observed("read", future, span);
     }
 
     @Override
     public CompletableFuture<CacheResult> write(CacheCommand command) {
         final CompletableFuture<CacheResult> future = new CompletableFuture<>();
+        final Span span = startSpan("raftcache.write");
+        span.setAttribute("raftcache.command", command.getClass().getSimpleName());
         execute(future, () -> {
             if (raft.role() != Role.LEADER) {
                 future.completeExceptionally(notLeader());
@@ -451,10 +565,12 @@ public final class CacheNode implements CacheBackend, AdminBackend, AutoCloseabl
                 future.completeExceptionally(new CacheUnavailableException(Code.INVALID_REQUEST, e.getMessage()));
                 return;
             }
+            span.addEvent("proposed", Attributes.of(AttributeKey.longKey("raftcache.index"), p.index(),
+                    AttributeKey.longKey("raftcache.term"), p.term()));
             pendingWrites.put(p.index(), new PendingWrite(p.term(), future));
             drain();
         });
-        return future;
+        return observed("write", future, span);
     }
 
     @Override
@@ -900,9 +1016,15 @@ public final class CacheNode implements CacheBackend, AdminBackend, AutoCloseabl
                     pendingReads.clear();
                 }
                 lastRole = r.softState().role();
+                if (lastRole == Role.CANDIDATE) {
+                    electionsStarted.increment();
+                } else if (lastRole == Role.LEADER) {
+                    leadershipsWon.increment();
+                }
             }
         }
         checkMemberWaiters();
+        updateFollowerLag();
         maybeCompact();
         updateStatus();
     }
@@ -935,6 +1057,9 @@ public final class CacheNode implements CacheBackend, AdminBackend, AutoCloseabl
         Applied applied = null;
         if (e.payload() instanceof Entry.Command c) {
             applied = sm.apply(e.index(), c.data());
+            for (Applied.Removal removal : applied.removals()) {
+                (removal.reason() == Applied.Reason.EVICTED ? evicted : expired).increment();
+            }
         }
         final PendingWrite pw = pendingWrites.remove(e.index());
         if (pw != null) {
@@ -954,6 +1079,32 @@ public final class CacheNode implements CacheBackend, AdminBackend, AutoCloseabl
         if (applied - raft.snapshotIndex() >= config.compactEvery()
                 && (applied <= floor || applied - floor > config.retainLimit())) {
             raft.compact(applied, sm.snapshot());
+            compactions.increment();
+        }
+    }
+
+    /** Leader only: each member's lag behind the commit index, as gauges tagged by member. */
+    private void updateFollowerLag() {
+        final boolean leader = raft.role() == Role.LEADER;
+        final Membership m = raft.membership();
+        for (String id : m.members()) {
+            if (id.equals(config.nodeId())) {
+                continue;
+            }
+            if (leader) {
+                followerLag.put(id, Math.max(0, raft.commitIndex() - raft.matchIndexOf(id)));
+                lagGauges.computeIfAbsent(id, member -> Gauge.builder("raftcache.raft.follower.lag", followerLag,
+                                lag -> lag.getOrDefault(member, 0L)).tag("member", member)
+                        .description("Leader only: entries the member is behind the commit index").register(metrics));
+            }
+        }
+        for (Iterator<Map.Entry<String, Gauge>> it = lagGauges.entrySet().iterator(); it.hasNext(); ) {
+            final Map.Entry<String, Gauge> e = it.next();
+            if (!leader || !m.contains(e.getKey())) {
+                metrics.remove(e.getValue());
+                followerLag.remove(e.getKey());
+                it.remove();
+            }
         }
     }
 
@@ -1010,6 +1161,7 @@ public final class CacheNode implements CacheBackend, AdminBackend, AutoCloseabl
         try {
             task.run();
         } catch (RuntimeException e) {
+            failure = e;
             log.error("{} stopping: the Raft core or state machine failed", config.nodeId(), e);
             stopOnLoop();
             new Thread(this::close, "raftcache-stop-" + config.nodeId()).start();
