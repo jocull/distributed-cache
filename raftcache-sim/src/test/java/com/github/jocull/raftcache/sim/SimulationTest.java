@@ -68,9 +68,11 @@ class SimulationTest {
                 .mapToObj(s -> config(s, EnumSet.noneOf(TestMutation.class))).collect(Collectors.toList()));
         final var totals = results.stream().map(SimResult::cache).reduce((a, b) -> new SimResult.CacheStats(
                 a.evicted() + b.evicted(), a.expired() + b.expired(), a.retriesDeduplicated() + b.retriesDeduplicated(),
-                a.sessionsExpired() + b.sessionsExpired(), a.snapshotsRestored() + b.snapshotsRestored())).orElseThrow();
+                a.sessionsExpired() + b.sessionsExpired(), a.snapshotsRestored() + b.snapshotsRestored(),
+                a.overloadRejections() + b.overloadRejections(), a.staleLeaderReads() + b.staleLeaderReads())).orElseThrow();
         assertTrue(totals.evicted() > 100 && totals.expired() > 100 && totals.retriesDeduplicated() > 10
-                && totals.sessionsExpired() > 10 && totals.snapshotsRestored() > 10, totals.toString());
+                && totals.sessionsExpired() > 10 && totals.snapshotsRestored() > 10 && totals.overloadRejections() > 100
+                && totals.staleLeaderReads() > 10, totals.toString());
     }
 
     @Test
@@ -94,7 +96,7 @@ class SimulationTest {
     @EnumSource(value = TestMutation.class, names = {"COMMIT_PRIOR_TERM_ENTRIES"},
             mode = EnumSource.Mode.EXCLUDE)
     void randomSeedsCatchInjectedBug(TestMutation mutation) throws Exception {
-        final int maxSeeds = mutation == TestMutation.STALE_READS ? 4000 : 300;
+        final int maxSeeds = 300;
         final int batch = THREADS * 4;
         for (long start = 1; start <= maxSeeds; start += batch) {
             final List<SimConfig> configs = LongStream.range(start, Math.min(start + batch, maxSeeds + 1))

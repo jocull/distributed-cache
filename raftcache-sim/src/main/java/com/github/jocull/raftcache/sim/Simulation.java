@@ -55,6 +55,8 @@ public final class Simulation {
      * once the learner has nearly caught up).
      */
     private static final long PROMOTE_WITHIN = 8;
+    /** Keys written by the OVERLOAD flood; kept out of the checked history. */
+    static final String FLOOD_PREFIX = "flood/";
     private static final long QUIET_BEFORE_END_MS = 2_000;
     private static final long SETTLE_MS = 3_000;
 
@@ -119,6 +121,9 @@ public final class Simulation {
     private long retriesDeduplicated;
     private long sessionsExpired;
     private long snapshotsRestored;
+    private long overloadRejections;
+    private long staleLeaderReads;
+    private boolean flooding;
 
     private static final class Client {
         final int id;
@@ -479,6 +484,9 @@ public final class Simulation {
         // somewhere between its proposal and this first application.
         final long proposed = proposedAt.getOrDefault(new IndexTerm(e.index(), e.term()), now);
         for (Applied.Removal removal : applied.removals()) {
+            if (removal.key().startsWith(FLOOD_PREFIX)) {
+                continue; // the flood's own keys are not in the checked history
+            }
             if (removal.reason() == Applied.Reason.EVICTED) {
                 evicted++;
             } else {
@@ -640,6 +648,9 @@ public final class Simulation {
             schedule(1 + rnd.nextInt(5), () -> issue(c));
             return;
         } catch (ProposalDroppedException ex) {
+            if (ex.getMessage().startsWith("overloaded")) {
+                overloadRejections++;
+            }
             schedule(10 + rnd.nextInt(30), () -> issue(c));
             return;
         }
@@ -823,7 +834,7 @@ public final class Simulation {
         }
         final List<Fault> options = new ArrayList<>();
         for (Fault f : new Fault[]{Fault.PARTITION, Fault.DROP_BURST, Fault.SLOW_NODE, Fault.PAUSE, Fault.CRASH,
-                Fault.LEADERSHIP_TRANSFER}) {
+                Fault.LEADERSHIP_TRANSFER, Fault.STALE_LEADER_PAUSE, Fault.OVERLOAD}) {
             if (cfg.has(f)) {
                 options.add(f);
             }
@@ -856,6 +867,28 @@ public final class Simulation {
                 }
             }
             case CRASH -> crash();
+            case STALE_LEADER_PAUSE -> {
+                final SimNode leader = currentLeader();
+                if (leader != null) {
+                    leader.paused = true;
+                    // Long enough for the others to notice and elect someone else.
+                    final long pauseMs = 3L * cfg.raft().electionTicks() * cfg.tickMs() + rnd.nextInt(1_000);
+                    trace("nemesis: pause leader " + leader.id() + " for " + pauseMs + "ms, then read from it");
+                    schedule(pauseMs, () -> {
+                        readBeforeNetwork(leader, "k" + rnd.nextInt(cfg.keys()));
+                        resume(leader);
+                    });
+                }
+            }
+            case OVERLOAD -> {
+                if (!flooding) {
+                    flooding = true;
+                    final long durationMs = 200 + rnd.nextInt(1_300);
+                    trace("nemesis: overload for " + durationMs + "ms");
+                    schedule(1, this::flood);
+                    schedule(durationMs, () -> flooding = false);
+                }
+            }
             case LEADERSHIP_TRANSFER -> {
                 final SimNode leader = currentLeader();
                 if (leader != null) {
@@ -878,6 +911,63 @@ public final class Simulation {
         }
         faultsInjected++;
         schedule(100 + rnd.nextInt(600), this::nemesis);
+    }
+
+    /**
+     * One step of the OVERLOAD flood: a write and sometimes a read at the leader, whether or not
+     * it can keep up. Rejections are backpressure working; accepted entries are ordinary log
+     * entries on keys outside the checked history.
+     */
+    private void flood() {
+        if (!flooding || !faultPhase) {
+            flooding = false;
+            return;
+        }
+        final SimNode leader = currentLeader();
+        if (leader != null) {
+            try {
+                propose(leader, new CacheCommand.Put(CacheCommand.NO_SESSION, 0, FLOOD_PREFIX + rnd.nextInt(4),
+                        ("x".repeat(rnd.nextInt(40))).getBytes(StandardCharsets.UTF_8)));
+                if (rnd.nextInt(3) == 0) {
+                    leader.raft.requestRead(-(++nextReadId)); // nobody waits on these
+                }
+            } catch (ProposalDroppedException ex) {
+                overloadRejections++;
+            } catch (NotLeaderException ignored) {
+                // leadership moved; next step finds the new leader
+            }
+            drain(leader);
+        }
+        schedule(1, this::flood);
+    }
+
+    /**
+     * A client read handed to a node before it processes anything from the network, as when a
+     * paused process wakes. Recorded in the checked history: if the node answers without
+     * confirming it is still leader, the read can be stale and linearizability fails.
+     */
+    private Op readBeforeNetwork(SimNode node, String key) {
+        final Op op = new Op(history.size(), Op.SCRIPTED, Op.Type.READ, key, null, 0, 0);
+        if (node.crashed || node.raft.role() != Role.LEADER) {
+            return op;
+        }
+        try {
+            final long requestId = ++nextReadId;
+            node.raft.requestRead(requestId);
+            op.attempts = 1;
+            op.invokeMs = now;
+            node.pendingReads.put(requestId, new SimNode.Pending(op, 0, 1));
+            history.add(op);
+            staleLeaderReads++;
+            trace(node.id() + " handed a read of " + key + " before its network input");
+        } catch (NotLeaderException | ProposalDroppedException ignored) {
+            // refused: nothing was read
+        }
+        final boolean wasPaused = node.paused;
+        node.paused = false; // let this one drain happen
+        drain(node);
+        node.paused = wasPaused;
+        return op;
     }
 
     private void partition() {
@@ -1133,7 +1223,8 @@ public final class Simulation {
         }
         return new SimResult(cfg, violations, ok, failed, unknown, invariants.leaders().size(), maxTerm,
                 messagesSent, messagesDropped, faultsInjected, nodesReplaced,
-                new SimResult.CacheStats(evicted, expired, retriesDeduplicated, sessionsExpired, snapshotsRestored),
+                new SimResult.CacheStats(evicted, expired, retriesDeduplicated, sessionsExpired, snapshotsRestored,
+                        overloadRejections, staleLeaderReads),
                 fp, new ArrayList<>(trace));
     }
 
@@ -1231,6 +1322,20 @@ public final class Simulation {
         op.proposedTerm = p.term();
         op.invokeMs = now;
         drain(n);
+    }
+
+    /** Freezes a node: no ticks, and messages queue until {@link #resumeWithRead}. */
+    void pause(String id) {
+        nodes.get(id).paused = true;
+        trace("script: pause " + id);
+    }
+
+    /** Hands a paused node a read before its queued network input, then resumes it. */
+    Op resumeWithRead(String id, String key) {
+        final SimNode n = nodes.get(id);
+        final Op op = readBeforeNetwork(n, key);
+        resume(n);
+        return op;
     }
 
     /** Runs the end-of-run checks (linearizability; safety is checked continuously). */

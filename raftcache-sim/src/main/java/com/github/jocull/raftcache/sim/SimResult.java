@@ -16,7 +16,7 @@ public record SimResult(SimConfig config, List<String> violations, int opsOk, in
      * @param sessionsExpired     responses telling a client its session had expired
      */
     public record CacheStats(long evicted, long expired, long retriesDeduplicated, long sessionsExpired,
-                             long snapshotsRestored) {
+                             long snapshotsRestored, long overloadRejections, long staleLeaderReads) {
     }
 
     public SimResult {
@@ -34,11 +34,12 @@ public record SimResult(SimConfig config, List<String> violations, int opsOk, in
 
     public String summary() {
         return String.format("seed=%d nodes=%d %s ops ok/fail/unknown=%d/%d/%d leaders=%d maxTerm=%d msgs=%d dropped=%d faults=%d replaced=%d"
-                        + " evicted=%d expired=%d dedup=%d sessionsExpired=%d snapshotsRestored=%d",
+                        + " evicted=%d expired=%d dedup=%d sessionsExpired=%d snapshotsRestored=%d overloadRejections=%d"
+                        + " staleLeaderReads=%d",
                 config.seed(), config.nodes(), passed() ? "PASS" : "FAIL", opsOk, opsFailed, opsUnknown,
                 leadersElected, maxTerm, messagesSent, messagesDropped, faultsInjected, nodesReplaced,
                 cache.evicted(), cache.expired(), cache.retriesDeduplicated(), cache.sessionsExpired(),
-                cache.snapshotsRestored());
+                cache.snapshotsRestored(), cache.overloadRejections(), cache.staleLeaderReads());
     }
 
     /** A full report for a failed run: what broke, how to replay it, and the trace tail. */

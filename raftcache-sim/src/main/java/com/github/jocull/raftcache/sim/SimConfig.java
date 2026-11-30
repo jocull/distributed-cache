@@ -60,8 +60,15 @@ public record SimConfig(long seed, int nodes, long faultPhaseMs, long healPhaseM
         // One entry per message with one message in flight replicates at one entry per round trip:
         // too slow for a replacement node to ever catch up under load. Avoid that pairing.
         final int maxInflight = maxEntries == 1 ? pick(r, 2, 16) : pick(r, 1, 2, 16);
+        // Backpressure limits from tight (constant rejections) to the production defaults, but no
+        // more uncommitted entries than the replication pipeline drains in a few round trips: the
+        // cap bounds queueing delay only relative to throughput (see RaftConfig).
+        final int maxUncommitted = Math.min(pick(r, 16, 64, RaftConfig.DEFAULT_MAX_UNCOMMITTED_ENTRIES),
+                8 * maxEntries * maxInflight);
         final RaftConfig raft = new RaftConfig(electionTicks, heartbeatTicks, maxEntries, maxInflight,
-                preVoteAndCheckQuorum, preVoteAndCheckQuorum, EnumSet.noneOf(TestMutation.class));
+                preVoteAndCheckQuorum, preVoteAndCheckQuorum, EnumSet.noneOf(TestMutation.class))
+                .withBackpressure(maxUncommitted,
+                        pick(r, 4, 64, RaftConfig.DEFAULT_MAX_PENDING_READS), RaftConfig.DEFAULT_MAX_PROPOSAL_BYTES);
         final int clients = pick(r, 2, 4, 8);
         final int keys = pick(r, 2, 5, 10);
         // An entry here is about 72 bytes, so the small budgets hold only a few keys and evict constantly.
@@ -133,11 +140,12 @@ public record SimConfig(long seed, int nodes, long faultPhaseMs, long healPhaseM
     /** One line describing the swarm choices, for failure reports. */
     public String describe() {
         return String.format("delay=%d-%dms loss=%.2f dup=%.2f drift=±%.0f%% clients=%d keys=%d compactEvery=%d "
-                        + "raft[election=%d heartbeat=%d maxEntries=%d maxInflight=%d preVote=%s checkQuorum=%s] "
+                        + "raft[election=%d heartbeat=%d maxEntries=%d maxInflight=%d preVote=%s checkQuorum=%s"
+                        + " maxUncommitted=%d maxPendingReads=%d] "
                         + "cache[maxBytes=%s sessionTimeout=%d maxSessions=%d mutations=%s] skew=±%dms clockTick=%dms",
                 minDelayMs, maxDelayMs, lossRate, duplicateRate, driftSpread * 100, clients, keys, compactEvery,
                 raft.electionTicks(), raft.heartbeatTicks(), raft.maxEntriesPerAppend(), raft.maxInflight(),
-                raft.preVote(), raft.checkQuorum(),
+                raft.preVote(), raft.checkQuorum(), raft.maxUncommittedEntries(), raft.maxPendingReads(),
                 cache.maxBytes() == Long.MAX_VALUE ? "unlimited" : String.valueOf(cache.maxBytes()),
                 cache.sessionTimeoutMs(), cache.maxSessions(), cache.mutations(), clockSkewMs, clockTickMs)
                 + (raft.preVote() && raft.checkQuorum() ? "" : " (liveness not asserted)");

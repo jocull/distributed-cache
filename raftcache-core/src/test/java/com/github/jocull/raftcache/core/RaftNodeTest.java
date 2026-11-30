@@ -313,6 +313,54 @@ class RaftNodeTest {
 
     // endregion
 
+    // region Backpressure
+
+    @Test
+    void leaderRefusesProposalsOnceTooManyAreUncommitted() {
+        final TestCluster c = TestCluster.of(3, RaftConfig.defaults().withBackpressure(4, 1024, 1024), 1);
+        final RaftNode leader = c.awaitLeader();
+        c.tick(2);
+        c.isolated.add(leader.id()); // nothing can commit
+        for (int i = 0; i < 4; i++) {
+            leader.propose(bytes("v" + i));
+        }
+        final ProposalDroppedException ex = assertThrows(ProposalDroppedException.class, () -> leader.propose(bytes("x")));
+        assertTrue(ex.getMessage().contains("overloaded"), ex.getMessage());
+        assertEquals(4, leader.lastIndex() - leader.commitIndex());
+
+        c.isolated.clear(); // the backlog commits and proposals are accepted again
+        c.tick(5);
+        assertEquals(leader.lastIndex(), leader.commitIndex());
+        leader.propose(bytes("y"));
+    }
+
+    @Test
+    void leaderRefusesReadsOnceTooManyAwaitConfirmation() {
+        final TestCluster c = TestCluster.of(3, RaftConfig.defaults().withBackpressure(1024, 3, 1024), 1);
+        final RaftNode leader = c.awaitLeader();
+        c.tick(2);
+        c.isolated.add(leader.id());
+        for (int i = 0; i < 3; i++) {
+            leader.requestRead(i);
+        }
+        assertEquals(3, leader.pendingReadCount());
+        assertThrows(ProposalDroppedException.class, () -> leader.requestRead(99));
+        c.isolated.clear();
+        c.tick(3);
+        assertEquals(0, leader.pendingReadCount());
+        assertEquals(3, c.reads.get(leader.id()).size());
+    }
+
+    @Test
+    void oversizedCommandsAreRejected() {
+        final TestCluster c = TestCluster.of(1, RaftConfig.defaults().withBackpressure(1024, 1024, 8), 1);
+        final RaftNode leader = c.awaitLeader();
+        leader.propose(new byte[8]);
+        assertThrows(IllegalArgumentException.class, () -> leader.propose(new byte[9]));
+    }
+
+    // endregion
+
     // region Membership, snapshots, transfer
 
     @Test

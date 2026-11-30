@@ -23,7 +23,18 @@ public enum Fault {
      * entries have replicated. Produces the narrow interleavings behind bugs like Raft's
      * Figure 8 that random fault timing almost never hits.
      */
-    LEADER_ISOLATION_ON_ELECTION;
+    LEADER_ISOLATION_ON_ELECTION,
+    /**
+     * Freezes the leader past an election, then hands it a client read before it processes any
+     * network input, the way a process waking from a long GC pause might. A leader that answers
+     * without confirming its leadership returns stale data.
+     */
+    STALE_LEADER_PAUSE,
+    /**
+     * Floods the leader with writes and reads far beyond what it can commit, to exercise
+     * backpressure. The flood uses its own keys, outside the checked history.
+     */
+    OVERLOAD;
 
     public static java.util.EnumSet<Fault> all() {
         return java.util.EnumSet.allOf(Fault.class);

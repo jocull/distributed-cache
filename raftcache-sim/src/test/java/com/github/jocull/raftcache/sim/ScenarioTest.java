@@ -195,6 +195,49 @@ class ScenarioTest {
         assertTrue(result.passed(), result::report);
     }
 
+    /**
+     * The classic stale read: a leader freezes (a long GC pause), the others elect a new leader
+     * and commit a write, and the old leader wakes up still believing it leads. A read handed to
+     * it before it hears from the network must not return the old value: ReadIndex makes it
+     * confirm leadership with a majority first, and instead it learns the new term.
+     */
+    @ParameterizedTest
+    @ValueSource(longs = {1, 2, 3})
+    void aLeaderWakingFromAPauseDoesNotServeAStaleRead(long seed) {
+        final StaleRead r = staleLeaderRead(seed, EnumSet.noneOf(TestMutation.class));
+        assertNotEquals(Op.Status.OK, r.read().status, "the old leader must not confirm the read");
+        assertTrue(r.result().passed(), r.result()::report);
+    }
+
+    @Test
+    void aLeaderAnsweringReadsWithoutConfirmationIsCaught() {
+        final StaleRead r = staleLeaderRead(1, EnumSet.of(TestMutation.STALE_READS));
+        assertEquals(Op.Status.OK, r.read().status);
+        assertEquals("v1", r.read().readValue, "the stale value");
+        assertTrue(r.result().hasCategory("LINEARIZABILITY"), r.result()::report);
+    }
+
+    private record StaleRead(Op read, SimResult result) {
+    }
+
+    private static StaleRead staleLeaderRead(long seed, Set<TestMutation> mutations) {
+        final Simulation sim = Simulation.scripted(config(seed, 3).withMutations(mutations));
+        final String old = awaitLeader(sim);
+        sim.write(old, "k", "v1");
+        sim.runFor(300);
+        sim.pause(old);
+        sim.runFor(1500);
+        final String current = awaitLeader(sim);
+        assertNotEquals(old, current);
+        final Op write = sim.write(current, "k", "v2");
+        sim.runFor(300);
+        assertEquals(Op.Status.OK, write.status);
+        assertEquals(Role.LEADER, sim.node(old).raft.role(), "the old leader still believes it leads");
+        final Op read = sim.resumeWithRead(old, "k");
+        sim.runFor(1000);
+        return new StaleRead(read, sim.finishScripted());
+    }
+
     // endregion
 
     // region Raft paper Figure 8

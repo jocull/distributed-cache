@@ -130,6 +130,11 @@ public final class RaftNode {
         return votedFor;
     }
 
+    /** Reads this leader has accepted that still await confirmation from a majority. */
+    public int pendingReadCount() {
+        return pendingReads.size();
+    }
+
     public long commitIndex() {
         return commitIndex;
     }
@@ -188,9 +193,21 @@ public final class RaftNode {
         }
     }
 
-    /** Proposes an application command. Leader only. */
+    /**
+     * Proposes an application command. Leader only. Throws {@link ProposalDroppedException}
+     * (retry later, ideally elsewhere or with backoff) while too many entries are uncommitted,
+     * and {@link IllegalArgumentException} for a command over {@link RaftConfig#maxProposalBytes()}.
+     */
     public Proposal propose(byte[] command) {
+        if (command.length > config.maxProposalBytes()) {
+            throw new IllegalArgumentException("command of " + command.length + " bytes exceeds maxProposalBytes "
+                    + config.maxProposalBytes());
+        }
         requireLeaderAcceptingProposals();
+        if (log.lastIndex() - commitIndex >= config.maxUncommittedEntries()) {
+            throw new ProposalDroppedException("overloaded: " + (log.lastIndex() - commitIndex)
+                    + " uncommitted entries (maxUncommittedEntries " + config.maxUncommittedEntries() + ")");
+        }
         final Entry entry = appendAsLeader(new Entry.Command(command));
         return new Proposal(entry.index(), entry.term());
     }
@@ -229,6 +246,10 @@ public final class RaftNode {
         }
         if (log.term(commitIndex) != term) {
             throw new ProposalDroppedException("leader has not yet committed an entry in term " + term);
+        }
+        if (pendingReads.size() >= config.maxPendingReads()) {
+            throw new ProposalDroppedException("overloaded: " + pendingReads.size()
+                    + " reads awaiting confirmation (maxPendingReads " + config.maxPendingReads() + ")");
         }
         if (config.has(TestMutation.STALE_READS) || membership().voters().size() == 1) {
             readStates.add(new ReadState(requestId, commitIndex));
