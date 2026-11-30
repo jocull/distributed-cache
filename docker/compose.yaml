@@ -1,0 +1,73 @@
+# A three-node development cluster: n1 bootstraps, n2 and n3 join through the seeds.
+#
+#   docker/dev-ca.sh                                   # once: CA and node certificates in docker/certs
+#   mvn -q package -DskipTests -pl raftcache-server -am
+#   docker build -f docker/Dockerfile -t raftcache:dev raftcache-server/target
+#   docker compose -f docker/compose.yaml up -d
+#   docker compose -f docker/compose.yaml exec n1 raftcache members
+#   docker compose -f docker/compose.yaml --profile extra up -d n4   # a fourth node joins
+#   docker compose -f docker/compose.yaml stop n2      # n2 leaves the cluster, then exits
+#
+# Clients reach n1..n4 on localhost:17001, 27001, 37001, 47001 (metrics and health on x7002).
+# Every container start is a new incarnation that replaces its old self once promoted. A node
+# whose process dies restarts on its own (`docker compose exec n2 pkill -9 java` to try it;
+# Docker never restarts a container stopped through its API, as `docker kill` does). One
+# stopped with `docker stop` leaves the cluster for good; `docker compose start` brings it back
+# as a new member.
+
+x-node: &node
+  image: raftcache:dev
+  # tini as PID 1: forwards SIGTERM to the JVM, and lets a dying JVM end the container.
+  init: true
+  restart: on-failure
+  # docker stop sends SIGTERM: the node hands over leadership, leaves, then exits.
+  stop_grace_period: 45s
+  volumes:
+    - ./certs:/certs:ro
+
+x-env: &env
+  RAFTCACHE_CLUSTER_ID: dev
+  RAFTCACHE_CLUSTER_SEEDS: n1:7001,n2:7001,n3:7001
+  RAFTCACHE_TLS_CA: /certs/ca.pem
+  RAFTCACHE_CACHE_MAX_BYTES: "268435456"
+
+services:
+  n1:
+    <<: *node
+    hostname: n1
+    environment:
+      <<: *env
+      RAFTCACHE_NODE_NAME: n1
+      # Bootstraps only if every seed answers and none is in a cluster already.
+      RAFTCACHE_CLUSTER_BOOTSTRAP: "true"
+      RAFTCACHE_TLS_CERT: /certs/n1.pem
+      RAFTCACHE_TLS_KEY: /certs/n1-key.pem
+    ports: ["17001:7001", "17002:7002"]
+  n2:
+    <<: *node
+    hostname: n2
+    environment:
+      <<: *env
+      RAFTCACHE_NODE_NAME: n2
+      RAFTCACHE_TLS_CERT: /certs/n2.pem
+      RAFTCACHE_TLS_KEY: /certs/n2-key.pem
+    ports: ["27001:7001", "27002:7002"]
+  n3:
+    <<: *node
+    hostname: n3
+    environment:
+      <<: *env
+      RAFTCACHE_NODE_NAME: n3
+      RAFTCACHE_TLS_CERT: /certs/n3.pem
+      RAFTCACHE_TLS_KEY: /certs/n3-key.pem
+    ports: ["37001:7001", "37002:7002"]
+  n4:
+    <<: *node
+    hostname: n4
+    profiles: [extra]
+    environment:
+      <<: *env
+      RAFTCACHE_NODE_NAME: n4
+      RAFTCACHE_TLS_CERT: /certs/n4.pem
+      RAFTCACHE_TLS_KEY: /certs/n4-key.pem
+    ports: ["47001:7001", "47002:7002"]

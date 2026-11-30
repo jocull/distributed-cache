@@ -64,7 +64,10 @@ public record ServerConfig(String name, String clusterId, boolean bootstrap, Lis
             Map.entry("cache.session-timeout-ms", String.valueOf(CacheLimits.DEFAULTS.sessionTimeoutMs())),
             Map.entry("cache.max-sessions", String.valueOf(CacheLimits.DEFAULTS.maxSessions())),
             Map.entry("cache.max-clock-step-ms", String.valueOf(CacheLimits.DEFAULTS.maxClockStepMs())),
-            Map.entry("tracing.enabled", "false"))));
+            Map.entry("tracing.enabled", "false"),
+            // Read by logback.xml (RAFTCACHE_LOG_LEVEL) and the CLI (RAFTCACHE_ADMIN_NODE), not the server.
+            Map.entry("log.level", "INFO"),
+            Map.entry("admin.node", "localhost:7001"))));
 
     public ServerConfig {
         seeds = List.copyOf(seeds);
