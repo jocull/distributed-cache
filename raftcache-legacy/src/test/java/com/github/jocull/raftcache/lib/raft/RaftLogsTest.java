@@ -10,12 +10,11 @@ import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicReference;
 
 import static org.junit.jupiter.api.Assertions.*;
-import static org.mockito.Mockito.mock;
 
 public class RaftLogsTest {
     @Test
     void testRaftLogs() {
-        final RaftLogs raftLogs = new RaftLogs(mock(EventBus.class));
+        final RaftLogs raftLogs = new RaftLogs(new EventBus());
         assertEquals(0, raftLogs.getCurrentTermIndex().getTerm());
         assertEquals(0L, raftLogs.getCurrentTermIndex().getIndex());
         assertEquals(0, raftLogs.getCommittedTermIndex().getTerm());
@@ -63,7 +62,7 @@ public class RaftLogsTest {
 
     @Test
     void testAppendTermChange() {
-        final RaftLogs raftLogs = new RaftLogs(mock(EventBus.class));
+        final RaftLogs raftLogs = new RaftLogs(new EventBus());
 
         final RaftLog<String> log1 = raftLogs.appendLog(new TermIndex(1, 1), "hello");
         final RaftLog<String> log2 = raftLogs.appendLog(new TermIndex(1, 1), "hello");
@@ -82,7 +81,7 @@ public class RaftLogsTest {
 
     @Test
     void testAppendLogGap() {
-        final RaftLogs raftLogs = new RaftLogs(mock(EventBus.class));
+        final RaftLogs raftLogs = new RaftLogs(new EventBus());
 
         raftLogs.appendLog(new TermIndex(1, 1), "hello");
         raftLogs.appendLog(new TermIndex(1, 3), "universe");
@@ -91,7 +90,7 @@ public class RaftLogsTest {
 
     @Test
     void testFutureRaftLogsCommit() throws ExecutionException, InterruptedException, TimeoutException {
-        final RaftLogs raftLogs = new RaftLogs(mock(EventBus.class));
+        final RaftLogs raftLogs = new RaftLogs(new EventBus());
         assertEquals(0, raftLogs.getCurrentTermIndex().getTerm());
         assertEquals(0L, raftLogs.getCurrentTermIndex().getIndex());
         assertEquals(0, raftLogs.getCommittedTermIndex().getTerm());
@@ -129,7 +128,7 @@ public class RaftLogsTest {
 
     @Test
     void testFutureRaftLogsRollback() {
-        final RaftLogs raftLogs = new RaftLogs(mock(EventBus.class));
+        final RaftLogs raftLogs = new RaftLogs(new EventBus());
         assertEquals(0L, raftLogs.getCurrentTermIndex().getIndex());
         assertEquals(0L, raftLogs.getCommittedTermIndex().getIndex());
 
