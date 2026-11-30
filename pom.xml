@@ -10,6 +10,7 @@
     <packaging>pom</packaging>
 
     <modules>
+        <module>raftcache-core</module>
         <module>raftcache-legacy</module>
     </modules>
 
