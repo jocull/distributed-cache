@@ -1,0 +1,202 @@
+# RaftCache: evaluation and plan to finish
+
+Branch: `finish-ant` (from `rethink` @ `6219424`). Written 2026-11-30.
+
+This document has two parts. Part 1 says what the code does today and what's wrong with it. Part 2 lays out the work to deliver what the README promises, with the testing that makes "it works" a claim we can defend.
+
+---
+
+## Part 1: Evaluation
+
+### What exists
+
+About 3,000 lines of main code and 1,200 lines of tests in one Maven module (Spring Boot 2.4 parent, Java 11 target).
+
+| Area | Package | State |
+|---|---|---|
+| Raft node | `lib/raft` | Elections, heartbeats and log replication over an in-memory mock network. Several safety bugs (below). |
+| Mock network | `lib/raft/middleware/PassThruMiddleware` | Random 1–10 ms delays and per-node interrupt/restore. No drops, reordering or duplicates. |
+| Cluster membership | `lib/topology` | Nodes learn about each other through introductions. No real membership protocol. |
+| Data store | `lib/data` | A partitioned `HashMap` of `key -> Map<String, byte[]>`. **Not connected to Raft.** |
+| Replication | `lib/replication/Replica` | Empty stub. |
+| Network, serialization, persistence, client, server process | none | Not started. |
+| `Main` | | A single-JVM load generator against the local map; no cluster involved. |
+| `proto/raft` (the `rethink` sketch) | | A new design: one thread per node, a mailbox, tick-driven behaviors. Shells only. |
+
+The tests (152 run, 1 skipped) are timing-based integration tests on the mock network. `lib/raft/RaftNodeTest` runs 130 parameterized iterations in about 64 s. The disabled `proto/raft/RaftNodeTest` doesn't actually hang: it starts three empty nodes and sleeps for 60 s.
+
+### Correctness defects in the Raft implementation
+
+These would break the README's promise that no acknowledged write is lost. Paths are relative to `src/main/java/com/github/jocull/raftcache/lib/raft/`.
+
+| # | Severity | Defect | Where |
+|---|---|---|---|
+| 1 | **Safety** | A candidate counts every `VoteResponse` as a vote, even when `voteGranted` is false. Two leaders can be elected in the same term. | `RaftNodeBehaviorCandidate.java:93` |
+| 2 | **Safety** | On every step-down to follower, the node discards **all uncommitted entries**. Raft never does this: an entry can already be committed on a majority before a follower learns the new commit index. If the leader then dies and the followers have thrown that entry away, an acknowledged write is lost. (The "Secret Lives of Data" note in `raft-notes.md` is the source of this misreading.) | `RaftNodeImpl.java:178`, `:187`, `RaftLogs.rollback()` |
+| 3 | **Safety** | The leader commits any index that a majority has replicated, including entries from earlier terms. That is the Figure 8 problem in the Raft paper (§5.4.2): only entries from the current term may be committed by counting replicas. | `RaftNodeBehaviorLeader.java:155-161` |
+| 4 | **Safety** | Nothing is persisted: term, vote and log all live in memory. A restarted node comes back with an empty log and term 0, and can vote a second time in a term it already voted in. Its old acknowledgements also no longer exist. | whole design |
+| 5 | **Safety** | Cluster size and majority are derived from whichever nodes have introduced themselves, so membership grows with no consensus on it. Two partitions can each believe they have a majority. | `lib/topology/ClusterTopology.java:34` |
+| 6 | Liveness | Vote requests carry the candidate's *committed* index, not its last log entry (§5.4.1). Up-to-date candidates get refused and elections churn. | `RaftNodeBehaviorCandidate.java:22` |
+| 7 | Liveness | The leader leaves itself out of the majority count. A 2-node cluster can never commit, and a 1-node cluster can never elect a leader. | `RaftNodeBehaviorLeader.java:155`, `RaftNodeBehaviorCandidate.java:97` |
+| 8 | Liveness / performance | Followers acknowledge with their log position from *before* appending. The leader rewinds and sends every batch twice. Acknowledgements also have no request ID, so a late one can move the follower's recorded progress backwards. | `RaftNodeBehaviorFollower.java:125`, `:191` |
+| 9 | Liveness | The leader creates a subscriber for new log entries but never subscribes it. New writes wait for the next 50 ms heartbeat. | `RaftNodeBehaviorLeader.java:40` |
+| 10 | Design | One `EventBus` is shared by every node in a `RaftManager`. Commit and append events from all nodes are mixed together, so no state machine can tell which node an event came from. | `RaftManager.java:12` |
+| 11 | Design | Stopping a node calls `shutdownNow()` on its executor, so a node can't be restarted, and the `stop()` future can be killed before it completes. | `RaftNodeImpl.java:88` |
+| 12 | Design | Data versions come from a per-node `AtomicLong`, so replicas will assign different versions to the same write. Versions should be the Raft log index. | `lib/data/PartitionMap.java:50` |
+| 13 | Performance | The log is an `ArrayDeque` searched linearly on every append and lookup, so cost grows with log length (the profiling TODO). | `RaftLogs.java:45` and the append path |
+| 14 | Concurrency | Behavior state is touched from the node executor, from timer threads that use `synchronized(self)`, and from the common pool, with no single owner thread. The bugs this causes depend on timing, so tests rarely reproduce them. | throughout |
+
+Missing Raft features: snapshots and log compaction, linearizable reads (ReadIndex or leases), membership changes, leadership transfer, pre-vote and check-quorum, and client session deduplication (exactly-once writes).
+
+### Recommendation: rewrite the consensus core, keep the ideas
+
+Patching 1–14 inside the current threading model would keep the code non-deterministic, which makes the failures worth testing hard to reproduce. The `rethink` sketch already points the right way. Build the Raft core as a **pure, single-threaded state machine**: `step(message)`, `tick()`, and a set of outputs (messages to send, entries to persist, entries to apply). Threads, clocks, sockets and disks then live outside it. The same design underlies etcd-raft, TigerBeetle and FoundationDB. It's what makes deterministic simulation testing (Part 2, §3) possible.
+
+Keep: `TermIndex` and its tests, the partitioned map idea, the README goals and phases, and the scenarios from the existing `RaftNodeTest` (ported to the simulator).
+
+### The other branches (`origin/finish`, `origin/finish-9b`)
+
+I've only read their docs and file lists. I haven't verified their code or test results. Their `SCOPE.md` independently reports fixing defects 1, 6, 7 and 9, which matches this evaluation. Both patched the existing threaded design and test with real time inside one JVM, so the reproducibility problem above still applies. Their `SCOPE.md` also records earlier scope decisions attributed to you (disk durability deferred, partition rebalancing not started, 3-node default). Those decisions are reopened as open questions in §5 rather than assumed.
+
+---
+
+## Part 2: Plan
+
+### 1. Definition of done
+
+From the README, stated as checkable properties:
+
+1. **Linearizable** reads and writes for each key, checked by a linearizability checker on recorded histories, both in simulation and against real processes.
+2. **No acknowledged write is lost** while a majority of each Raft group stays up. In the in-memory prototype (D1), a restarted node comes back as a new member and catches up from the others. Once disk persistence lands, writes also survive a full-cluster restart.
+3. **A simple API**: get, put, delete, compare-and-set, expire, from at least one non-Java client.
+4. **Partitioned** across the cluster, with the ability to add and remove nodes and move partitions while the cluster is running (README phases 5–6).
+5. **Operable**: metrics, health checks, an admin CLI, runbooks, documented failure behavior, safe rolling upgrades.
+6. **Simple, readable code**: the consensus core is small enough to read end to end.
+
+### 2. Target architecture
+
+Multi-module Maven project targeting **Java 17** (`maven.compiler.release=17`; builds on any newer JDK). Records and sealed types are available; switch pattern matching and virtual threads are not.
+
+```
+raftcache-core        Pure Raft state machine. No threads, I/O or clock. Zero dependencies.
+raftcache-storage     In-memory log storage first; later WAL segments + snapshot files, CRC-checked, fsync policy
+raftcache-statemachine  Cache semantics: versions, TTL, compare-and-set, session dedupe, snapshots
+raftcache-proto       Protobuf schemas (peer and client), versioned; generated code
+raftcache-transport   Peer transport + client API server (gRPC/Netty), TLS
+raftcache-server      Process: config, bootstrap/join, multi-Raft host, admin API, metrics
+raftcache-client-java Reference client: routing, retries, sessions, timeouts
+raftcache-sim         Deterministic simulator: virtual time, simulated network and disk, fault injection, checkers
+raftcache-it          Testcontainers integration and chaos tests against real processes
+jepsen/               Black-box Jepsen suite (Clojure) against real processes
+clients/<lang>/       Non-Java clients + a shared conformance suite
+```
+
+Runtime model, following the `rethink` sketch: each Raft group has one owner thread that drains a mailbox and calls `step`/`tick`. Writes to disk are batched (group commit) and fsynced before the outputs that depend on them are released. Partitioning uses a **fixed number of slots** (e.g. 4,096) assigned to Raft groups. That turns "repartitioning" into moving slots and replicas, and keys never need rehashing. The key-to-slot hash is a published, cross-language spec (e.g. murmur3_32 of the UTF-8 key bytes) with test vectors, because Java's `String.hashCode()` isn't portable.
+
+### 3. Testing strategy
+
+Each layer catches a different class of bug, so we need all of them.
+
+| Layer | Tooling | What it catches |
+|---|---|---|
+| Unit | JUnit 5 | Per-handler Raft rules, log arithmetic, codecs |
+| Property-based | jqwik | Log, storage and codec round trips over random inputs |
+| **Deterministic simulation (DST)** | `raftcache-sim` | Seeded clusters in virtual time, with message drop, delay, reorder and duplication, partitions, crash/restart, torn and lost disk writes, clock skew. Checkers run after every step: Election Safety, Log Matching, Leader Completeness, State Machine Safety, plus linearizability of client histories. **Every failure reproduces exactly from its seed.** Thousands of seeds per CI run; long overnight runs ("swarm" mode with randomized fault mixes). |
+| Simulator self-test | Mutation testing | Deliberately reintroduce known bugs (including defects 1–3 above) and confirm the simulator catches each one. If it doesn't, the simulator isn't trustworthy. |
+| Fuzzing | Jazzer | Wire decoders and the WAL recovery path |
+| Integration | Testcontainers + Toxiproxy | Real processes, real sockets, latency, network splits |
+| **Black-box consistency** | Jepsen + Elle/Knossos | Real processes in containers: partitions, kill -9, SIGSTOP pauses, clock skew (libfaketime), disk faults. The independent test of consistency claims. |
+| Chaos | Scripted fault runner (k8s: Chaos Mesh) | Behavior during operations: rolling restarts, node loss, disk full |
+| Performance | JMH (micro) + an open-loop load generator with HdrHistogram (macro) | Throughput, latency percentiles, avoids coordinated omission |
+| Soak | 24h+ runs with fault schedules | Leaks, GC behavior, log/snapshot growth, slow drift |
+| Client conformance | Language-neutral scenarios + golden vectors | Every client behaves the same: routing, retries, error mapping |
+
+CI gates: unit + property + a short DST run on every PR; long DST + integration overnight; Jepsen and soak per release candidate.
+
+### 4. Phases
+
+Each phase ends with exit criteria that are tests, not feelings. Later phases don't start until earlier exit criteria pass.
+
+**Phase 0: Foundation**
+- Set the Java 17 floor with `release=17`; drop the Spring Boot 2.4 parent (end of life, unused by the core); split into modules; add a formatter, Error Prone/SpotBugs, and CI (GitHub Actions).
+- Move the old `lib/raft` and `proto` code out of the build (keep it in git history) once the new core replaces it.
+- *Exit:* clean build on CI under 2 minutes; the module layout above exists.
+
+**Phase 1: Deterministic Raft core + simulator** (README phase 1, done properly)
+- Core: elections with pre-vote and check-quorum; log replication tracking each follower's next index and match index, with a fast way to back up after a rejected append; the current-term commit rule; a storage interface (in-memory implementation now, disk later); snapshot install; ReadIndex reads; leadership transfer; single-server membership changes with non-voting learners (thesis §4).
+- **Safe restart without disk (D1).** A node that loses its memory must never reuse its old identity, because it could vote twice in a term. Each process start gets a new incarnation ID. A restarted node rejoins as a learner, catches up from a snapshot, and is promoted to voter through a membership change; the old incarnation is removed. Losing a majority at once loses data, and the docs say so.
+- Simulator with all the fault types in §3, the invariant checkers, a linearizability checker, and seed replay.
+- Port the existing `RaftNodeTest` scenarios to the simulator.
+- *Exit:* 100,000 seeds across 3/5/7-node clusters with all fault types and no invariant violations; every reintroduced bug (defects 1–3 and others) caught; core under ~2,000 lines.
+
+**Phase 2: Durable storage (deferred per D1; scheduled after Phase 6)**
+- Segmented WAL with CRC per record, persisted term/vote, snapshot files, recovery that truncates torn tails, configurable fsync policy, group commit.
+- A simulated disk that loses unsynced writes and tears the last write on crash.
+- *Exit:* crash-recovery DST (crashes at every step) green; WAL fuzzing; throughput benchmark recorded.
+- The storage interface from Phase 1 keeps this a drop-in change. Restarted nodes can then keep their identity instead of rejoining as new members.
+
+**Phase 3: Cache state machine** (README phase 2)
+- Value model (D3): one opaque `byte[]` per key, plus a small optional metadata map (e.g. content type). The `Map<String, byte[]>` field model came from commit `07d4341` (2022) with no stated reason. Partitioning hashes only the key, every caller stores a single `"data"` field, and `Map.equals` compares `byte[]` values by reference, so it didn't work as an equality check anyway.
+- Commands: get, put, delete, compare-and-set (by version), expire/TTL. The version is the Raft log index. TTL is deterministic: the leader stamps time into the log entry, and expiry is applied by replicated commands, never by local clocks. Client sessions deduplicate retries so each write applies exactly once (thesis §6.3). State-machine snapshots.
+- Memory limits: eviction decisions must be identical on every replica, so the leader proposes evictions as log entries.
+- *Exit:* linearizability checker green on simulated histories with faults; snapshot/restore equivalence tested.
+
+**Phase 4: Wire protocol and networking** (README phase 3)
+- Protobuf schemas for the peer and client protocols with explicit versioning and compatibility rules. gRPC for the client API (generated clients in most languages); peer transport behind the core's message interface (gRPC streams or Netty with length-prefixed frames, decided by benchmark).
+- TLS/mTLS, maximum frame sizes, backpressure, deadlines, reconnects with jitter.
+- Golden test vectors (encoded byte fixtures) checked by every language.
+- *Exit:* decoder fuzzing; integration tests over real sockets with Toxiproxy faults.
+
+**Phase 5: Server process, single Raft group** (README phase 4)
+- Config file + env vars; cluster bootstrap and join; admin API and CLI (status, add/remove node, transfer leadership, snapshot, compact); Prometheus metrics (Micrometer); structured logs; OpenTelemetry tracing; health and readiness checks; graceful shutdown.
+- Container image, docker-compose for local clusters, systemd unit.
+- *Exit:* Testcontainers suite (kill, restart, partition, rolling restart) green; first Jepsen run green.
+
+**Phase 6: Java reference client + client spec**
+- A written client protocol spec: discovery, routing, leader redirects, retry and idempotency rules, timeouts, error codes.
+- Java client implementing it; a conformance suite that any client can run against a real cluster.
+- *Exit:* conformance suite green; the load generator uses the real client.
+
+**Phase 7: Partitioning (multi-Raft)** (README phase 5)
+- Fixed slots; a metadata Raft group holding the slot → group → replica map; one host process runs many groups (shared WAL or one per group, decided by benchmark); slot-aware client routing with redirect on a stale map.
+- *Exit:* simulator and Jepsen runs with multiple groups green; throughput scales with the number of groups.
+
+**Phase 8: Rebalancing** (README phase 6)
+- Move replicas (add as learner → catch up → promote → remove), move slots between groups, balance leaders, a placement controller with rate limits.
+- *Exit:* DST and Jepsen green while slots move during faults; adding and draining nodes under load meets the SLOs.
+
+**Phase 9: Additional clients**
+- Clients in the languages chosen in D2, generated from the protobuf schemas plus a thin hand-written routing layer; each must pass the conformance suite.
+
+**Phase 10: SRE and production hardening**
+- Stress, chaos and soak programs on a real multi-host deployment; dashboards, alerts, SLOs and runbooks (node loss, quorum loss, disk full, slow disk, split brain suspected, upgrade, rollback, backup/restore); capacity planning guide; Helm chart / Kubernetes StatefulSet if needed (D5); security review; documented upgrade compatibility across N±1 versions.
+- *Exit:* a release-candidate checklist covering Jepsen, a 72h soak, the chaos game-day script and the runbooks.
+
+Deferred, pending D4: write-behind or eviction "to a consistent store" (README goal 1b).
+
+### 5. Open decisions (need your call)
+
+| # | Decision | Recommendation |
+|---|---|---|
+| # | Decision | Status |
+|---|---|---|
+| D0 | **Consensus core.** Rewrite or patch? | ✅ Decided 2026-11-30: rewrite as a deterministic state machine driven by a simulator. |
+| D1 | **Durability.** | ✅ Decided 2026-11-30: disk is the eventual goal. The prototype stays in memory and relies on replication; restarted nodes rejoin as new members (Phase 1). Disk persistence (Phase 2) is scheduled after Phase 6. |
+| D2 | **Client languages** after Java? | ❓ Open. Driven by your consumers. Suggest one more (Go, Python, TypeScript or .NET) once the client spec is stable. Needed by Phase 9. |
+| D3 | **Value model.** | ✅ Decided 2026-11-30: a single `byte[]` per key with optional metadata, after checking that nothing (partitioning included) depends on the field map. |
+| D4 | **"Expire to a consistent store."** Which store, and is it in scope? | ❓ Open. Suggest deferring until after Phase 8, behind a store interface. |
+| D5 | **Deployment target.** Kubernetes, VMs, or both? | ❓ Open. Determines the Phase 10 packaging. |
+| D6 | **JDK floor.** | ✅ Decided 2026-11-30: Java 17. |
+
+### 6. Working agreement
+
+- Work happens on `finish-ant` in reviewable steps, each with its tests. This file's status section gets updated as phases land.
+- No phase is declared done without its exit tests passing in CI. Test counts are reported as-is, including failures.
+- Anything that changes the consensus core needs a simulator run plus a reintroduced-bug check before merge.
+
+## Status
+
+| Phase | State |
+|---|---|
+| Evaluation | Done (this document) |
+| 0–10 | Not started. D0, D1, D3 and D6 are decided; D2, D4 and D5 aren't needed until Phase 9 or later. |
