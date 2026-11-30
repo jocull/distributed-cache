@@ -293,15 +293,29 @@ public final class RaftNode {
             if (!preVoteRequest && !grantedPreVote) {
                 final boolean fromLeader = m instanceof AppendEntries || m instanceof Heartbeat
                         || m instanceof InstallSnapshot;
+                final int keptElapsed = electionElapsed;
+                final int keptTimeout = randomizedElectionTimeout;
                 becomeFollower(m.term(), fromLeader ? m.from() : null);
+                if (m instanceof RequestVote) {
+                    // Adopt the term but keep our election timer running (Raft Figure 2: only a
+                    // leader's message or granting a vote resets it). Otherwise a candidate with
+                    // a stale log and a fast clock keeps resetting the up-to-date nodes that could
+                    // win, and no election ever succeeds.
+                    electionElapsed = keptElapsed;
+                    randomizedElectionTimeout = keptTimeout;
+                }
             }
         } else if (m.term() < term) {
-            if ((config.checkQuorum() || config.preVote()) && (m instanceof AppendEntries || m instanceof Heartbeat)) {
-                // A stale leader: tell it about the newer term so it steps down. Without this, a
-                // leader partitioned away and back could keep disrupting elections.
+            if (m instanceof AppendEntries || m instanceof Heartbeat || m instanceof InstallSnapshot) {
+                // A stale leader: tell it about the newer term so it steps down (Raft Figure 2).
+                // Staying silent can deadlock: a node that sees the leader as a learner never sends
+                // it vote requests, so this reply is the only way the leader learns the term.
                 send(new AppendEntriesResponse(id, m.from(), term, false, 0, -1, 0, 0));
-            } else if (m instanceof RequestVote rv && rv.preVote()) {
-                send(new RequestVoteResponse(id, m.from(), term, false, true));
+            } else if (m instanceof RequestVote rv) {
+                // Reject with our term so a lagging candidate catches up (Raft Figure 2). Ignoring
+                // it can livelock: a candidate we never send to (we see it as a learner) would
+                // keep campaigning in terms we have already passed.
+                send(new RequestVoteResponse(id, m.from(), term, false, rv.preVote()));
             }
             return;
         }

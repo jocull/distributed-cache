@@ -1,0 +1,31 @@
+package com.github.jocull.raftcache.sim;
+
+/** Kinds of trouble the simulator's nemesis can cause. */
+public enum Fault {
+    /** Random message loss and duplication on every link, all the time. */
+    LOSSY_NETWORK,
+    /** Network splits: isolate a node or the leader, random bipartitions, one-way links. */
+    PARTITION,
+    /** Bursts of heavy message loss. */
+    DROP_BURST,
+    /** A node's links become several times slower for a while. */
+    SLOW_NODE,
+    /** A process freezes (like SIGSTOP or a long GC pause) and later resumes with its memory intact. */
+    PAUSE,
+    /** A process dies and loses its memory; an operator replaces it with a new member (docs/PLAN.md D1). */
+    CRASH,
+    /** Nodes tick at different rates. */
+    CLOCK_DRIFT,
+    /** The leader is asked to hand leadership to another voter. */
+    LEADERSHIP_TRANSFER,
+    /**
+     * A newly elected leader sometimes loses its network within milliseconds, before its first
+     * entries have replicated. Produces the narrow interleavings behind bugs like Raft's
+     * Figure 8 that random fault timing almost never hits.
+     */
+    LEADER_ISOLATION_ON_ELECTION;
+
+    public static java.util.EnumSet<Fault> all() {
+        return java.util.EnumSet.allOf(Fault.class);
+    }
+}

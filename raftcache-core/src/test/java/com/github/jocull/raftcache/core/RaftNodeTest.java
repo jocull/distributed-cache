@@ -152,6 +152,45 @@ class RaftNodeTest {
         assertEquals(7, r.term(), "the stale leader must hear about term 7");
     }
 
+    @Test
+    void staleLeaderLearnsNewTermEvenWithoutCheckQuorum() {
+        final RaftNode n1 = RaftNode.bootstrap("n1", THREE, NO_PREVOTE, new Random(1));
+        n1.step(new AppendEntries("n2", "n1", 7, 0, 0, List.of(), 0));
+        n1.ready();
+        n1.step(new AppendEntries("n3", "n1", 3, 0, 0, List.of(), 0));
+        final AppendEntriesResponse r = (AppendEntriesResponse) n1.ready().messages().get(0);
+        assertEquals(7, r.term());
+    }
+
+    @Test
+    void staleCandidateIsToldTheCurrentTerm() {
+        final RaftNode n1 = RaftNode.bootstrap("n1", THREE, NO_PREVOTE, new Random(1));
+        n1.step(new AppendEntries("n2", "n1", 7, 0, 0, List.of(), 0));
+        n1.ready();
+        n1.step(new RequestVote("n3", "n1", 4, 0, 0, false, false));
+        final RequestVoteResponse r = (RequestVoteResponse) n1.ready().messages().get(0);
+        assertFalse(r.granted());
+        assertEquals(7, r.term(), "the candidate must learn it is behind");
+    }
+
+    @Test
+    void rejectedHigherTermVoteRequestDoesNotResetTheElectionTimer() {
+        // n1 has the longer log; n2 keeps campaigning in ever higher terms but cannot win.
+        final RaftNode n1 = RaftNode.bootstrap("n1", THREE, NO_PREVOTE, new Random(1));
+        n1.step(new AppendEntries("n3", "n1", 1, 0, 0, List.of(command(1, 1, "a"), command(2, 1, "b")), 0));
+        n1.ready();
+        long t = 1;
+        for (int tick = 0; tick < 2 * NO_PREVOTE.electionTicks(); tick++) {
+            n1.tick();
+            if (n1.role() == Role.CANDIDATE) {
+                return; // the stale candidate's requests did not hold n1 back
+            }
+            n1.step(new RequestVote("n2", "n1", ++t, 0, 0, false, false));
+            n1.ready();
+        }
+        throw new AssertionError("n1 never campaigned; stale vote requests kept resetting its timer");
+    }
+
     // endregion
 
     // region Log replication
