@@ -55,8 +55,10 @@ The plan to finish the project, with an evaluation of the original code, lives i
 | Module | What it is |
 |---|---|
 | `raftcache-core` | The Raft consensus core: a pure, single-threaded state machine with no threads, clocks, I/O or dependencies |
-| `raftcache-sim` | A deterministic simulator that runs whole clusters in virtual time with injected faults, and checks safety, linearizability and liveness |
-| `raftcache-legacy` | The original partitioned map, kept until the cache state machine replaces it |
+| `raftcache-cache` | The cache state machine every replica applies: versioned values with metadata, compare-and-set, TTL on a replicated clock, memory-bounded eviction, client sessions for exactly-once retries, snapshots |
+| `raftcache-sim` | A deterministic simulator that runs whole clusters, each node running the real cache, in virtual time with injected faults, and checks safety, linearizability and liveness |
+
+The original prototype (its Raft, topology and partitioned map) was replaced by these modules; git history keeps it.
 
 Building and testing
 =====================
@@ -72,7 +74,7 @@ The test suite runs a 200-seed simulation sweep. Run larger sweeps with `SimRunn
 
 ```sh
 mvn -q install -DskipTests
-CP=raftcache-sim/target/classes:raftcache-core/target/classes
+CP=raftcache-sim/target/classes:raftcache-cache/target/classes:raftcache-core/target/classes
 
 # 100,000 seeds across 3-, 5- and 7-node clusters, in parallel
 java -cp $CP com.github.jocull.raftcache.sim.SimRunner --seeds 100000 --nodes 3,5,7
@@ -82,6 +84,7 @@ java -cp $CP com.github.jocull.raftcache.sim.SimRunner --replay 1234 --trace
 
 # check the simulator still catches a deliberately re-introduced bug
 java -cp $CP com.github.jocull.raftcache.sim.SimRunner --seeds 1000 --mutation COUNT_REJECTED_VOTES
+java -cp $CP com.github.jocull.raftcache.sim.SimRunner --seeds 300 --mutation SKIP_SESSION_DEDUP
 ```
 
 Every run is reproducible from its seed: a failing seed replays identically.

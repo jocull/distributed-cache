@@ -351,9 +351,13 @@ public final class Simulation {
         if (!node.paused) {
             node.raft.tick();
             // A leader keeps the replicated clock moving: if it has stamped nothing for a tick
-            // interval, it proposes a bare clock tick.
-            // Ticks stop with the clients, so the cluster can go quiet and converge before the end.
+            // interval, it proposes a bare clock tick. Only with its log fully committed: the
+            // clock moves when entries commit, so a tick behind a backlog adds load and nothing
+            // else, and under overload it would compete with client writes (seen as throughput
+            // collapse on slow, lossy configurations). Ticks stop with the clients, so the
+            // cluster can go quiet and converge before the end.
             if (cfg.clockTickMs() > 0 && clientsActive && node.raft.role() == Role.LEADER
+                    && node.raft.commitIndex() >= node.raft.lastIndex()
                     && now - node.lastStampMs >= cfg.clockTickMs()) {
                 try {
                     propose(node, new CacheCommand.Tick());
@@ -699,10 +703,13 @@ public final class Simulation {
     private void respond(Op op, CacheResult r) {
         if (op.type == Op.Type.REGISTER) {
             if (r instanceof CacheResult.SessionRegistered s) {
-                final Client c = clients.get(op.client);
-                c.session = s.sessionId();
-                c.seq = 0;
-                trace("client c" + c.id + " registered session " + s.sessionId());
+                op.writtenVersion = s.sessionId();
+                if (op.client >= 0) {
+                    final Client c = clients.get(op.client);
+                    c.session = s.sessionId();
+                    c.seq = 0;
+                    trace("client c" + c.id + " registered session " + s.sessionId());
+                }
             }
             complete(op, Op.Status.OK);
             return;
@@ -1195,17 +1202,35 @@ public final class Simulation {
 
     /** Proposes a write through {@code nodeId}, recording it in the checked history. */
     Op write(String nodeId, String key, String value) {
-        final SimNode n = nodes.get(nodeId);
+        return write(nodeId, key, value, CacheCommand.NO_SESSION, 0);
+    }
+
+    /** A write in a client session; proposing the same session and sequence again is a retry. */
+    Op write(String nodeId, String key, String value, long session, long seq) {
         final Op op = new Op(history.size(), Op.SCRIPTED, Op.Type.WRITE, key, value, 0, 0);
+        op.session = session;
+        op.seq = seq;
+        submit(nodeId, op);
+        history.add(op);
+        return op;
+    }
+
+    /** Registers a session through {@code nodeId}; once OK, the op's {@code writtenVersion} is its id. */
+    Op registerSession(String nodeId) {
+        final Op op = new Op(-1, Op.SCRIPTED, Op.Type.REGISTER, "", null, 0, 0);
+        submit(nodeId, op);
+        return op;
+    }
+
+    private void submit(String nodeId, Op op) {
+        final SimNode n = nodes.get(nodeId);
         final Proposal p = propose(n, command(op));
         op.attempts = 1;
         n.pendingWrites.put(p.index(), new SimNode.Pending(op, p.term(), 1));
         op.proposedIndex = p.index();
         op.proposedTerm = p.term();
         op.invokeMs = now;
-        history.add(op);
         drain(n);
-        return op;
     }
 
     /** Runs the end-of-run checks (linearizability; safety is checked continuously). */

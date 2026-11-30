@@ -156,6 +156,47 @@ class ScenarioTest {
 
     // endregion
 
+    // region Cache
+
+    /**
+     * A client's write commits, but the client never hears back and retries, with the same
+     * session and sequence number, at the next leader. The retry must return the original
+     * result rather than writing again (Raft thesis §6.3).
+     */
+    @ParameterizedTest
+    @ValueSource(longs = {1, 2, 3})
+    void aRetryAfterFailoverReturnsTheOriginalResultInsteadOfWritingAgain(long seed) {
+        final Simulation sim = Simulation.scripted(config(seed, 3));
+        final String first = awaitLeader(sim);
+        final Op reg = sim.registerSession(first);
+        sim.runFor(200);
+        assertEquals(Op.Status.OK, reg.status);
+        final long session = reg.writtenVersion;
+
+        final Op original = sim.write(first, "k", "v", session, 1);
+        sim.runFor(200); // committed and applied everywhere
+        assertEquals(Op.Status.OK, original.status);
+        final long version = original.writtenVersion;
+
+        sim.isolate(first);
+        sim.runFor(1500);
+        final String second = awaitLeader(sim);
+        assertNotEquals(first, second);
+        sim.write(second, "other", "x"); // the log moves on
+        final Op retry = sim.write(second, "k", "v", session, 1);
+        sim.runFor(200);
+        assertEquals(Op.Status.OK, retry.status);
+        assertEquals(version, retry.writtenVersion, "the retry reports the original write");
+        assertEquals(version, sim.node(second).sm.get("k").orElseThrow().version(), "and did not write again");
+
+        sim.healNetwork();
+        sim.runFor(1000);
+        final SimResult result = sim.finishScripted();
+        assertTrue(result.passed(), result::report);
+    }
+
+    // endregion
+
     // region Raft paper Figure 8
 
     /**

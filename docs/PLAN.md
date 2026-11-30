@@ -149,6 +149,25 @@ Each phase ends with exit criteria that are tests, not feelings. Later phases do
 - Commands: get, put, delete, compare-and-set (by version), expire/TTL. The version is the Raft log index. TTL is deterministic: the leader stamps time into the log entry, and expiry is applied by replicated commands, never by local clocks. Client sessions deduplicate retries so each write applies exactly once (thesis §6.3). State-machine snapshots.
 - Memory limits: eviction decisions must be identical on every replica, so the leader proposes evictions as log entries.
 - *Exit:* linearizability checker green on simulated histories with faults; snapshot/restore equivalence tested.
+- ✅ **Done 2026-11-30.** New module `raftcache-cache` (zero dependencies, 940 lines); `raftcache-legacy` removed (git history keeps it). Results:
+  - **Commands:** put (with metadata and TTL), delete, compare-and-set and conditional delete by version, session registration, and a clock tick. Reads are local `get`s behind Raft ReadIndex. Versions are log indexes. Commands use a versioned binary encoding with a pinned test vector; Phase 4's protobuf is the client wire format, and this stays the log and snapshot format.
+  - **Time:** a replicated clock, the largest leader timestamp in the log, which never moves backwards when a new leader's clock is behind. Entries expire when an applied command moves that clock past their deadline. An idle leader proposes a tick, so expiry precision is the tick interval.
+  - **Eviction (D7):** least recently *written* first, decided from the log alone, so every replica evicts the same entries at the same index without extra log entries. The plan said the leader would propose evictions; that is only needed for an order replicas can't see, like least recently *read* (true LRU), because reads aren't replicated. A value bigger than the whole budget is rejected.
+  - **Sessions (thesis §6.3):** retries with the same session and sequence number return the remembered response. Sessions expire by inactivity in replicated time, or least-recently-active first past a cap.
+  - **Tests:** 32 in the module. They cover each behavior, codec round trips and corruption fuzzing, and a reference model checked after every command of 300 random logs (results, removals, contents and memory accounting). Two more properties: at-most-once execution, and **snapshot/restore equivalence**, where a replica restored from a snapshot at any point of a random log stays byte-identical to the original.
+  - **In the simulator:** every node runs the real cache. Clients register sessions and retry across failovers. Leaders stamp from clocks skewed up to ±2 s. Swarm settings include memory budgets small enough to evict constantly and sessions short enough to expire mid-request.
+  - **New checks in the simulator:**
+    - The linearizability checker models versioned registers. Evictions and expiries enter the history as removals of an exact version.
+    - Every replica must produce the same result and removals at each index.
+    - A session request may execute only once, and its response must be that execution's result.
+    - Coverage counters assert that sweeps exercise eviction, expiry, deduplicated retries, expired sessions and snapshot installs.
+    - A scripted scenario retries a committed write at the next leader and must get the original version back.
+  - **Reintroduced cache bugs** (`CacheMutation`): all 3 are caught by random seeds. Skipping session deduplication breaks exactly-once; ignoring the version check breaks linearizability; leaving sessions out of snapshots causes replica divergence.
+  - **Sweep:** **100,000 seeds, 0 failures** (seeds 1–100,000, 3/5/7 nodes, every fault type, every node running the cache; 194.4 million successful client operations, 142 s on 16 threads). The 7 Raft `TestMutation`s are still all caught. Local CI build (`mvn -B -ntp clean verify`): BUILD SUCCESS in 12.8 s, 98 tests (core 24, cache 32, sim 42), SpotBugs 0, Spotless clean.
+  - **What the sweeps taught:**
+    - A leader proposes a clock tick only when it has been idle for the tick interval *and* its log is fully committed. The first 100,000-seed sweep failed 5 seeds, all liveness and none safety, on slow, lossy configurations (one entry per append, reordering network). Ticks every 50 ms were taking the log's whole replication capacity, commit latency passed the client timeout, and retries piled on. A tick behind a backlog does nothing useful, since the clock only moves when entries commit. With the rule, at most one tick is ever in flight. The server (Phase 5) follows the same rule.
+    - Learners are promoted within 8 entries of the commit index, since an exact match never happens while the log keeps growing (thesis §4.2.1).
+    - Ticks stop with the clients, so the end-of-run convergence check sees a quiet cluster.
 
 **Phase 4: Wire protocol and networking** (README phase 3)
 - Protobuf schemas for the peer and client protocols with explicit versioning and compatibility rules. gRPC for the client API (generated clients in most languages); peer transport behind the core's message interface (gRPC streams or Netty with length-prefixed frames, decided by benchmark).
@@ -185,8 +204,6 @@ Deferred, pending D4: write-behind or eviction "to a consistent store" (README g
 
 ### 5. Open decisions (need your call)
 
-| # | Decision | Recommendation |
-|---|---|---|
 | # | Decision | Status |
 |---|---|---|
 | D0 | **Consensus core.** Rewrite or patch? | ✅ Decided 2026-11-30: rewrite as a deterministic state machine driven by a simulator. |
@@ -196,6 +213,7 @@ Deferred, pending D4: write-behind or eviction "to a consistent store" (README g
 | D4 | **"Expire to a consistent store."** Which store, and is it in scope? | ❓ Open. Suggest deferring until after Phase 8, behind a store interface. |
 | D5 | **Deployment target.** Kubernetes, VMs, or both? | ❓ Open. Determines the Phase 10 packaging. |
 | D6 | **JDK floor.** | ✅ Decided 2026-11-30: Java 17. |
+| D7 | **Eviction order** under a memory limit. | ✅ Defaulted 2026-11-30 (Phase 3): least recently written, computed from the log so replicas agree with no extra entries. True LRU (least recently read) is possible later by having the leader propose evictions, since reads aren't replicated. Change it if your workloads need LRU. |
 
 ### 6. Working agreement
 
@@ -210,4 +228,5 @@ Deferred, pending D4: write-behind or eviction "to a consistent store" (README g
 | Evaluation | Done (this document) |
 | 0 Foundation | ✅ Done 2026-11-30 |
 | 1 Raft core + simulator | ✅ Done 2026-11-30 (100,000 seeds, 0 failures) |
-| 2–10 | Not started. Next up is Phase 3, the cache state machine (Phase 2, disk, is deferred per D1). D2, D4 and D5 aren't needed until Phase 9 or later. |
+| 3 Cache state machine | ✅ Done 2026-11-30 (100,000 seeds, 0 failures; all 3 cache mutations caught) |
+| 2, 4–10 | Not started. Next up is Phase 4, the wire protocol and networking (Phase 2, disk, is deferred per D1). D2, D4 and D5 aren't needed until Phase 9 or later. |

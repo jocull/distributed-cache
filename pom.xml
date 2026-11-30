@@ -13,7 +13,6 @@
         <module>raftcache-core</module>
         <module>raftcache-cache</module>
         <module>raftcache-sim</module>
-        <module>raftcache-legacy</module>
     </modules>
 
     <properties>
