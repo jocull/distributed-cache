@@ -7,6 +7,9 @@ import java.io.DataOutputStream;
 import java.io.EOFException;
 import java.io.IOException;
 import java.io.UncheckedIOException;
+import java.nio.ByteBuffer;
+import java.nio.charset.CharacterCodingException;
+import java.nio.charset.CodingErrorAction;
 import java.nio.charset.StandardCharsets;
 import java.util.SortedMap;
 import java.util.TreeMap;
@@ -163,7 +166,7 @@ public final class CacheCodec {
         return switch (tag) {
             case R_REGISTERED -> new CacheResult.SessionRegistered(in.readLong());
             case R_WRITTEN -> new CacheResult.Written(in.readLong());
-            case R_DELETED -> new CacheResult.Deleted(in.readBoolean());
+            case R_DELETED -> new CacheResult.Deleted(readBoolean(in));
             case R_CONDITION -> new CacheResult.ConditionFailed(in.readLong());
             case R_TOO_LARGE -> new CacheResult.TooLarge(in.readLong(), in.readLong());
             case R_EXPIRED -> new CacheResult.SessionExpired();
@@ -220,8 +223,24 @@ public final class CacheCodec {
         writeBytes(out, s.getBytes(StandardCharsets.UTF_8));
     }
 
+    /** Strict UTF-8: malformed bytes are rejected, not replaced, so decoding is one-to-one. */
     static String readString(DataInputStream in) throws IOException, MalformedException {
-        return new String(readBytes(in), StandardCharsets.UTF_8);
+        try {
+            return StandardCharsets.UTF_8.newDecoder()
+                    .onMalformedInput(CodingErrorAction.REPORT).onUnmappableCharacter(CodingErrorAction.REPORT)
+                    .decode(ByteBuffer.wrap(readBytes(in))).toString();
+        } catch (CharacterCodingException e) {
+            throw new MalformedException("invalid UTF-8");
+        }
+    }
+
+    /** Exactly 0 or 1, as DataOutputStream.writeBoolean writes it. */
+    static boolean readBoolean(DataInputStream in) throws IOException, MalformedException {
+        final byte b = in.readByte();
+        if (b != 0 && b != 1) {
+            throw new MalformedException("boolean byte " + b);
+        }
+        return b == 1;
     }
 
     static void writeMetadata(DataOutputStream out, SortedMap<String, String> metadata) throws IOException {
@@ -239,7 +258,11 @@ public final class CacheCodec {
         }
         final TreeMap<String, String> m = new TreeMap<>();
         for (int i = 0; i < n; i++) {
-            m.put(readString(in), readString(in));
+            final String key = readString(in);
+            if (!m.isEmpty() && key.compareTo(m.lastKey()) <= 0) {
+                throw new MalformedException("metadata keys out of order or repeated");
+            }
+            m.put(key, readString(in));
         }
         return m;
     }

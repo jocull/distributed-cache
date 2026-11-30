@@ -1,0 +1,69 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<project xmlns="http://maven.apache.org/POM/4.0.0"
+         xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
+         xsi:schemaLocation="http://maven.apache.org/POM/4.0.0 http://maven.apache.org/xsd/maven-4.0.0.xsd">
+    <modelVersion>4.0.0</modelVersion>
+
+    <parent>
+        <groupId>com.github.jocull</groupId>
+        <artifactId>raftcache-parent</artifactId>
+        <version>0.1-SNAPSHOT</version>
+    </parent>
+
+    <!--
+        Coverage-guided fuzzing (Jazzer) of every decoder that takes bytes from outside a node:
+        peer frames, client requests, log entries and snapshots. A normal build replays the
+        corpus in src/test/resources as regression tests. To fuzz:
+            JAZZER_FUZZ=1 mvn -pl raftcache-fuzz test -Dtest='DecoderFuzzTest#peerFrames'
+        (each target runs for its maxDuration; crashes are saved next to the corpus).
+    -->
+    <artifactId>raftcache-fuzz</artifactId>
+
+    <dependencies>
+        <dependency>
+            <groupId>com.github.jocull</groupId>
+            <artifactId>raftcache-transport</artifactId>
+            <version>${project.version}</version>
+            <scope>test</scope>
+        </dependency>
+        <dependency>
+            <groupId>com.code-intelligence</groupId>
+            <artifactId>jazzer-junit</artifactId>
+            <version>0.29.1</version>
+            <scope>test</scope>
+        </dependency>
+        <dependency>
+            <groupId>org.junit.jupiter</groupId>
+            <artifactId>junit-jupiter</artifactId>
+            <scope>test</scope>
+        </dependency>
+    </dependencies>
+
+    <build>
+        <plugins>
+            <plugin>
+                <groupId>org.apache.maven.plugins</groupId>
+                <artifactId>maven-surefire-plugin</artifactId>
+                <configuration>
+                    <systemPropertyVariables>
+                        <!-- Coverage feedback from the decoders themselves, not just the test class. -->
+                        <jazzer.instrumentation_includes>com.github.jocull.raftcache.**:com.google.protobuf.**</jazzer.instrumentation_includes>
+                    </systemPropertyVariables>
+                </configuration>
+            </plugin>
+            <plugin>
+                <groupId>com.diffplug.spotless</groupId>
+                <artifactId>spotless-maven-plugin</artifactId>
+            </plugin>
+            <plugin>
+                <groupId>org.apache.maven.plugins</groupId>
+                <artifactId>maven-compiler-plugin</artifactId>
+                <configuration>
+                    <compilerArgs combine.children="append">
+                        <arg>-Werror</arg>
+                    </compilerArgs>
+                </configuration>
+            </plugin>
+        </plugins>
+    </build>
+</project>

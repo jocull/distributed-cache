@@ -400,7 +400,14 @@ public final class CacheStateMachine {
         return bytes.toByteArray();
     }
 
-    /** Replaces all state with a snapshot. On malformed input, throws and leaves state unchanged. */
+    /**
+     * Replaces all state with a snapshot. On malformed input, throws and leaves state unchanged.
+     * Accepts exactly what {@link #snapshot()} writes (keys and session ids in increasing order,
+     * no repeats, unique versions, canonical booleans), so restoring is one-to-one: two replicas
+     * can't read the same bytes into different states, and a damaged snapshot can't slip in
+     * half-sensible accounting (a repeated key once counted its bytes twice; fuzzing found the
+     * looser reader).
+     */
     public void restore(byte[] snapshot) {
         final TreeMap<String, Item> newItems = new TreeMap<>();
         final TreeMap<Long, String> newWriteOrder = new TreeMap<>();
@@ -419,15 +426,25 @@ public final class CacheStateMachine {
             }
             newApplied = in.readLong();
             newClock = in.readLong();
-            newClockStarted = in.readBoolean();
+            newClockStarted = CacheCodec.readBoolean(in);
             newLimits = CacheCodec.readLimits(in);
             final int itemCount = in.readInt();
+            if (itemCount < 0 || newApplied < 0 || newClock < 0) {
+                throw new IllegalArgumentException("negative count, index or clock");
+            }
             for (int i = 0; i < itemCount; i++) {
                 final String key = CacheCodec.readString(in);
+                CacheCommand.validateKey(key);
+                if (!newItems.isEmpty() && key.compareTo(newItems.lastKey()) <= 0) {
+                    throw new IllegalArgumentException("keys out of order or repeated");
+                }
                 final byte[] value = CacheCodec.readBytes(in);
                 final SortedMap<String, String> metadata = CacheCodec.readMetadata(in);
                 final long version = in.readLong();
                 final long expiresAt = in.readLong();
+                if (version < 1 || version > newApplied || newWriteOrder.containsKey(version) || expiresAt < 0) {
+                    throw new IllegalArgumentException("bad version " + version + " or expiry " + expiresAt);
+                }
                 final long size = entrySize(key, value.length, metadata);
                 newItems.put(key, new Item(value, metadata, version, expiresAt, size));
                 newWriteOrder.put(version, key);
@@ -437,11 +454,17 @@ public final class CacheStateMachine {
                 newUsed += size;
             }
             final int sessionCount = in.readInt();
+            if (sessionCount < 0) {
+                throw new IllegalArgumentException("negative session count");
+            }
             for (int i = 0; i < sessionCount; i++) {
                 final long id = in.readLong();
                 final long lastSeq = in.readLong();
                 final long lastActive = in.readLong();
-                final CacheResult lastResult = in.readBoolean() ? CacheCodec.readResult(in) : null;
+                if (id < 1 || (!newSessions.isEmpty() && id <= newSessions.lastKey()) || lastSeq < 0 || lastActive < 0) {
+                    throw new IllegalArgumentException("bad session " + id);
+                }
+                final CacheResult lastResult = CacheCodec.readBoolean(in) ? CacheCodec.readResult(in) : null;
                 newSessions.put(id, new Session(id, lastSeq, lastResult, lastActive));
                 newActivity.add(new SessionActivity(lastActive, id));
             }
