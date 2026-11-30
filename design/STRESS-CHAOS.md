@@ -20,32 +20,61 @@ down on restore with **no torn value on any key**); **S5** seals two nodes (quor
 1 of 3) — **zero new write ACKs during the window** (the §8 hard bar, asserted on the
 in-window resolved-writes delta vs the in-flight grace — observed, not inferred), verbs fail
 and are counted (abandons expected, reported, never a bar), cluster re-live on restore, then
-the S1-style byte-exact durability pass over the window boundary; at-most-one-leader-per-term
+the S1-style durability pass over the window boundary (the verifier's sound per-key
+invariant); at-most-one-leader-per-term
 holds after every restore — full suite **512 tests / 0 failed / 1 skip** (the skip is
-pre-existing), wall 05:58). Stage 4 continues per §9; the parallel D-track is still at its
-first stage.
+pre-existing), wall 05:58), **stage 4 LANDED 2026-11-30** (the commit adding
+`StressScenarioS6Test` + the fixes below: **S6** churn soak — R = 3 kill/restart rounds
+on the seeded phase-fraction schedule, each round ending exactly one leader / ≤ 1 leader
+per term with zero impossible values, and the post-soak sound per-key invariant green on
+all 4096 keys across all three live slots (0 retries, 0 abandoned; p99 ack 13–14 ms vs
+the ≤ 250 ms soft SLO — MET). Landing required two production fixes: (1) the dialer side
+no longer crashes on a peer re-dialing with a fresh address after a hard stop — an
+Introduction/Announce for a connection whose handler is already dispatched is dropped
+with a WARN and the channel kept up (fail-closed otherwise); (2) the leader no longer
+sends AppendEntries to a connection whose remote identity is still unestablished (the
+"Expected Acknowledgement … got InstallSnapshot" peer-state desync). It also exposed the
+pre-landing red run's root cause, which was **harness-side**: `StressCluster.restart()`
+closed the survivors' facades *before* rebuilding them, opening a zero-bridge window on
+the leader's event bus in which a commit could be ACKed, apply nowhere, and compact out
+of reach — now each survivor's replacement facade (bridge subscribed) is built before its
+old one is closed. The verifier's bar 3 was generalized at the same time: the byte-exact
+last-ACK-wins fold was unsound under concurrent same-key writes (the leader dispatches
+ACKs asynchronously, so ACK order is not commit order) and is retired in favor of the
+sound per-key invariant — convergent (present, value) on every live node, no value the
+run never put, a resolved put with no resolved delete implies presence, the last two
+gated on no-abandoned. Considered and **skipped**: making the leader's snapshot-send
+boundary sticky beyond the payload position — `EventBus.publish` is synchronous, so on
+the leader `applied == committed` whenever a bridge is subscribed, and the one path to
+a boundary beyond the payload was exactly the zero-bridge window the harness fix
+closes. Full suite **513 tests / 0 failed / 1 skip**, wall 06:56, scenario clocks
+4:00 on the soft harness budget). The parallel D-track is still at its first stage; S7
+stays deferred per §9 stage 5.
 Companion to `REMOTE-CLIENT-D-PROCESS-BOUNDARY.md` (the two share the workload driver).
 
 ## Quick read (TLDR) — what it is, what's live, how to run it
 
 **One paragraph.** It stands up a production-shaped 3-node Raft cache **over real sockets**,
 drives it with a concurrent mixed workload (put / get / delete / expire over 4096 keys, 4
-writer threads, values derived deterministically as `key ‖ seq ‖ seed`), and verifies
-byte-exactly against a per-operation journal: every byte the clients wrote is journaled, and the
-expected value of each key is re-derived from that journal after quiesce and compared against
+writer threads, values derived deterministically as `key ‖ seq ‖ seed`), and verifies against
+a per-operation journal: every byte the clients wrote is journaled, and each key's state is
+checked against that journal after quiesce (the sound per-key invariant — see §5 bar 3) on
 **every live node across the entire key space** (no sampling). It proves **Raft-level
 durability** — an ACKed op survives failover — not disk durability (the state machine is
 in-memory; the durable-store work is user-deferred).
 
-**What is live today (stage 1):** scenario **S0** — the *healthy cluster* baseline (§6): a 30 s
-mixed load, then verify. The hard bars (§5) all fail the test if violated:
+**What is live today (stages 1–4):** scenarios **S0–S6** — the *healthy cluster* baseline (S0),
+the kill family (S1 leader, S2 non-leader), the seal family (S3 non-leader, S4 leader,
+S5 quorum lost), and the S6 churn soak (§6). S0 in words: a 30 s mixed load, then verify.
+The hard bars (§5) all fail the test if violated:
 
-1. **zero abandoned writes** (the soundness premise of the fold);
+1. **zero abandoned writes** (the soundness premise of the per-key invariant);
 2. **zero impossible values** — every readback/GET only ever returned a value this run put;
 3. **at-most-one-leader-per-term** — the split-brain net;
 4. **convergence** — every node applied to the leader's applied index;
-5. **the 100 % byte-exact fold** — per-key last-wins journal fold == every node's local view,
-   entire key space.
+5. **the sound per-key invariant over the entire key space** (no sampling) — every live node
+   agrees on (present, value); a present value is one this run's resolved puts established;
+   a resolved put with no resolved delete implies presence.
 
 Plus a **soft SLO** (p99 write-ACK ≤ 250 ms), which is *reported, never gated* (`SCOPE.md` #4).
 
@@ -169,7 +198,8 @@ Everything below is **committed code**, cited by path; the harness is mostly com
   This models "a collection of stress apps hitting the servers", not one connection.
 - **Keyspace / values:** K = 4096 keys (configurable); values ≤ 256 B, **deterministically
   derived**: `value(key, seq) = hex(key) ‖ seq ‖ seed`. Every byte a client writes exists in
-  its ledger, so verification is byte-exact against the journal — no sampling needed.
+  its ledger, so verification is exact against the journal (the sound per-key invariant,
+  §5 bar 3) — no sampling needed.
 - **Operation mix** (driven by a `SecureRandom(seed)` stream): `put` 60% / `get` 20% /
   `delete` 10% / `expire` 10%. **TTLs are set ≥ run + 60 s** so expiration never flips a
   key's expected state mid-scenario; the expiration *path* itself is pinned deterministically
@@ -189,10 +219,14 @@ Everything below is **committed code**, cited by path; the harness is mostly com
   *quorum-loss windows are different* — the director pauses new ops and retries on those
   windows are suppressed (a minority must be allowed to fail verbs, that is the assertion).
   The ledger therefore records only **resolved** ops (ACKed) plus a bounded count of
-  abandoned ones, and the key's expected final state is exactly the last-wins fold of
+  abandoned ones, and models the key's expected final state as the last-wins fold of
   resolved ops. This is a deliberate, *documented* harness policy (a cache write retried to
   a fresh value is benign last-writer-wins), not a protocol claim — the protocol's actual
-  "timed-out-but-maybe-committed" semantics are exercised and counted, never hidden.
+  "timed-out-but-maybe-committed" semantics are exercised and counted, never hidden. The
+  *verifier* does not demand that exact fold: the leader dispatches ACKs asynchronously, so
+  ACK order is not commit order, and it checks the sound invariant over the ledger instead
+  (§5 bar 3) — which holds whenever the true committed state is the ledger's, and adds the
+  no-impossible-value and direction bars on top.
 
 ## 5. Verification layer
 
@@ -206,7 +240,14 @@ Continuous (throughout every scenario):
 
 End-of-scenario (after quiesce, on the live leader, then cross-node):
 
-3. **Durability:** every ACKed op is reflected in the final fold (last-wins per key);
+3. **Durability + correctness — the sound per-key invariant** (entire key space, no
+   sampling): (a) every live node agrees on (present, value); (b) a present value is one
+   this run's resolved PUTs established; (c) a resolved PUT with no resolved DELETE implies
+   presence. (b) and (c) are gated on the key having *no abandoned* op — an abandoned
+   write may still have committed, and the client cannot recover the cluster's commit
+   order. (The byte-exact last-ACK-wins fold was unsound under concurrent same-key writes —
+   the leader dispatches ACKs asynchronously, so ACK order is not commit order — and is
+   retired; these bars catch every true violation it did.)
 4. **Convergence:** `localViewOf(i, key)` identical across all **live** nodes
    (`awaitAppliedAll` first, then the view scan — a view mismatch where apply indexes match
    is a real bug, reported with the diff);

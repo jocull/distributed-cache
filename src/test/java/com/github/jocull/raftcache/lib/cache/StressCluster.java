@@ -296,6 +296,12 @@ public class StressCluster implements AutoCloseable {
      * rebuilt over a fresh node list that contains the new node object — their old list still
      * holds the terminal old object, whose shut-down executor would reject any call.
      *
+     * <p>Facade-swap discipline: each survivor's replacement facade is constructed
+     * (bridge subscribed) <em>before</em> its old facade is closed. A commit published
+     * during the swap must reach at least one state-machine bridge — a no-bridge window
+     * is a data-loss hole (the entry is ACK'd, applies nowhere, and is later compacted
+     * out of reach), while a two-bridge window is harmless because applies are idempotent.
+     *
      * <p>Bootstrap discipline: the fresh node dials only the survivors (its discovery lists
      * exactly their current addresses, and each {@code openChannel} blocks until the peer's
      * accept handler is installed), and the survivors never re-dial. The fresh node starts
@@ -331,20 +337,29 @@ public class StressCluster implements AutoCloseable {
             managers.set(i, managerNew);
             nodes.set(i, nodeNew);
 
-            // Facade rebuild. Close the survivors' old facades before their replacements
-            // subscribe to the same buses, so no bus entry is ever applied twice.
-            for (int j = 0; j < nodeCount; j++) {
-                if (j != i) {
-                    closeQuietly(caches.get(j));
-                }
-            }
+            // Facade rebuild. For each survivor, CONSTRUCT the replacement facade first
+            // (its bridge subscribes to the node's bus) and only then close the old
+            // facade. The asymmetry is deliberate and is the opposite of the naive
+            // "close first, so no entry is applied twice" instinct: double application is
+            // HARMLESS (put/delete/expire applies into the survivors' shared PartitionMap
+            // are idempotent, and each bridge's forward-only applied bookkeeping stays
+            // coherent on the same ordered stream -- the snapshot install path rebinds to
+            // the authoritative wire boundary anyway), but a NO-BRIDGE window is FATAL:
+            // a commit published into it goes out on a bus whose only state-machine
+            // subscriber is gone, applies nowhere, is still acknowledged to the client,
+            // and is later compacted out of the log -- the key is lost on the leader and
+            // torn cluster-wide at the next snapshot install. (S6 15:08 root cause:
+            // commit(12786) k-3408 published into exactly this window, ACK'd with zero
+            // retries, compacted out, and torn via the leader's snapshot.)
+            final List<RaftNode> clusterNodes = List.copyOf(nodes);
             final PartitionMap mapNew = newMapFor(managerNew.getEventBus());
             maps.set(i, mapNew);
-            final List<RaftNode> clusterNodes = List.copyOf(nodes);
             caches.set(i, new DistributedCache(managerNew.getEventBus(), clusterNodes, mapNew));
             for (int j = 0; j < nodeCount; j++) {
                 if (j != i) {
+                    final DistributedCache previous = caches.get(j);
                     caches.set(j, new DistributedCache(managers.get(j).getEventBus(), clusterNodes, maps.get(j)));
+                    closeQuietly(previous);
                 }
             }
             // Mark the slot live once every object on it is up; a failed restart never flips it.

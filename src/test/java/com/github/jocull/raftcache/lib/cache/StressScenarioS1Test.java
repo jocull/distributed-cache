@@ -35,7 +35,8 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
  *   <li>in-flight ops: the driver's retry budget re-issues them — made concrete by the run's
  *       own bars: zero abandoned writes, zero impossible values (the run finishes with the
  *       leader dead and 2 of 3 nodes carrying all state);</li>
- *   <li>the durability fold survives — the usual §5 bars, now over the two live slots.</li>
+ *   <li>the durability bars survive — the usual §5 bars, now over the two live slots
+ *       (the verifier's sound per-key invariant, over the two survivors).</li>
  * </ul>
  *
  * <p>Why the bars are checked by the chaos thread and not after {@code run()}: the spec's
@@ -201,8 +202,8 @@ class StressScenarioS1Test {
                     verifier.fail("S1", options, report, ledger, failures);
                 }
 
-                // Bars 1–3 — at-most-one-leader-per-term (live slots), convergence, the 100%
-                // byte-exact fold across both survivors (throws after writing
+                // Bars 1–3 — at-most-one-leader-per-term (live slots), convergence, the
+                // sound per-key invariant across both survivors (throws after writing
                 // target/chaos-dump-S1.txt on any failure).
                 verifier.verify(cluster, ledger, options, report, "S1");
             }

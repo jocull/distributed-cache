@@ -3,11 +3,13 @@ package com.github.jocull.raftcache.lib.cache;
 import com.github.jocull.raftcache.lib.client.Verb;
 import com.github.jocull.raftcache.lib.client.WorkloadDriver;
 
+import java.nio.ByteBuffer;
 import java.util.ArrayList;
 import java.util.Collections;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
-import java.util.TreeMap;
+import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.AtomicLong;
 
@@ -18,10 +20,16 @@ import java.util.concurrent.atomic.AtomicLong;
  *
  * <p>The driver keeps only the <b>journal</b> ({@code onResolved}) as its authoritative state;
  * everything else here is the harness's audit surface: the {@code DurabilityLedger} is what
- * {@link StressVerifier} folds ({@link #expectedValues()}, the last-wins per-key fold of
- * {@code initial state = absent}: PUT sets the value, DELETE removes it, EXPIRE changes
- * nothing because the driver's TTL is run + 60 s) and what the scenario test asserts
- * (zero abandons — the soundness premise of the byte-exact fold — and zero RAW violations).
+ * {@link StressVerifier} checks the cluster's final state against, per key. The sound bar is
+ * <em>convergence</em> (every live node agrees), <em>no impossible value</em> (a present value
+ * must be one this run's resolved PUTs established), and <em>direction</em> (a resolved PUT with
+ * no resolved DELETE implies presence) — the last two gated on the key having <em>no
+ * abandoned</em> op ({@link #hasAbandoned(String)}), because an abandoned write may still have
+ * committed. The old byte-exact last-ACK-wins fold was unsound here: the leader dispatches
+ * write ACKs asynchronously (each client's {@code submit(...).whenComplete(...)} continuation
+ * runs on the common pool), so the ACK order the journal records is <em>not</em> guaranteed to
+ * be the cluster's commit order, and two concurrently-ACKed PUTs to one key can fold to the
+ * wrong last value even with zero abandons. It is retired.
  *
  * <p>Thread safety: the driver invokes the hooks concurrently from its T writer threads, so
  * each per-key list is synchronized, the counters are atomic, and the violation/abandon
@@ -48,6 +56,8 @@ public final class DurabilityLedger implements WorkloadDriver.Listener {
     private final Map<String, List<Op>> perKey = new ConcurrentHashMap<>();
     private final List<String> violationSamples = Collections.synchronizedList(new ArrayList<>());
     private final List<String> abandonedSamples = Collections.synchronizedList(new ArrayList<>());
+    /** Keys with at least one abandoned op — the soundness gate for the value/direction bars. */
+    private final Set<String> abandonedKeys = ConcurrentHashMap.newKeySet();
     private final AtomicLong resolvedWrites = new AtomicLong();
     private final AtomicLong retries = new AtomicLong();
     private final AtomicLong abandoned = new AtomicLong();
@@ -71,6 +81,7 @@ public final class DurabilityLedger implements WorkloadDriver.Listener {
 
     @Override
     public void onAbandoned(Verb verb, String key, Throwable lastCause) {
+        abandonedKeys.add(key);
         if (abandoned.incrementAndGet() <= SAMPLE_CAP) {
             abandonedSamples.add(verb + " " + key + " last cause: "
                     + (lastCause == null ? "unknown" : lastCause.getClass().getSimpleName()
@@ -81,12 +92,11 @@ public final class DurabilityLedger implements WorkloadDriver.Listener {
     @Override
     public void onRawViolation(String key, byte[] observed) {
         if (rawViolations.incrementAndGet() <= SAMPLE_CAP) {
-            StringBuilder hex = new StringBuilder();
-            for (int i = 0; i < observed.length && i < 24; i++) {
-                hex.append(String.format("%02x", observed[i]));
-            }
-            if (observed.length > 24) {
-                hex.append("...");
+            // Full hex: the value is short (hex(key) ‖ seq ‖ seed) and the dump must be
+            // readable in 30 seconds (spec §5) — the seq field is the key diagnostic.
+            final StringBuilder hex = new StringBuilder(observed.length * 2);
+            for (byte b : observed) {
+                hex.append(String.format("%02x", b));
             }
             violationSamples.add(key + " -> " + hex + " (" + observed.length + " bytes)");
         }
@@ -106,7 +116,11 @@ public final class DurabilityLedger implements WorkloadDriver.Listener {
         return retries.get();
     }
 
-    /** Writes that failed all attempts: S0 asserts zero (the byte-exact fold's soundness premise). */
+    /**
+     * Writes that failed all attempts: S0 asserts zero (the soundness invariant's premise —
+     * the per-key value/direction bars of {@link StressVerifier#verify} are only demanded
+     * for keys with no abandoned op), S6 reports the count without gating on it.
+     */
     public long abandoned() {
         return abandoned.get();
     }
@@ -136,30 +150,48 @@ public final class DurabilityLedger implements WorkloadDriver.Listener {
     }
 
     /**
-     * The last-wins fold of the journal (§5: the expected final state): for each key the
-     * last applicable resolved op in ACK order — PUT sets the value, DELETE removes it,
-     * EXPIRE changes nothing. Initial state is absent (the harness cluster is fresh).
-     * Returned sorted; keys whose folded state is absent are simply absent from the map.
+     * The values this run's <em>resolved</em> (ACKed) PUTs established for {@code key} — the
+     * "no impossible value" set the verifier folds a present value against. Defensive clones;
+     * empty when the key saw no resolved PUT.
      */
-    public Map<String, byte[]> expectedValues() {
-        final Map<String, byte[]> fold = new TreeMap<>();
-        perKey.forEach((key, ops) -> {
-            final List<Op> snapshot;
-            synchronized (ops) {
-                snapshot = new ArrayList<>(ops);
-            }
-            byte[] current = null;
-            for (Op op : snapshot) {
-                switch (op.verb()) {
-                    case PUT -> current = op.value();
-                    case DELETE -> current = null;
-                    case EXPIRE -> { /* no state change: TTL >= run + 60 s */ }
+    public Set<ByteBuffer> resolvedPutValues(String key) {
+        final List<Op> ops = perKey.get(key);
+        if (ops == null) {
+            return Collections.emptySet();
+        }
+        final Set<ByteBuffer> out = new HashSet<>();
+        synchronized (ops) {
+            for (Op op : ops) {
+                if (op.verb() == Verb.PUT) {
+                    out.add(ByteBuffer.wrap(op.value()));
                 }
             }
-            if (current != null) {
-                fold.put(key, current);
+        }
+        return Collections.unmodifiableSet(out);
+    }
+
+    /** Whether any <em>resolved</em> DELETE landed on {@code key} (the direction bar's input). */
+    public boolean hasResolvedDelete(String key) {
+        final List<Op> ops = perKey.get(key);
+        if (ops == null) {
+            return false;
+        }
+        synchronized (ops) {
+            for (Op op : ops) {
+                if (op.verb() == Verb.DELETE) {
+                    return true;
+                }
             }
-        });
-        return Collections.unmodifiableMap(fold);
+        }
+        return false;
+    }
+
+    /**
+     * Whether {@code key} saw at least one <em>abandoned</em> op (any verb). The soundness
+     * gate: when true, the client cannot rule out that an abandoned write committed last, so
+     * the value-legitimacy and direction bars are relaxed for the key.
+     */
+    public boolean hasAbandoned(String key) {
+        return abandonedKeys.contains(key);
     }
 }

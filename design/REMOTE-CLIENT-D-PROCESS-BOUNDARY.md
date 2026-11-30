@@ -232,8 +232,10 @@ driver, as required:
   prints (human-facing). SLOs reported, never gated — same rule in both docs.
 - Timeout/ledger policy is verbatim `STRESS-CHAOS.md` §4: a timed-out **write** is retried
   (same key, fresh `seq`) up to `maxAttempts` (default 3) before it is recorded as
-  abandoned; the ledger holds only resolved (ACKed) ops plus a bounded abandoned count; a
-  key's expected final state is the last-wins fold of resolved ops. Timed-out/abandoned ops
+  abandoned; the ledger holds only resolved (ACKed) ops plus a bounded abandoned count and
+  models a key's expected final state as the last-wins fold of resolved ops (the verifier
+  checks the sound invariant over the ledger — STRESS-CHAOS §5 bar 3 — because the leader
+  dispatches ACKs asynchronously, so ACK order is not commit order). Timed-out/abandoned ops
   are **counted and reported**, never hidden — the protocol's "timed-out-but-maybe-committed"
   semantics are surfaced, the policy is documented harness behavior, not a protocol claim.
 

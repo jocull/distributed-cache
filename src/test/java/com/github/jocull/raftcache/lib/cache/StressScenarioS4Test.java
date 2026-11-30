@@ -51,10 +51,11 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
  *   <li>at <b>0.70</b> the slot is restored: the old leader receives the higher-term state,
  *       <b>steps down to a follower</b> (pinned by {@code awaitSingleLeader} — after the
  *       step-down exactly one leader remains, at the higher term), and the hard split-brain
- *       headline — <b>no torn value on any key</b> — is the verifier's byte-exact fold across
- *       ALL THREE live slots: whatever the two sides did during the window, the final state
- *       on every node is the same last-wins fold (a minority write the old leader could not
- *       have committed is simply absent from it, never half-present on one node).</li>
+ *       headline — <b>no torn value on any key</b> — is the verifier's sound per-key
+ *       invariant across ALL THREE live slots: whatever the two sides did during the window,
+ *       the final state on every node agrees on (present, value) and that value is one the
+ *       run's resolved puts established (a minority write the old leader could not have
+ *       committed is impossible on any node, never half-present on one).</li>
  * </ul>
  *
  * <p>The old leader STAYS a LEADER zombie at the old term for the whole window (it receives
@@ -327,8 +328,8 @@ class StressScenarioS4Test {
                         WAIT_SECONDS, TimeUnit.SECONDS);
 
                 // The split-brain headline — no torn value on any key: the §5 bars (at-most-one-
-                // leader-per-term, convergence, 100% byte-exact fold) over ALL THREE live slots
-                // (throws after writing target/chaos-dump-S4.txt on any failure).
+                // leader-per-term, convergence, the sound per-key invariant) over ALL THREE
+                // live slots (throws after writing target/chaos-dump-S4.txt on any failure).
                 verifier.verify(cluster, ledger, options, report, "S4");
             }
 

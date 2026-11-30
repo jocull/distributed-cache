@@ -29,7 +29,8 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
  *   <li>a {@code restart(K)} of the victim slot (process-restart semantics: fresh wire
  *       address, empty log, same Raft id) plus quiesce must yield <b>100% convergence</b> —
  *       every live node, victim included, applied to the leader's index and holding the
- *       byte-exact fold across the entire key space — and at-most-one-leader-per-term.</li>
+ *       sound per-key invariant across the entire key space — and at-most-one-leader-
+ *       per-term.</li>
  * </ul>
  *
  * <p>Any bar failure — the run bars as well as the §5 fold — leaves
@@ -122,8 +123,9 @@ class StressScenarioS2Test {
                 // catch-up (log push or snapshot+tail) can take well longer than a poll slice,
                 // which is exactly why the wait polls until every live slot has it.
 
-                // Bars 3–5 — at-most-one-leader-per-term, convergence (victim included), the 100%
-                // byte-exact fold on every node (throws after writing target/chaos-dump-S2.txt on any failure).
+                // Bars 3–5 — at-most-one-leader-per-term, convergence (victim included), the
+                // sound per-key invariant on every node (throws after writing
+                // target/chaos-dump-S2.txt on any failure).
                 verifier.verify(cluster, ledger, options, report, "S2");
             }
 

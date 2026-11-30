@@ -46,8 +46,10 @@ import java.util.concurrent.atomic.AtomicLong;
  *       emitted as ASCII bytes: the hex digits of the key, then the write's sequence
  *       number and the run's seed, each as 16 zero-padded hex digits. Well under the
  *       256 B value bound for the spec'd keyspace. Every byte a client writes thus
- *       exists in the journal, so verification is byte-exact against the ledger (§5) —
- *       no sampling.</li>
+ *       exists in the journal, so verification against the ledger (§5) can check every
+ *       key, not a sample — for a key with zero abandoned ops the cluster's final value
+ *       must be one the journal's resolved PUTs established, and direction holds
+ *       (resolved PUT, no resolved DELETE ⇒ present).</li>
  *   <li><b>Mix</b> — the {@code --mix} tuple over (put, get, delete, expire); default
  *       {@code 6:2:1:1} = the §4 mix (60/20/10/10).</li>
  *   <li><b>TTLs</b> — every EXPIRE sets {@code duration + 60 s}: long enough that
@@ -104,9 +106,11 @@ import java.util.concurrent.atomic.AtomicLong;
  * abandoned attempt either never entered the committed log (client timeout before
  * commit) or sits <em>earlier</em> in the log than the resolved op that superseded it —
  * apply is in log order, so a value never written by a resolved put cannot survive in
- * the final state. The premise holds exactly when <b>zero writes are abandoned</b>;
- * S0 asserts precisely that, which is what licenses the byte-exact fold against the
- * journal.
+ * the final state. The premise holds <em>per key</em> exactly when <b>zero writes to
+ * that key are abandoned</b>; S0 asserts that run-wide (and hence for every key),
+ * which is what licenses the verifier's value-legitimacy and direction bars — demanded
+ * per key, and relaxed to convergence alone for a key that saw an abandoned op
+ * (S6 reports such keys without gating on them).
  *
  * <h2>Scope discipline</h2>
  * The driver <em>reports</em>, never gates: soft SLOs (S0 p99 ACK ≤ 250 ms) live in the
@@ -148,8 +152,12 @@ public final class WorkloadDriver {
         /**
          * A write op was ACKed: committed by a majority <em>and</em> applied on the
          * leader (apply-then-acknowledge, client B). The journal's per-key history is
-         * "resolved ops, ack order" — the expected final state is its last-wins fold:
-         * PUT sets the value, DELETE removes it, EXPIRE changes nothing (TTL ≥ run + 60 s).
+         * "resolved ops, ack order" — but ACK order is <em>not</em> the cluster's commit
+         * order (the leader dispatches ACKs asynchronously), so the harness checks per-key
+         * invariants off the journal instead: convergence on every live node, a present
+         * value ∈ this key's resolved PUT values, and direction (resolved PUT with no
+         * resolved DELETE ⇒ present; EXPIRE is a state no-op, TTL ≥ run + 60 s) — the last
+         * two only for keys with no abandoned op.
          */
         default void onResolved(ResolvedOp op) {
         }

@@ -46,8 +46,8 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
  *       bar targets <em>write</em> verbs only;</li>
  *   <li><b>no ghost commits</b>: an in-window write that ends up abandoned could only
  *       surface as a ghost value if some node had committed it — impossible without a quorum —
- *       so the post-restore fold over ALL THREE live slots (byte-exact vs the ledger's
- *       last-wins fold) is the S1-style durability pass over the window boundary;</li>
+ *       so the post-restore sound per-key invariant over ALL THREE live slots is the
+ *       S1-style durability pass over the window boundary;</li>
  *   <li>at <b>0.70</b> both slots are restored: no new leader was ever elected in the window
  *       (one survivor cannot elect), so the old leader at the old term is still THE leader —
  *       "cluster re-live within budget" (§8 row 255, soft, reported) is the re-joined slots
@@ -234,8 +234,8 @@ class StressScenarioS5Test {
                 }
 
                 // §5 bars 3–5 — at-most-one-leader-per-term, convergence (all three live
-                // slots, both sealed-then-restored ones included), the 100% byte-exact
-                // fold: the S1-style durability pass over the window boundary (throws
+                // slots, both sealed-then-restored ones included), the sound per-key
+                // invariant: the S1-style durability pass over the window boundary (throws
                 // after writing target/chaos-dump-S5.txt on any failure). All three
                 // scripted actions have fired by now, so no slot is sealed during the fold.
                 verifier.verify(cluster, ledger, options, report, "S5");

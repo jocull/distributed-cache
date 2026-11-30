@@ -197,6 +197,21 @@ class RaftNodeBehaviorLeader extends RaftNodeBehavior {
                 new com.github.jocull.raftcache.lib.raft.messages.TermIndex(committedTermIndex.getTerm(), committedTermIndex.getIndex());
 
         self.activeConnections.forEach(c -> {
+            // A connection that has not yet completed its Introduction/Announce handshake
+            // has remoteNodeId == null: the peer's identity is not established. Replicate
+            // NOTHING to it (neither appends nor a snapshot) until it introduces itself.
+            // A fresh accepted connection reports termIndex 0, so the laggard check below
+            // would otherwise classify it as "below the start point" and stream a snapshot
+            // into it. That write races the acceptor's sendLocked(Acknowledgement) (which
+            // deliberately takes no send lock during the handshake) on the SAME socket, so
+            // the peer can read the InstallSnapshot before the handshake Acknowledgement
+            // and fail the dial protocol ("Expected Acknowledgement, got InstallSnapshot").
+            // Skipping the unbound connection lets the handshake + Introduction complete;
+            // once bound, the follower is still a laggard and this same branch sends it on
+            // the next tick.
+            if (c.getRemoteNodeId() == null) {
+                return;
+            }
             if (!c.shouldSendNextEntries(heartbeatTimeoutMillis)) {
                 LOGGER.debug("{} Still waiting for ack before send entries to {} - last send {}, receive {}", self.id, c.getRemoteNodeId(), c.getLastEntriesSent(), c.getLastEntriesAcknowledged());
                 return;

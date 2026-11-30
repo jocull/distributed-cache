@@ -8,13 +8,15 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 import java.io.IOException;
+import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.time.Instant;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.List;
-import java.util.Map;
+import java.util.Set;
 import java.util.concurrent.TimeUnit;
 
 /**
@@ -30,12 +32,17 @@ import java.util.concurrent.TimeUnit;
  *       post-restart signal (a rebuilt facade's bridge starts counting at 0 again),
  *       while the commit position moves only with the full log and is never reset by a
  *       facade swap. The state machine's data itself is bar 3's fold.</li>
- *   <li><b>durability + correctness</b> — the {@code DurabilityLedger} fold (last-wins per
- *       key: PUT sets the value, DELETE removes it, EXPIRE changes nothing) is the
- *       <em>expected final state</em>: each live node's local view must agree for the
- *       <b>entire key space</b> ({@code k-0} .. {@code k-K-1}) — byte-exact, no sampling —
- *       which in one pass covers the durable fold (ack-ordered resolved ops), convergence
- *       (identical view across live nodes), and never-touched keys being absent everywhere.</li>
+ *   <li><b>durability + correctness</b> — the <em>sound</em> invariant per key over the
+ *       <b>entire key space</b> ({@code k-0} .. {@code k-K-1}), no sampling: (a)
+ *       <em>convergence</em> — every live node agrees on (present, value); (b)
+ *       <em>no impossible value</em> — a present value is one this run's resolved PUTs
+ *       established; (c) <em>direction</em> — a resolved PUT with no resolved DELETE implies
+ *       presence. (b) and (c) are gated on the key having <em>no abandoned</em> op, because an
+ *       abandoned write may still have committed and the client cannot recover the cluster's
+ *       commit order. The old byte-exact last-ACK-wins fold was unsound under concurrent
+ *       same-key writes (the leader dispatches ACKs asynchronously, so ACK order is not commit
+ *       order) and is retired; these bars catch every true violation it did and drop the
+ *       false failures.</li>
  * </ol>
  *
  * <p>On any bar failure — whether inside {@link #verify} or reported from a scenario via
@@ -91,47 +98,90 @@ public final class StressVerifier {
                 scenario + ": cluster not converged to leader's committed index " + committedIndex,
                 WAIT_SECONDS, TimeUnit.SECONDS);
 
-        // Bar 3 — the byte-exact fold across the whole key space, every live node
-        // (a hard-stopped slot has no state machine left to read — S1's killed leader).
-        final Map<String, byte[]> expected = ledger.expectedValues();
+        // Bar 3 — the sound per-key invariant across the whole key space (a hard-stopped
+        // slot has no state machine left to read — S1's killed leader). Convergence —
+        // every live node agrees on (present, value) — is demanded of every key. For a key
+        // with at least one <em>abandoned</em> op that is all the client can demand: an
+        // abandoned write may still have committed last, so the value and direction bars
+        // below are unsound for it (the S6 posture: report abandons, do not gate on them).
         final List<String> failures = new ArrayList<>();
         final List<Integer> live = cluster.liveNodes();
         final int keys = options.keySpace();
+        final int first = live.get(0);
         outer:
-        for (int i : live) {
-            for (int k = 0; k < keys; k++) {
-                final String key = "k-" + k;
-                final byte[] want = expected.get(key);
-                if (cluster.localHas(i, key)) {
-                    if (want == null) {
-                        failures.add("node " + i + ": key " + key + " present, but the fold says ABSENT "
-                                + "(no live resolved put, or last resolved op was delete)");
-                    } else {
-                        final KeyDataOutput view = cluster.localViewOf(i, key);
-                        final byte[] got = view.getData() == null ? null : view.getData().get(WorkloadDriver.VALUE_FIELD);
-                        if (got == null) {
-                            failures.add("node " + i + ": key " + key + " present but has no '"
-                                    + WorkloadDriver.VALUE_FIELD + "' field");
-                        } else if (!java.util.Arrays.equals(want, got)) {
-                            failures.add("node " + i + ": key " + key + " wrong value — want "
-                                    + want.length + " bytes '" + shortHex(want) + "', got "
-                                    + got.length + " bytes '" + shortHex(got) + "'");
-                        }
+        for (int k = 0; k < keys; k++) {
+            final String key = "k-" + k;
+
+            // Convergence, whatever the value: all live nodes must agree with node `first`.
+            final boolean present = cluster.localHas(first, key);
+            byte[] ref = null;
+            if (present) {
+                ref = valueOf(cluster.localViewOf(first, key));
+                if (ref == null) {
+                    failures.add("node " + first + ": key " + key + " present but has no '"
+                            + WorkloadDriver.VALUE_FIELD + "' field");
+                    if (failures.size() >= FAILURE_CAP) {
+                        break outer;
                     }
-                } else if (want != null) {
-                    failures.add("node " + i + ": key " + key + " absent, but the fold expects "
-                            + want.length + " bytes '" + shortHex(want) + "'");
+                    continue;
                 }
+            }
+            for (int i = 1; i < live.size(); i++) {
+                final int node = live.get(i);
+                final boolean p = cluster.localHas(node, key);
+                if (p != present) {
+                    failures.add("key " + key + " split across live nodes — node " + first
+                            + (present ? " present" : " absent") + ", node " + node + (p ? " present" : " absent"));
+                    continue;
+                }
+                if (p) {
+                    final byte[] v = valueOf(cluster.localViewOf(node, key));
+                    if (v == null) {
+                        failures.add("node " + node + ": key " + key + " present but has no '"
+                                + WorkloadDriver.VALUE_FIELD + "' field");
+                    } else if (!Arrays.equals(v, ref)) {
+                        failures.add("key " + key + " torn value across live nodes — node " + first + " has '"
+                                + hex(ref) + "' (seq " + seqOf(key, ref) + "), node " + node + " has '"
+                                + hex(v) + "' (seq " + seqOf(key, v) + ")");
+                    }
+                }
+            }
+            if (failures.size() >= FAILURE_CAP) {
+                break outer;
+            }
+            if (ledger.hasAbandoned(key)) {
+                continue;
+            }
+
+            // No impossible value — a present value must be one this run's resolved PUTs set
+            // (zero abandons on the key ⇒ the client's journal holds every PUT it made to it,
+            // whichever the cluster committed last — ACK order is not commit order).
+            final Set<ByteBuffer> legit = ledger.resolvedPutValues(key);
+            if (present && !legit.contains(ByteBuffer.wrap(ref))) {
+                failures.add("key " + key + " present with an impossible value — not among the "
+                        + legit.size() + " value(s) this run's resolved PUTs set: '" + hex(ref)
+                        + "' (seq " + seqOf(key, ref) + ")");
                 if (failures.size() >= FAILURE_CAP) {
                     break outer;
                 }
+                continue;
+            }
+            // Direction — a resolved PUT with no resolved DELETE implies presence
+            // (EXPIRE is a state no-op here: the driver's TTL is run + 60 s).
+            if (!present && !legit.isEmpty() && !ledger.hasResolvedDelete(key)) {
+                failures.add("key " + key + " absent, but the journal resolved " + legit.size()
+                        + " PUT(s) and no DELETE on it");
+            }
+            if (failures.size() >= FAILURE_CAP) {
+                break outer;
             }
         }
 
         if (failures.isEmpty()) {
-            LOGGER.info("{} VERIFIED — ledger fold of {} keys byte-exact on all {} live nodes; {} resolved writes, "
-                            + "{} retries, {} abandoned, {} impossible values; leader committed index {}",
-                    scenario, expected.size(), live.size(), ledger.resolvedWrites(), ledger.retries(),
+            LOGGER.info("{} VERIFIED — {} keys sound on all {} live nodes (convergence, no impossible value, "
+                            + "direction); {} resolved writes, {} retries, {} abandoned, {} impossible values; "
+                            + "leader committed index {}",
+                    scenario, keys, live.size(), ledger.resolvedWrites(), ledger.retries(),
                     ledger.abandoned(), ledger.rawViolations(), committedIndex);
             return;
         }
@@ -202,15 +252,42 @@ public final class StressVerifier {
         return sb.toString();
     }
 
-    private static String shortHex(byte[] bytes) {
-        final StringBuilder sb = new StringBuilder();
-        final int limit = Math.min(bytes.length, 16);
-        for (int i = 0; i < limit; i++) {
-            sb.append(String.format("%02x", bytes[i]));
+    /** The key's {@code value} field of a present entry ({@code null} when absent or unmapped). */
+    private static byte[] valueOf(KeyDataOutput view) {
+        return view.getData() == null ? null : view.getData().get(WorkloadDriver.VALUE_FIELD);
+    }
+
+    /**
+     * Full hex — the values are short (the driver's {@code hex(key) ‖ seq ‖ seed} is ≤ ~100
+     * bytes) and spec §5 demands a failure dump readable in 30 seconds, so no truncation.
+     */
+    private static String hex(byte[] bytes) {
+        if (bytes == null) {
+            return "(null)";
         }
-        if (bytes.length > limit) {
-            sb.append("...");
+        final StringBuilder sb = new StringBuilder(bytes.length * 2);
+        for (byte b : bytes) {
+            sb.append(String.format("%02x", b));
         }
         return sb.toString();
+    }
+
+    /**
+     * The seq field of a value in the driver's {@code hex(key) ‖ seq(16 hex) ‖ seed} form —
+     * the driver-global issue order of the PUT that set it
+     * ({@code WorkloadDriver.encodeValue}). {@code null} when the value lacks the shape
+     * (defensive — the bar fails on content either way); printed in the mismatch lines so
+     * the dump shows <em>which</em> run value the cluster converged on.
+     */
+    private static Long seqOf(String key, byte[] value) {
+        final int keyHexLen = key.getBytes(StandardCharsets.UTF_8).length * 2;
+        if (value == null || value.length < keyHexLen + 16) {
+            return null;
+        }
+        try {
+            return Long.parseLong(new String(value, keyHexLen, 16, StandardCharsets.US_ASCII), 16);
+        } catch (NumberFormatException e) {
+            return null;
+        }
     }
 }

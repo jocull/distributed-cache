@@ -35,8 +35,8 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
  *   <li><b>on restore it catches up</b> — §8 soft SLO: cluster live again incl. catch-up
  *       ≤ 10 s, measured on the chaos thread right after the restore while the run is still
  *       flowing (reported, never gated); the hard convergence bar — every live slot at the
- *       leader's commit position with the 100% byte-exact fold — is the verifier's fold over
- *       all three live slots after the run.</li>
+ *       leader's commit position with the sound per-key invariant — is the verifier's fold
+ *       over all three live slots after the run.</li>
  * </ul>
  *
  * <p>Seal discipline: the sealed slot STAYS live (its objects run on; only its wire is
@@ -167,7 +167,7 @@ class StressScenarioS3Test {
                 }
 
                 // §5 bars 3–5 — at-most-one-leader-per-term, convergence (all three live slots,
-                // the sealed-then-restored one included), the 100% byte-exact fold (throws
+                // the sealed-then-restored one included), the sound per-key invariant (throws
                 // after writing target/chaos-dump-S3.txt on any failure). Both scripted
                 // actions have fired by now, so no slot is sealed during the fold.
                 verifier.verify(cluster, ledger, options, report, "S3");

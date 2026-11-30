@@ -13,6 +13,14 @@ class NodeConnectionOutboundImpl implements NodeConnectionOutbound {
     private static final Logger LOGGER = LoggerFactory.getLogger(NodeConnectionOutboundImpl.class);
 
     private String remoteNodeId;
+    // True once an Introduction or AnnounceClusterTopology handler has been dispatched on this
+    // connection. The bind those handlers perform (setRemoteNodeId) runs ASYNCHRONOUSLY on the
+    // node executor, so a laggard's InstallSnapshot/AppendEntries can be read off the wire and
+    // hit the remoteNodeId guard below BEFORE the bind lands. This flag tells that benign
+    // "introduction still in flight" case (drop the one frame, keep the channel up, let the
+    // sender retransmit once the bind completes) apart from a true rogue that never introduced
+    // (still fails closed). See the guard in receive() below.
+    private boolean introductionDispatched = false;
     private TermIndex currentTermIndex = new TermIndex(0, 0L);
     private Instant lastEntriesSent = Instant.EPOCH;
     private Instant lastEntriesAcknowledged = Instant.EPOCH;
@@ -78,10 +86,12 @@ class NodeConnectionOutboundImpl implements NodeConnectionOutbound {
     private void receive(Object message) {
         // Introductions must be completed first to establish node IDs
         if (message instanceof Introduction) {
+            introductionDispatched = true;
             receiverProvider.run(receiver -> receiver.onIntroduction(this, (Introduction) message));
             return;
         }
         if (message instanceof AnnounceClusterTopology) {
+            introductionDispatched = true;
             receiverProvider.run(receiver -> receiver.onAnnounceClusterTopology(this, (AnnounceClusterTopology) message));
             return;
         }
@@ -121,6 +131,21 @@ class NodeConnectionOutboundImpl implements NodeConnectionOutbound {
             return;
         }
         if (remoteNodeId == null) {
+            if (introductionDispatched) {
+                // The Introduction/Announce handler for this connection was already dispatched,
+                // so the bind (setRemoteNodeId) is IN FLIGHT on the node executor -- it simply
+                // has not run yet because this frame was read off the wire first. This is a
+                // laggard's InstallSnapshot/AppendEntries racing the in-flight bind, NOT a rogue.
+                // Drop this one frame and keep the channel alive: the bind will complete and the
+                // sender retransmits (RaftNodeBehaviorLeader's laggard path is an explicit
+                // retransmit), so the follower still converges. Throwing here (the pre-fix
+                // behavior) propagated to runReaderLoop, which dead-marked the channel and closed
+                // the socket -- permanently stranding a rejoining laggard behind the leader.
+                LOGGER.warn("Dropping {} from {} - introduction still in flight (bind not yet "
+                                + "complete); the channel stays up and the sender will retransmit",
+                        message.getClass().getSimpleName(), getRemoteNodeAddress());
+                return;
+            }
             throw new IllegalStateException("Cannot process " + message.getClass().getSimpleName()
                     + " before introduction! remoteNodeId is null");
         }

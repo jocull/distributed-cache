@@ -29,7 +29,11 @@ import java.util.stream.Collectors;
  * committed by a majority <em>and</em> applied to the state machine (commit → apply →
  * acknowledge), so by the time {@link #put} completes the value is durable (replicated to a
  * quorum) <em>and</em> visible in this cache's {@link PartitionMap} view -- reads of that key
- * immediately afterwards are guaranteed to see it.
+ * immediately afterwards are guaranteed to see it. The ordering holds while this cache's
+ * bridge is subscribed to the node's bus; a close/rebuild window that leaves the bus without
+ * the bridge for in-flight commits is an operator wiring hazard, not a gap in this path
+ * (the stress harness's {@code restart} ordering -- subscribe the replacement facade before
+ * closing the old one -- exists to keep that window from opening).
  *
  * <p>{@link #get} serves from the local {@link PartitionMap} view. Because the local view is
  * fed from the local node's committed log, a read can only observe data that has been

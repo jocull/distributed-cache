@@ -22,7 +22,8 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
  * <p>The §5 bars for S0 (all hard; the SLO is soft and reported, {@code SCOPE.md} #4):
  * <ol>
  *   <li><b>zero abandoned writes</b> — the soundness premise under which "every value on
- *       a node traces to a resolved op" (a given-up attempt would make the fold unsound);</li>
+ *       a node traces to a resolved op" (a given-up write may still have committed, which
+ *       would make the per-key invariant unsound for that key);</li>
  *   <li><b>zero impossible values</b> — each ACKed put/delete raw-readback and every plain
  *       GET observed a value the run's resolved puts established (the §5 no-impossible-value
  *       form of read-your-own-write under shared keys);</li>
@@ -30,8 +31,9 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
  *       {@link StressCluster} and again on the final states; a split-brain fails the sample
  *       that sees it;</li>
  *   <li><b>convergence</b> — all nodes applied to the leader's applied index;</li>
- *   <li><b>the 100% byte-exact fold</b> — the per-key journal fold matches every live
- *       node's local view across the <em>entire</em> key space (no sampling).</li>
+ *   <li><b>the sound per-key invariant over the entire key space</b> (no sampling) — every
+ *       live node agrees on (present, value); a present value is one this run's resolved
+ *       puts established; and a resolved put with no resolved delete implies presence.</li>
  * </ol>
  *
  * <p>Soft SLO: p99 write-ACK latency ≤ 250 ms — measured by the run, emitted to the log
@@ -58,16 +60,17 @@ class StressScenarioS0Test {
             final WorkloadDriver.RunReport report = driver.run();
             assertTrue(report.resolvedTotal() > 0, "S0: the run must have resolved work (report=" + report + ")");
 
-            // Bar 1 — zero abandoned writes (the byte-exact fold's soundness premise).
+            // Bar 1 — zero abandoned writes (the per-key invariant's soundness premise).
             assertEquals(0L, ledger.abandoned(),
-                    "S0: zero abandoned writes — the fold is sound only when nothing is given up; samples="
+                    "S0: zero abandoned writes — the no-impossible-value and direction bars are "
+                            + "sound only when nothing is given up; samples="
                             + ledger.abandonedSamples());
             // Bar 2 — zero impossible values on raw readbacks and plain GETs.
             assertEquals(0L, ledger.rawViolations(),
                     "S0: zero impossible values; samples=" + ledger.violationSamples());
 
-            // Bars 3–5 — at-most-one-leader-per-term, convergence, the 100% byte-exact fold
-            // (throws after writing target/chaos-dump-S0.txt on any failure).
+            // Bars 3–5 — at-most-one-leader-per-term, convergence, the sound per-key
+            // invariant (throws after writing target/chaos-dump-S0.txt on any failure).
             new StressVerifier().verify(cluster, ledger, options, report, "S0");
 
             // Soft SLO — reported, never gated (SCOPE.md #4).
