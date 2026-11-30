@@ -10,14 +10,21 @@ import java.util.Optional;
 import java.util.TreeMap;
 
 /**
- * Checks that a history of register operations (read, write, compare-and-set) is linearizable:
- * that every operation can be placed at a single instant between its invocation and completion
- * so that the results match a sequential register. Uses the Wing &amp; Gong search with Lowe's
- * memoization (as in Porcupine), one key at a time, since keys are independent.
+ * Checks that a history of operations on versioned registers is linearizable: that every
+ * operation can be placed at a single instant between its invocation and completion so that
+ * the results match a sequential store, where each key holds a value and the version (log
+ * index) that wrote it. Uses the Wing &amp; Gong search with Lowe's memoization (as in
+ * Porcupine), one key at a time, since keys are independent.
  *
- * <p>FAIL operations are excluded: they definitely had no effect. INFO operations (outcome
- * unknown) are treated as completing at the end of time, so they may take effect at any point
- * after invocation or effectively never. INFO reads are dropped since they observed nothing.
+ * <p>The model: a read returns the current value and version; a write sets both; a
+ * compare-and-set applies only at the expected version and otherwise reports the version it
+ * found; a delete reports whether the key existed; a removal (eviction or expiry) must remove
+ * exactly the current version.
+ *
+ * <p>Only OK operations are checked. FAIL operations had no effect. The simulator resolves
+ * every write's unknown outcome from ground truth first (see Simulation), and an INFO read
+ * observed nothing, so neither is needed. INFO writes, if given, are treated as completing at
+ * the end of time with the version they were proposed at.
  */
 final class LinearizabilityChecker {
     /** Search budget per key; exceeding it is reported rather than silently passing. */
@@ -29,7 +36,8 @@ final class LinearizabilityChecker {
     static Result check(List<Op> history) {
         final TreeMap<String, List<Op>> byKey = new TreeMap<>();
         for (Op op : history) {
-            if (op.status == Op.Status.OK || (op.status == Op.Status.INFO && op.type != Op.Type.READ)) {
+            if (op.type != Op.Type.REGISTER
+                    && (op.status == Op.Status.OK || (op.status == Op.Status.INFO && op.type != Op.Type.READ))) {
                 byKey.computeIfAbsent(op.key, k -> new ArrayList<>()).add(op);
             }
         }
@@ -57,10 +65,15 @@ final class LinearizabilityChecker {
         }
     }
 
-    private record CacheKey(BitSet linearized, String state) {
+    /** One key's state: its value and the version that wrote it (null and 0 when absent). */
+    record Reg(String value, long version) {
+        static final Reg ABSENT = new Reg(null, 0);
     }
 
-    private record Frame(Node call, String stateBefore) {
+    private record CacheKey(BitSet linearized, Reg state) {
+    }
+
+    private record Frame(Node call, Reg stateBefore) {
     }
 
     private static Optional<String> checkKey(List<Op> ops) {
@@ -101,7 +114,7 @@ final class LinearizabilityChecker {
             tail = n;
         }
 
-        String state = null;
+        Reg state = Reg.ABSENT;
         final BitSet linearized = new BitSet(ops.size());
         final HashSet<CacheKey> cache = new HashSet<>();
         final ArrayDeque<Frame> stack = new ArrayDeque<>();
@@ -141,23 +154,28 @@ final class LinearizabilityChecker {
         return Optional.empty();
     }
 
-    private record StepResult(boolean ok, String newState) {
+    private record StepResult(boolean ok, Reg newState) {
     }
 
-    private static StepResult step(String state, Op op) {
+    private static StepResult step(Reg state, Op op) {
+        final boolean unknown = op.status == Op.Status.INFO;
         return switch (op.type) {
-            case READ -> new StepResult(Objects.equals(state, op.readResult), state);
-            case WRITE -> new StepResult(true, op.value);
+            case READ -> new StepResult(Objects.equals(state.value(), op.readValue) && state.version() == op.readVersion,
+                    state);
+            case WRITE -> new StepResult(true, new Reg(op.value, unknown ? op.proposedIndex : op.writtenVersion));
             case CAS -> {
-                final boolean matches = Objects.equals(state, op.expected);
-                if (op.status == Op.Status.INFO) {
-                    yield new StepResult(true, matches ? op.value : state);
+                final boolean matches = state.version() == op.expectedVersion;
+                if (unknown) {
+                    yield new StepResult(true, matches ? new Reg(op.value, op.proposedIndex) : state);
                 }
                 if (op.casResult) {
-                    yield new StepResult(matches, op.value);
+                    yield new StepResult(matches, new Reg(op.value, op.writtenVersion));
                 }
-                yield new StepResult(!matches, state);
+                yield new StepResult(!matches && state.version() == op.observedVersion, state);
             }
+            case DELETE -> new StepResult(unknown || (state.version() != 0) == op.deleteExisted, Reg.ABSENT);
+            case REMOVE -> new StepResult(state.version() == op.expectedVersion && state.version() != 0, Reg.ABSENT);
+            case REGISTER -> throw new IllegalArgumentException("not a register operation: " + op);
         };
     }
 

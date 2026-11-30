@@ -1,5 +1,6 @@
 package com.github.jocull.raftcache.sim;
 
+import com.github.jocull.raftcache.cache.CacheMutation;
 import com.github.jocull.raftcache.core.TestMutation;
 
 import java.util.ArrayList;
@@ -18,7 +19,7 @@ import java.util.stream.Collectors;
  *
  * <pre>
  * java -cp ... com.github.jocull.raftcache.sim.SimRunner --seeds 100000 --start 1 --nodes 3,5,7 --threads 16
- *   [--mutation COUNT_REJECTED_VOTES] [--fault-ms 10000] [--heal-ms 10000] [--replay SEED --trace]
+ *   [--mutation COUNT_REJECTED_VOTES|SKIP_SESSION_DEDUP|...] [--fault-ms 10000] [--heal-ms 10000] [--replay SEED --trace]
  * </pre>
  * Seed s runs with nodes[s % nodes.length], so a sweep covers every cluster size evenly.
  * Exits non-zero if any seed fails.
@@ -33,6 +34,7 @@ public final class SimRunner {
         int[] sizes = {3, 5, 7};
         int threads = Runtime.getRuntime().availableProcessors();
         EnumSet<TestMutation> mutations = EnumSet.noneOf(TestMutation.class);
+        EnumSet<CacheMutation> cacheMutations = EnumSet.noneOf(CacheMutation.class);
         long faultMs = 10_000;
         long healMs = 10_000;
         Long replay = null;
@@ -43,7 +45,14 @@ public final class SimRunner {
                 case "--start" -> start = Long.parseLong(args[++i]);
                 case "--nodes" -> sizes = Arrays.stream(args[++i].split(",")).mapToInt(Integer::parseInt).toArray();
                 case "--threads" -> threads = Integer.parseInt(args[++i]);
-                case "--mutation" -> mutations.add(TestMutation.valueOf(args[++i]));
+                case "--mutation" -> {
+                    final String name = args[++i];
+                    if (Arrays.stream(CacheMutation.values()).anyMatch(m -> m.name().equals(name))) {
+                        cacheMutations.add(CacheMutation.valueOf(name));
+                    } else {
+                        mutations.add(TestMutation.valueOf(name));
+                    }
+                }
                 case "--fault-ms" -> faultMs = Long.parseLong(args[++i]);
                 case "--heal-ms" -> healMs = Long.parseLong(args[++i]);
                 case "--replay" -> replay = Long.parseLong(args[++i]);
@@ -52,13 +61,15 @@ public final class SimRunner {
             }
         }
         if (replay != null) {
-            final SimResult r = Simulation.run(configFor(replay, sizes, mutations, faultMs, healMs).withFullTrace(fullTrace));
+            final SimResult r = Simulation.run(configFor(replay, sizes, mutations, faultMs, healMs)
+                    .withCacheMutations(cacheMutations).withFullTrace(fullTrace));
             System.out.println(r.report());
             System.exit(r.passed() ? 0 : 1);
         }
 
         final int[] finalSizes = sizes;
         final EnumSet<TestMutation> finalMutations = mutations;
+        final EnumSet<CacheMutation> finalCacheMutations = cacheMutations;
         final long finalFaultMs = faultMs;
         final long finalHealMs = healMs;
         final ExecutorService pool = Executors.newFixedThreadPool(threads);
@@ -71,7 +82,8 @@ public final class SimRunner {
         for (long s = start; s < start + seeds; s++) {
             final long seed = s;
             futures.add(pool.submit(() -> {
-                final SimResult r = Simulation.run(configFor(seed, finalSizes, finalMutations, finalFaultMs, finalHealMs));
+                final SimResult r = Simulation.run(configFor(seed, finalSizes, finalMutations, finalFaultMs, finalHealMs)
+                        .withCacheMutations(finalCacheMutations));
                 ops.addAndGet(r.opsOk());
                 if (!r.passed()) {
                     failures.incrementAndGet();
@@ -94,7 +106,7 @@ public final class SimRunner {
         pool.shutdown();
         System.out.printf("DONE seeds %d..%d sizes %s mutations %s: %d failed, %d ok ops, %.0fs%n",
                 start, start + seeds - 1, Arrays.stream(sizes).mapToObj(String::valueOf).collect(Collectors.joining(",")),
-                mutations, failures.get(), ops.get(), (System.nanoTime() - began) / 1e9);
+                cacheMutations.isEmpty() ? mutations : mutations + " " + cacheMutations, failures.get(), ops.get(), (System.nanoTime() - began) / 1e9);
         System.exit(failures.get() == 0 ? 0 : 1);
     }
 

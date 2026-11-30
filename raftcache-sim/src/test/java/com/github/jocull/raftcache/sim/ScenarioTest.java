@@ -1,5 +1,6 @@
 package com.github.jocull.raftcache.sim;
 
+import com.github.jocull.raftcache.cache.CacheConfig;
 import com.github.jocull.raftcache.core.Entry;
 import com.github.jocull.raftcache.core.Message;
 import com.github.jocull.raftcache.core.RaftConfig;
@@ -14,6 +15,7 @@ import java.util.EnumSet;
 import java.util.List;
 import java.util.Set;
 
+import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotEquals;
@@ -27,11 +29,14 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
  * Every scenario runs with the continuous safety checks on.
  */
 class ScenarioTest {
-    /** A clean network (no loss, duplication or drift): scenarios script their own faults. */
+    /**
+     * A clean network (no loss, duplication or drift), and no clock ticks, which would add
+     * entries of their own: scenarios script their own faults and count log positions.
+     */
     private static SimConfig config(long seed, int nodes) {
         return new SimConfig(seed, nodes, 10_000, 10_000, 10, 1, 10, 0.0, 0.0, 0.0, 0, 3, 1000,
                 new RaftConfig(10, 2, 32, 16, true, true, EnumSet.noneOf(TestMutation.class)),
-                EnumSet.noneOf(Fault.class), EnumSet.noneOf(TestMutation.class), true);
+                CacheConfig.defaults(), 0, 0, EnumSet.noneOf(Fault.class), EnumSet.noneOf(TestMutation.class), true);
     }
 
     private static String awaitLeader(Simulation sim) {
@@ -116,9 +121,10 @@ class ScenarioTest {
         }
         sim.runFor(500);
         ops.forEach(op -> assertEquals(Op.Status.OK, op.status, op.toString()));
-        final var expected = sim.node(leader).sm.contents();
+        final byte[] expected = sim.node(leader).sm.snapshot();
+        assertEquals(5, sim.node(leader).sm.size());
         for (String id : others(sim, leader)) {
-            assertEquals(expected, sim.node(id).sm.contents(), id);
+            assertArrayEquals(expected, sim.node(id).sm.snapshot(), id);
         }
         assertTrue(sim.finishScripted().passed());
     }

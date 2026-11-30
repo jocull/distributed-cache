@@ -1,5 +1,7 @@
 package com.github.jocull.raftcache.sim;
 
+import com.github.jocull.raftcache.cache.CacheConfig;
+import com.github.jocull.raftcache.cache.CacheMutation;
 import com.github.jocull.raftcache.core.RaftConfig;
 import com.github.jocull.raftcache.core.TestMutation;
 
@@ -15,10 +17,15 @@ import java.util.Set;
  * @param healPhaseMs  time after faults stop, in which the cluster must recover and converge
  * @param driftSpread  with CLOCK_DRIFT, each node ticks at tickMs * (1 ± driftSpread)
  * @param raft         Raft tuning (mutations are taken from {@code mutations})
+ * @param cache        cache state machine limits (and its test mutations), the same on every node
+ * @param clockSkewMs  each node's wall clock is off by up to ± this; leaders stamp commands with it
+ * @param clockTickMs  a leader that has proposed nothing for this long proposes a clock tick, so
+ *                     entries expire without writes; 0 disables ticks (scripted scenarios)
  */
 public record SimConfig(long seed, int nodes, long faultPhaseMs, long healPhaseMs, int tickMs,
                         int minDelayMs, int maxDelayMs, double lossRate, double duplicateRate, double driftSpread,
-                        int clients, int keys, int compactEvery, RaftConfig raft, Set<Fault> faults,
+                        int clients, int keys, int compactEvery, RaftConfig raft, CacheConfig cache,
+                        int clockSkewMs, int clockTickMs, Set<Fault> faults,
                         Set<TestMutation> mutations, boolean fullTrace) {
     public SimConfig {
         if (nodes < 1) {
@@ -33,7 +40,8 @@ public record SimConfig(long seed, int nodes, long faultPhaseMs, long healPhaseM
     /**
      * Swarm testing: besides driving the run, the seed picks the Raft tuning, network
      * behavior and workload shape, so a sweep covers configurations a single fixed setup
-     * would never reach (one-entry appends, no pipelining, constant compaction, no pre-vote...).
+     * would never reach (one-entry appends, no pipelining, constant compaction, no pre-vote,
+     * constant eviction, sessions expiring mid-request...).
      */
     public static SimConfig defaults(long seed, int nodes) {
         final Random r = new Random(seed * 0x9E3779B97F4A7C15L + 0x632BE59BD9B4E019L);
@@ -54,9 +62,18 @@ public record SimConfig(long seed, int nodes, long faultPhaseMs, long healPhaseM
         final int maxInflight = maxEntries == 1 ? pick(r, 2, 16) : pick(r, 1, 2, 16);
         final RaftConfig raft = new RaftConfig(electionTicks, heartbeatTicks, maxEntries, maxInflight,
                 preVoteAndCheckQuorum, preVoteAndCheckQuorum, EnumSet.noneOf(TestMutation.class));
+        final int clients = pick(r, 2, 4, 8);
+        final int keys = pick(r, 2, 5, 10);
+        // An entry here is about 72 bytes, so the small budgets hold only a few keys and evict constantly.
+        final long maxBytes = pick(r, Long.MAX_VALUE, Long.MAX_VALUE, 250L, 600L);
+        // Short sessions expire while a client is cut off; a tight session cap makes clients'
+        // registrations push each other out.
+        final CacheConfig cache = CacheConfig.defaults().withMaxBytes(maxBytes)
+                .withSessions(pick(r, 60_000L, 60_000L, 1_000L), pick(r, 1_000, 1_000, clients + 1));
         return new SimConfig(seed, nodes, 10_000, 10_000, tickMs, 1, maxDelay,
                 pick(r, 0.0, 0.02, 0.1), pick(r, 0.0, 0.02, 0.05), drift,
-                pick(r, 2, 4, 8), pick(r, 2, 5, 10), pick(r, 5, 20, 40, 200), raft,
+                clients, keys, pick(r, 5, 20, 40, 200), raft, cache,
+                pick(r, 0, 50, 2_000), pick(r, 50, 200, 1_000),
                 Fault.all(), EnumSet.noneOf(TestMutation.class), false);
     }
 
@@ -67,27 +84,42 @@ public record SimConfig(long seed, int nodes, long faultPhaseMs, long healPhaseM
 
     public SimConfig withFaults(Set<Fault> newFaults) {
         return new SimConfig(seed, nodes, faultPhaseMs, healPhaseMs, tickMs, minDelayMs, maxDelayMs, lossRate,
-                duplicateRate, driftSpread, clients, keys, compactEvery, raft, newFaults, mutations, fullTrace);
+                duplicateRate, driftSpread, clients, keys, compactEvery, raft, cache, clockSkewMs, clockTickMs,
+                newFaults, mutations, fullTrace);
     }
 
     public SimConfig withMutations(Set<TestMutation> newMutations) {
         return new SimConfig(seed, nodes, faultPhaseMs, healPhaseMs, tickMs, minDelayMs, maxDelayMs, lossRate,
-                duplicateRate, driftSpread, clients, keys, compactEvery, raft, faults, newMutations, fullTrace);
+                duplicateRate, driftSpread, clients, keys, compactEvery, raft, cache, clockSkewMs, clockTickMs,
+                faults, newMutations, fullTrace);
+    }
+
+    public SimConfig withCacheMutations(Set<CacheMutation> newMutations) {
+        return withCache(cache.withMutations(newMutations));
+    }
+
+    public SimConfig withCache(CacheConfig newCache) {
+        return new SimConfig(seed, nodes, faultPhaseMs, healPhaseMs, tickMs, minDelayMs, maxDelayMs, lossRate,
+                duplicateRate, driftSpread, clients, keys, compactEvery, raft, newCache, clockSkewMs, clockTickMs,
+                faults, mutations, fullTrace);
     }
 
     public SimConfig withDurations(long faultMs, long healMs) {
         return new SimConfig(seed, nodes, faultMs, healMs, tickMs, minDelayMs, maxDelayMs, lossRate,
-                duplicateRate, driftSpread, clients, keys, compactEvery, raft, faults, mutations, fullTrace);
+                duplicateRate, driftSpread, clients, keys, compactEvery, raft, cache, clockSkewMs, clockTickMs,
+                faults, mutations, fullTrace);
     }
 
     public SimConfig withRaft(RaftConfig newRaft) {
         return new SimConfig(seed, nodes, faultPhaseMs, healPhaseMs, tickMs, minDelayMs, maxDelayMs, lossRate,
-                duplicateRate, driftSpread, clients, keys, compactEvery, newRaft, faults, mutations, fullTrace);
+                duplicateRate, driftSpread, clients, keys, compactEvery, newRaft, cache, clockSkewMs, clockTickMs,
+                faults, mutations, fullTrace);
     }
 
     public SimConfig withFullTrace(boolean enabled) {
         return new SimConfig(seed, nodes, faultPhaseMs, healPhaseMs, tickMs, minDelayMs, maxDelayMs, lossRate,
-                duplicateRate, driftSpread, clients, keys, compactEvery, raft, faults, mutations, enabled);
+                duplicateRate, driftSpread, clients, keys, compactEvery, raft, cache, clockSkewMs, clockTickMs,
+                faults, mutations, enabled);
     }
 
     public boolean has(Fault fault) {
@@ -101,10 +133,13 @@ public record SimConfig(long seed, int nodes, long faultPhaseMs, long healPhaseM
     /** One line describing the swarm choices, for failure reports. */
     public String describe() {
         return String.format("delay=%d-%dms loss=%.2f dup=%.2f drift=±%.0f%% clients=%d keys=%d compactEvery=%d "
-                        + "raft[election=%d heartbeat=%d maxEntries=%d maxInflight=%d preVote=%s checkQuorum=%s]",
+                        + "raft[election=%d heartbeat=%d maxEntries=%d maxInflight=%d preVote=%s checkQuorum=%s] "
+                        + "cache[maxBytes=%s sessionTimeout=%d maxSessions=%d mutations=%s] skew=±%dms clockTick=%dms",
                 minDelayMs, maxDelayMs, lossRate, duplicateRate, driftSpread * 100, clients, keys, compactEvery,
                 raft.electionTicks(), raft.heartbeatTicks(), raft.maxEntriesPerAppend(), raft.maxInflight(),
-                raft.preVote(), raft.checkQuorum())
+                raft.preVote(), raft.checkQuorum(),
+                cache.maxBytes() == Long.MAX_VALUE ? "unlimited" : String.valueOf(cache.maxBytes()),
+                cache.sessionTimeoutMs(), cache.maxSessions(), cache.mutations(), clockSkewMs, clockTickMs)
                 + (raft.preVote() && raft.checkQuorum() ? "" : " (liveness not asserted)");
     }
 }

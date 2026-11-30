@@ -8,7 +8,17 @@ import java.util.List;
  */
 public record SimResult(SimConfig config, List<String> violations, int opsOk, int opsFailed, int opsUnknown,
                         int leadersElected, long maxTerm, long messagesSent, long messagesDropped,
-                        int faultsInjected, int nodesReplaced, long fingerprint, List<String> trace) {
+                        int faultsInjected, int nodesReplaced, CacheStats cache, long fingerprint, List<String> trace) {
+    /**
+     * How much of the cache state machine a run exercised, so sweeps can show they covered it.
+     *
+     * @param retriesDeduplicated retried requests answered from their session instead of applying again
+     * @param sessionsExpired     responses telling a client its session had expired
+     */
+    public record CacheStats(long evicted, long expired, long retriesDeduplicated, long sessionsExpired,
+                             long snapshotsRestored) {
+    }
+
     public SimResult {
         violations = List.copyOf(violations);
         trace = List.copyOf(trace);
@@ -23,9 +33,12 @@ public record SimResult(SimConfig config, List<String> violations, int opsOk, in
     }
 
     public String summary() {
-        return String.format("seed=%d nodes=%d %s ops ok/fail/unknown=%d/%d/%d leaders=%d maxTerm=%d msgs=%d dropped=%d faults=%d replaced=%d",
+        return String.format("seed=%d nodes=%d %s ops ok/fail/unknown=%d/%d/%d leaders=%d maxTerm=%d msgs=%d dropped=%d faults=%d replaced=%d"
+                        + " evicted=%d expired=%d dedup=%d sessionsExpired=%d snapshotsRestored=%d",
                 config.seed(), config.nodes(), passed() ? "PASS" : "FAIL", opsOk, opsFailed, opsUnknown,
-                leadersElected, maxTerm, messagesSent, messagesDropped, faultsInjected, nodesReplaced);
+                leadersElected, maxTerm, messagesSent, messagesDropped, faultsInjected, nodesReplaced,
+                cache.evicted(), cache.expired(), cache.retriesDeduplicated(), cache.sessionsExpired(),
+                cache.snapshotsRestored());
     }
 
     /** A full report for a failed run: what broke, how to replay it, and the trace tail. */

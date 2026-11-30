@@ -1,5 +1,10 @@
 package com.github.jocull.raftcache.sim;
 
+import com.github.jocull.raftcache.cache.Applied;
+import com.github.jocull.raftcache.cache.CacheCodec;
+import com.github.jocull.raftcache.cache.CacheCommand;
+import com.github.jocull.raftcache.cache.CacheResult;
+import com.github.jocull.raftcache.cache.CacheValue;
 import com.github.jocull.raftcache.core.ConfChange;
 import com.github.jocull.raftcache.core.Entry;
 import com.github.jocull.raftcache.core.Membership;
@@ -14,10 +19,12 @@ import com.github.jocull.raftcache.core.Role;
 
 import java.util.ArrayDeque;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.PriorityQueue;
+import java.nio.charset.StandardCharsets;
 import java.util.Random;
 import java.util.TreeMap;
 import java.util.function.Predicate;
@@ -29,14 +36,25 @@ import java.util.stream.IntStream;
  * from the seed and every collection iterates in a fixed order, so a seed always replays the
  * identical run.
  *
+ * <p>Each node runs the real cache state machine. Clients register sessions and retry
+ * timed-out requests with the same sequence number; leaders stamp commands from skewed clocks
+ * and propose clock ticks, so entries expire and get evicted mid-run.
+ *
  * <p>Timeline: during the fault phase the nemesis injects faults while clients issue reads,
- * writes and compare-and-sets. Then every fault is healed and the cluster must recover: elect a
+ * writes, compare-and-sets and deletes. Then every fault is healed and the cluster must recover: elect a
  * leader, finish replacing crashed nodes, serve clients again, and converge. Invariants are
  * checked after every step; the client history is checked for linearizability at the end.
  */
 public final class Simulation {
     private static final int TRACE_TAIL = 400;
     private static final long CLIENT_TIMEOUT_MS = 1_500;
+    private static final int MAX_ATTEMPTS = 3;
+    /**
+     * A learner is promoted once it is within this many entries of the commit index. Waiting
+     * for an exact match never ends while the log keeps growing (Raft thesis §4.2.1 promotes
+     * once the learner has nearly caught up).
+     */
+    private static final long PROMOTE_WITHIN = 8;
     private static final long QUIET_BEFORE_END_MS = 2_000;
     private static final long SETTLE_MS = 3_000;
 
@@ -68,11 +86,26 @@ public final class Simulation {
 
     private final ArrayDeque<Replacement> replacements = new ArrayDeque<>();
 
-    /** The first time any node applied each index; ground truth for resolving unknown outcomes. */
-    private record FirstApplied(long term, long timeMs, String result) {
+    /**
+     * The first time any node applied each index: ground truth for resolving unknown outcomes,
+     * and the reference every other replica's result at that index must match.
+     */
+    private record FirstApplied(long term, long timeMs, Applied applied) {
+    }
+
+    private record IndexTerm(long index, long term) {
+    }
+
+    private record SessionSeq(long session, long seq) {
+    }
+
+    /** When and with what result a session request first executed anywhere (it must execute only once). */
+    private record Execution(long index, long timeMs, CacheResult result) {
     }
 
     private final HashMap<Long, FirstApplied> firstApplied = new HashMap<>();
+    private final HashMap<IndexTerm, Long> proposedAt = new HashMap<>();
+    private final HashMap<SessionSeq, Execution> executions = new HashMap<>();
 
     private final List<String> violations = new ArrayList<>();
     private final ArrayDeque<String> trace = new ArrayDeque<>();
@@ -81,12 +114,20 @@ public final class Simulation {
     private long messagesDropped;
     private int faultsInjected;
     private int nodesReplaced;
+    private long evicted;
+    private long expired;
+    private long retriesDeduplicated;
+    private long sessionsExpired;
+    private long snapshotsRestored;
 
     private static final class Client {
         final int id;
         Op current;
+        Op registering;
         String target;
         int counter;
+        long session;
+        long seq;
 
         Client(int id) {
             this.id = id;
@@ -161,7 +202,7 @@ public final class Simulation {
     }
 
     private SimResult finishHistory() {
-        for (Op op : history) {
+        for (Op op : new ArrayList<>(history)) {
             if (op.status == Op.Status.PENDING) {
                 op.status = Op.Status.INFO;
             }
@@ -177,30 +218,74 @@ public final class Simulation {
     }
 
     /**
-     * A client cannot tell whether a timed-out write took effect, but the simulator can see every
-     * node. If any node applied the write's exact (index, term), it committed: it is OK with its
-     * real result, and it took effect no later than that first application (commit precedes
-     * apply, so this interval still contains the true linearization point). If a different entry
-     * was applied at that index, it definitely failed. Fewer unknown outcomes keep the
-     * linearizability search tractable without weakening it.
+     * A client cannot always tell whether a write took effect, but the simulator sees every
+     * node. A session request takes effect exactly when it first executes, anywhere: if it did,
+     * it is OK with that execution's result, completing no later than that first application
+     * (commit precedes apply, so the interval still contains the true linearization point);
+     * if it never executed anywhere, it had no effect and is dropped (FAIL). A response the
+     * client did receive must be that same first execution's result (exactly once). Writes
+     * without a session are resolved by their log position instead.
      */
     private void resolveFromGroundTruth(Op op) {
-        if (op.status != Op.Status.INFO || op.proposedIndex < 0) {
+        if (op.type == Op.Type.READ || op.type == Op.Type.REMOVE || op.status == Op.Status.FAIL) {
             return;
         }
-        final FirstApplied applied = firstApplied.get(op.proposedIndex);
-        if (applied == null) {
-            return; // never committed anywhere we can see: genuinely unknown
+        if (op.session != CacheCommand.NO_SESSION) {
+            final Execution ex = executions.get(new SessionSeq(op.session, op.seq));
+            if (ex == null) {
+                if (op.status == Op.Status.OK) {
+                    violations.add("SAFETY: " + op + " succeeded but never executed on any node");
+                }
+                op.status = Op.Status.FAIL;
+                return;
+            }
+            if (op.status == Op.Status.OK) {
+                final Op expected = new Op(-1, op.client, op.type, op.key, op.value, op.ttlMs, op.expectedVersion);
+                fillFromResult(expected, ex.result());
+                if (expected.writtenVersion != op.writtenVersion || expected.casResult != op.casResult
+                        || expected.deleteExisted != op.deleteExisted || expected.observedVersion != op.observedVersion) {
+                    violations.add("SAFETY: " + op + " was answered with a result other than its first execution at index "
+                            + ex.index() + " (" + ex.result() + "): a retry applied twice");
+                }
+                return;
+            }
+            if (!fillFromResult(op, ex.result())) {
+                op.status = Op.Status.FAIL;
+                return;
+            }
+            op.status = Op.Status.OK;
+            op.completeMs = Math.max(op.invokeMs, ex.timeMs());
+            return;
         }
-        if (applied.term() != op.proposedTerm) {
-            op.status = Op.Status.FAIL;
+        if (op.status != Op.Status.INFO) {
+            return;
+        }
+        final FirstApplied applied = op.proposedIndex < 0 ? null : firstApplied.get(op.proposedIndex);
+        if (applied == null || applied.term() != op.proposedTerm || !fillFromResult(op, applied.applied().result())) {
+            op.status = Op.Status.FAIL; // never applied, or a different entry won that index
             return;
         }
         op.status = Op.Status.OK;
         op.completeMs = Math.max(op.invokeMs, applied.timeMs());
-        if (op.type == Op.Type.CAS) {
-            op.casResult = Boolean.parseBoolean(applied.result());
+    }
+
+    /** Records a write's result on the op; false if the result means it had no effect. */
+    private static boolean fillFromResult(Op op, CacheResult r) {
+        if (r instanceof CacheResult.Written w) {
+            op.writtenVersion = w.version();
+            op.casResult = true;
+            return true;
         }
+        if (r instanceof CacheResult.ConditionFailed c) {
+            op.casResult = false;
+            op.observedVersion = c.currentVersion();
+            return true;
+        }
+        if (r instanceof CacheResult.Deleted d) {
+            op.deleteExisted = d.existed();
+            return true;
+        }
+        return false;
     }
 
     private void runUntil(long limitMs) {
@@ -250,11 +335,12 @@ public final class Simulation {
         final int interval = cfg.has(Fault.CLOCK_DRIFT)
                 ? Math.max(1, (int) Math.round(cfg.tickMs() * (1 - cfg.driftSpread() + 2 * cfg.driftSpread() * rnd.nextDouble())))
                 : cfg.tickMs();
-        final SimNode node = new SimNode(slot, raft, interval);
+        final long skew = cfg.clockSkewMs() == 0 ? 0 : rnd.nextInt(2 * cfg.clockSkewMs() + 1) - cfg.clockSkewMs();
+        final SimNode node = new SimNode(slot, raft, interval, skew, cfg.cache());
         nodes.put(raft.id(), node);
         slotToCurrent.put(slot, raft.id());
         schedule(rnd.nextInt(interval), () -> tickLoop(node));
-        trace("start " + raft.id() + " tick=" + interval + "ms");
+        trace("start " + raft.id() + " tick=" + interval + "ms clock skew=" + skew + "ms");
         return node;
     }
 
@@ -264,6 +350,17 @@ public final class Simulation {
         }
         if (!node.paused) {
             node.raft.tick();
+            // A leader keeps the replicated clock moving: if it has stamped nothing for a tick
+            // interval, it proposes a bare clock tick.
+            // Ticks stop with the clients, so the cluster can go quiet and converge before the end.
+            if (cfg.clockTickMs() > 0 && clientsActive && node.raft.role() == Role.LEADER
+                    && now - node.lastStampMs >= cfg.clockTickMs()) {
+                try {
+                    propose(node, new CacheCommand.Tick());
+                } catch (NotLeaderException | ProposalDroppedException ignored) {
+                    // try again next tick
+                }
+            }
             drain(node);
         }
         schedule(node.tickIntervalMs, () -> tickLoop(node));
@@ -277,11 +374,13 @@ public final class Simulation {
                 node.sm.restore(r.snapshotToRestore().data());
                 node.appliedIndex = r.snapshotToRestore().index();
                 trace(node.id() + " restored snapshot @" + node.appliedIndex);
+                snapshotsRestored++;
+                // Writes waiting on entries the snapshot covers: their results were never seen here.
                 for (var it = node.pendingWrites.entrySet().iterator(); it.hasNext(); ) {
                     final var pw = it.next();
                     if (pw.getKey() <= node.appliedIndex) {
                         it.remove();
-                        complete(pw.getValue().op(), Op.Status.INFO);
+                        attemptLost(pw.getValue(), false);
                     }
                 }
             }
@@ -289,14 +388,16 @@ public final class Simulation {
                 applyEntry(node, e);
             }
             for (ReadState rs : r.readStates()) {
-                final Op op = node.pendingReads.remove(rs.requestId());
-                if (op != null && op.status == Op.Status.PENDING) {
+                final SimNode.Pending pr = node.pendingReads.remove(rs.requestId());
+                if (pr != null && pr.isCurrent()) {
                     if (node.appliedIndex < rs.index()) {
                         violations.add("SAFETY at " + now + "ms: " + node.id() + " read state index " + rs.index()
                                 + " beyond applied " + node.appliedIndex);
                     }
-                    op.readResult = node.sm.get(op.key);
-                    complete(op, Op.Status.OK);
+                    final CacheValue v = node.sm.get(pr.op().key).orElse(null);
+                    pr.op().readValue = v == null ? null : new String(v.value(), StandardCharsets.UTF_8);
+                    pr.op().readVersion = v == null ? CacheCommand.ABSENT : v.version();
+                    complete(pr.op(), Op.Status.OK);
                 }
             }
             final boolean leaderNow = node.raft.role() == Role.LEADER;
@@ -327,23 +428,63 @@ public final class Simulation {
             violations.add("SAFETY at " + now + "ms: " + node.id() + " applied " + e.index() + " after " + node.appliedIndex);
         }
         node.appliedIndex = e.index();
-        String result = null;
+        Applied applied = null;
         if (e.payload() instanceof Entry.Command c) {
-            result = node.sm.apply(c.data());
-            firstApplied.putIfAbsent(e.index(), new FirstApplied(e.term(), now, result));
+            final byte[] data = c.data();
+            applied = node.sm.apply(e.index(), data);
+            final FirstApplied first = firstApplied.get(e.index());
+            if (first == null) {
+                firstApplied.put(e.index(), new FirstApplied(e.term(), now, applied));
+                recordFirstApplication(e, data, applied);
+            } else if (first.term() == e.term() && !first.applied().equals(applied)) {
+                // Same entry, different outcome: replicas' state machines have diverged.
+                violations.add("SAFETY at " + now + "ms: replica divergence at index " + e.index() + ": "
+                        + node.id() + " got " + applied + " but the first replica got " + first.applied());
+            }
         } else if (e.payload() instanceof Entry.ConfigChange cc) {
             trace(node.id() + " applied config @" + e.index() + " " + describe(cc.membership()));
         }
-        final SimNode.PendingWrite pw = node.pendingWrites.remove(e.index());
-        if (pw != null && pw.op().status == Op.Status.PENDING) {
-            if (pw.term() == e.term() && result != null) {
-                if (pw.op().type == Op.Type.CAS) {
-                    pw.op().casResult = Boolean.parseBoolean(result);
-                }
-                complete(pw.op(), Op.Status.OK);
+        final SimNode.Pending pw = node.pendingWrites.remove(e.index());
+        if (pw != null && pw.isCurrent()) {
+            if (pw.term() == e.term() && applied != null) {
+                respond(pw.op(), applied.result());
             } else {
-                complete(pw.op(), Op.Status.FAIL); // a different entry won that index
+                attemptLost(pw, true); // a different entry won that index
             }
+        }
+    }
+
+    /** Ground truth from the first application of an index anywhere. */
+    private void recordFirstApplication(Entry e, byte[] data, Applied applied) {
+        final CacheCommand cmd;
+        try {
+            cmd = CacheCodec.decode(data).command();
+        } catch (CacheCodec.MalformedException ex) {
+            violations.add("SAFETY at " + now + "ms: undecodable command at index " + e.index() + ": " + ex.getMessage());
+            return;
+        }
+        final CacheResult r = applied.result();
+        if (applied.replayed()) {
+            retriesDeduplicated++;
+        }
+        if (cmd.sessionId() != CacheCommand.NO_SESSION && !applied.replayed()
+                && !(r instanceof CacheResult.SessionExpired) && !(r instanceof CacheResult.StaleRequest)) {
+            executions.putIfAbsent(new SessionSeq(cmd.sessionId(), cmd.sequence()), new Execution(e.index(), now, r));
+        }
+        // Evictions and expiries are writes too: each takes effect at this entry's commit,
+        // somewhere between its proposal and this first application.
+        final long proposed = proposedAt.getOrDefault(new IndexTerm(e.index(), e.term()), now);
+        for (Applied.Removal removal : applied.removals()) {
+            if (removal.reason() == Applied.Reason.EVICTED) {
+                evicted++;
+            } else {
+                expired++;
+            }
+            final Op op = new Op(history.size(), Op.SYSTEM, Op.Type.REMOVE, removal.key(), null, 0, removal.version());
+            op.invokeMs = proposed;
+            op.completeMs = now;
+            op.status = Op.Status.OK;
+            history.add(op);
         }
     }
 
@@ -446,31 +587,47 @@ public final class Simulation {
 
     // region Clients
 
+    private Proposal propose(SimNode node, CacheCommand command) {
+        final Proposal p = node.raft.propose(CacheCodec.encode(now + node.clockSkewMs, command));
+        proposedAt.put(new IndexTerm(p.index(), p.term()), now);
+        node.lastStampMs = now;
+        return p;
+    }
+
+    /** Starts (or retries) the client's current operation; a client without a session registers first. */
     private void issue(Client c) {
         if (!clientsActive) {
             return;
         }
-        if (c.current == null) {
-            c.current = newOp(c);
+        final Op op;
+        if (c.session == CacheCommand.NO_SESSION) {
+            if (c.registering == null) {
+                c.registering = new Op(-1, c.id, Op.Type.REGISTER, "", null, 0, 0);
+            }
+            op = c.registering;
+        } else {
+            if (c.current == null) {
+                c.current = newOp(c);
+            }
+            op = c.current;
         }
-        final Op op = c.current;
         final SimNode target = pickNode(c);
         if (target == null || target.paused) {
             c.target = null; // connection refused or timed out; try elsewhere
             schedule(10 + rnd.nextInt(40), () -> issue(c));
             return;
         }
+        final int attempt = op.attempts + 1;
         try {
             if (op.type == Op.Type.READ) {
                 final long requestId = ++nextReadId;
                 target.raft.requestRead(requestId);
-                target.pendingReads.put(requestId, op);
+                op.attempts = attempt;
+                target.pendingReads.put(requestId, new SimNode.Pending(op, 0, attempt));
             } else {
-                final byte[] command = op.type == Op.Type.WRITE
-                        ? KvStateMachine.write(op.key, op.value)
-                        : KvStateMachine.cas(op.key, op.expected, op.value);
-                final Proposal p = target.raft.propose(command);
-                target.pendingWrites.put(p.index(), new SimNode.PendingWrite(op, p.term()));
+                final Proposal p = propose(target, command(op));
+                op.attempts = attempt;
+                target.pendingWrites.put(p.index(), new SimNode.Pending(op, p.term(), attempt));
                 op.proposedIndex = p.index();
                 op.proposedTerm = p.term();
             }
@@ -482,17 +639,91 @@ public final class Simulation {
             schedule(10 + rnd.nextInt(30), () -> issue(c));
             return;
         }
-        op.invokeMs = now;
-        history.add(op);
+        if (attempt == 1 && op.type != Op.Type.REGISTER) {
+            op.invokeMs = now;
+            history.add(op);
+        }
         c.target = target.id();
         drain(target);
         schedule(CLIENT_TIMEOUT_MS, () -> {
-            if (op.status == Op.Status.PENDING) {
-                target.pendingReads.values().remove(op);
-                target.pendingWrites.values().removeIf(pw -> pw.op() == op);
-                complete(op, Op.Status.INFO);
+            if (op.status == Op.Status.PENDING && op.attempts == attempt) {
+                target.pendingReads.values().removeIf(p -> p.op() == op);
+                target.pendingWrites.values().removeIf(p -> p.op() == op);
+                attemptLost(new SimNode.Pending(op, 0, attempt), false);
             }
         });
+    }
+
+    private static CacheCommand command(Op op) {
+        final byte[] value = op.value == null ? null : op.value.getBytes(StandardCharsets.UTF_8);
+        return switch (op.type) {
+            case REGISTER -> new CacheCommand.RegisterSession();
+            case WRITE -> new CacheCommand.Put(op.session, op.seq, op.key, value, new TreeMap<>(), op.ttlMs,
+                    CacheCommand.ANY_VERSION);
+            case CAS -> new CacheCommand.Put(op.session, op.seq, op.key, value, new TreeMap<>(), 0, op.expectedVersion);
+            case DELETE -> new CacheCommand.Delete(op.session, op.seq, op.key, CacheCommand.ANY_VERSION);
+            default -> throw new IllegalArgumentException("not a command: " + op);
+        };
+    }
+
+    /**
+     * An attempt failed or its outcome is unknown. Clients retry with the same session and
+     * sequence number, so a retry never applies twice; after {@link #MAX_ATTEMPTS} the outcome
+     * stays unknown. Scripted writes have no session and are not retried: {@code definite}
+     * means a different entry took their log index, so they failed.
+     */
+    private void attemptLost(SimNode.Pending p, boolean definite) {
+        final Op op = p.op();
+        if (!p.isCurrent() || op.lostAttempt == p.attempt()) {
+            return; // stale, or this attempt's loss was already handled
+        }
+        op.lostAttempt = p.attempt();
+        if (op.client < 0) {
+            complete(op, definite ? Op.Status.FAIL : Op.Status.INFO);
+            return;
+        }
+        if (op.type == Op.Type.REGISTER || op.attempts < MAX_ATTEMPTS) {
+            final Client c = clients.get(op.client);
+            c.target = null;
+            schedule(rnd.nextInt(20), () -> {
+                if (op.status == Op.Status.PENDING && op.attempts == p.attempt()) {
+                    issue(c);
+                }
+            });
+            return;
+        }
+        complete(op, Op.Status.INFO);
+    }
+
+    /** The response to the attempt a client is waiting on. */
+    private void respond(Op op, CacheResult r) {
+        if (op.type == Op.Type.REGISTER) {
+            if (r instanceof CacheResult.SessionRegistered s) {
+                final Client c = clients.get(op.client);
+                c.session = s.sessionId();
+                c.seq = 0;
+                trace("client c" + c.id + " registered session " + s.sessionId());
+            }
+            complete(op, Op.Status.OK);
+            return;
+        }
+        if (r instanceof CacheResult.SessionExpired) {
+            sessionsExpired++;
+            if (op.client >= 0) {
+                clients.get(op.client).session = CacheCommand.NO_SESSION; // register again
+            }
+            complete(op, Op.Status.INFO); // an earlier attempt may still have applied
+            return;
+        }
+        if (r instanceof CacheResult.StaleRequest) {
+            complete(op, Op.Status.INFO);
+            return;
+        }
+        if (r instanceof CacheResult.Invalid i) {
+            violations.add("SAFETY at " + now + "ms: " + op + " rejected as invalid: " + i.reason());
+            return;
+        }
+        complete(op, fillFromResult(op, r) ? Op.Status.OK : Op.Status.FAIL);
     }
 
     private SimNode pickNode(Client c) {
@@ -508,34 +739,49 @@ public final class Simulation {
 
     private Op newOp(Client c) {
         final String key = "k" + rnd.nextInt(cfg.keys());
-        final int roll = rnd.nextInt(10);
+        final int roll = rnd.nextInt(100);
         final int id = history.size() + 1_000_000 * (c.id + 1) + c.counter;
         c.counter++;
-        if (roll < 4) {
-            return new Op(id, c.id, Op.Type.READ, key, null, null);
+        if (roll < 35) {
+            return new Op(id, c.id, Op.Type.READ, key, null, 0, 0);
         }
         final String value = "c" + c.id + "v" + c.counter;
-        if (roll < 8) {
-            return new Op(id, c.id, Op.Type.WRITE, key, value, null);
+        final Op op;
+        if (roll < 65) {
+            final long ttl = rnd.nextInt(4) == 0 ? 50 + rnd.nextInt(1_500) : 0;
+            op = new Op(id, c.id, Op.Type.WRITE, key, value, ttl, 0);
+        } else if (roll < 85) {
+            // Compare-and-set against a plausible version: the latest this client knows of.
+            op = new Op(id, c.id, Op.Type.CAS, key, value, 0, lastKnownVersion(key));
+        } else {
+            op = new Op(id, c.id, Op.Type.DELETE, key, null, 0, 0);
         }
-        // Compare-and-set against a plausible recent value: what this client last saw or wrote.
-        final String expected = lastKnownValue(c, key);
-        return new Op(id, c.id, Op.Type.CAS, key, value, expected);
+        op.session = c.session;
+        op.seq = ++c.seq;
+        return op;
     }
 
-    private String lastKnownValue(Client c, String key) {
+    private long lastKnownVersion(String key) {
         for (int i = history.size() - 1; i >= 0 && i >= history.size() - 50; i--) {
             final Op op = history.get(i);
             if (op.key.equals(key) && op.status == Op.Status.OK) {
-                if (op.type == Op.Type.READ) {
-                    return op.readResult;
-                }
-                if (op.type == Op.Type.WRITE || (op.type == Op.Type.CAS && op.casResult)) {
-                    return op.value;
+                switch (op.type) {
+                    case READ -> {
+                        return op.readVersion;
+                    }
+                    case WRITE -> {
+                        return op.writtenVersion;
+                    }
+                    case CAS -> {
+                        return op.casResult ? op.writtenVersion : op.observedVersion;
+                    }
+                    default -> {
+                        return CacheCommand.ABSENT;
+                    }
                 }
             }
         }
-        return null;
+        return CacheCommand.ABSENT;
     }
 
     private void complete(Op op, Op.Status status) {
@@ -544,12 +790,17 @@ public final class Simulation {
         }
         op.status = status;
         op.completeMs = now;
-        trace("client " + op);
+        if (op.type != Op.Type.REGISTER) {
+            trace("client " + op);
+        }
         if (op.client < 0) {
             return; // a scripted operation; no client loop to continue
         }
         final Client c = clients.get(op.client);
-        if (c.current == op) {
+        if (c.registering == op) {
+            c.registering = null;
+            schedule(rnd.nextInt(10), () -> issue(c));
+        } else if (c.current == op) {
             c.current = null;
             schedule(rnd.nextInt(10), () -> issue(c));
         }
@@ -735,14 +986,11 @@ public final class Simulation {
         victim.crashed = true;
         victim.pausedInbox.clear();
         trace("nemesis: crash " + victim.id());
-        for (SimNode.PendingWrite pw : victim.pendingWrites.values()) {
-            complete(pw.op(), Op.Status.INFO);
-        }
-        for (Op op : victim.pendingReads.values()) {
-            complete(op, Op.Status.INFO);
-        }
+        final List<SimNode.Pending> lost = new ArrayList<>(victim.pendingWrites.values());
+        lost.addAll(victim.pendingReads.values());
         victim.pendingWrites.clear();
         victim.pendingReads.clear();
+        lost.forEach(p -> attemptLost(p, false));
 
         final int incarnation = incarnations.merge(victim.slot, 2, (a, b) -> a + 1);
         final String newId = victim.slot + "#" + incarnation;
@@ -775,7 +1023,7 @@ public final class Simulation {
                 leader.raft.proposeConfChange(ConfChange.addLearner(r.newId));
                 trace("operator: add learner " + r.newId);
             } else if (!m.isVoter(r.newId)) {
-                if (leader.raft.matchIndexOf(r.newId) >= leader.raft.commitIndex()) {
+                if (leader.raft.matchIndexOf(r.newId) + PROMOTE_WITHIN >= leader.raft.commitIndex()) {
                     leader.raft.proposeConfChange(ConfChange.promote(r.newId));
                     trace("operator: promote " + r.newId);
                 }
@@ -838,12 +1086,12 @@ public final class Simulation {
                         + n.appliedIndex + " vs leader " + leader.id() + " commit " + leader.raft.commitIndex()
                         + " applied " + leader.appliedIndex;
             }
-            if (!n.sm.contents().equals(leader.sm.contents())) {
+            if (!Arrays.equals(n.sm.snapshot(), leader.sm.snapshot())) {
                 return "LIVENESS: " + member + " state differs from leader " + leader.id() + " at the same index";
             }
         }
         final long afterHeal = history.stream()
-                .filter(op -> op.status == Op.Status.OK && op.invokeMs >= cfg.faultPhaseMs())
+                .filter(op -> op.isClientOp() && op.status == Op.Status.OK && op.invokeMs >= cfg.faultPhaseMs())
                 .count();
         if (afterHeal == 0 && cfg.clients() > 0) {
             return "LIVENESS: no client operation succeeded after healing";
@@ -856,6 +1104,9 @@ public final class Simulation {
         int failed = 0;
         int unknown = 0;
         for (Op op : history) {
+            if (op.type == Op.Type.REMOVE) {
+                continue;
+            }
             switch (op.status) {
                 case OK -> ok++;
                 case FAIL -> failed++;
@@ -871,10 +1122,12 @@ public final class Simulation {
         long fp = fingerprint;
         for (SimNode n : nodes.values()) {
             fp = fp * 31 + n.raft.commitIndex();
-            fp = fp * 31 + n.sm.contents().hashCode();
+            fp = fp * 31 + Arrays.hashCode(n.sm.snapshot());
         }
         return new SimResult(cfg, violations, ok, failed, unknown, invariants.leaders().size(), maxTerm,
-                messagesSent, messagesDropped, faultsInjected, nodesReplaced, fp, new ArrayList<>(trace));
+                messagesSent, messagesDropped, faultsInjected, nodesReplaced,
+                new SimResult.CacheStats(evicted, expired, retriesDeduplicated, sessionsExpired, snapshotsRestored),
+                fp, new ArrayList<>(trace));
     }
 
     // endregion
@@ -943,9 +1196,10 @@ public final class Simulation {
     /** Proposes a write through {@code nodeId}, recording it in the checked history. */
     Op write(String nodeId, String key, String value) {
         final SimNode n = nodes.get(nodeId);
-        final Op op = new Op(history.size(), -1, Op.Type.WRITE, key, value, null);
-        final Proposal p = n.raft.propose(KvStateMachine.write(key, value));
-        n.pendingWrites.put(p.index(), new SimNode.PendingWrite(op, p.term()));
+        final Op op = new Op(history.size(), Op.SCRIPTED, Op.Type.WRITE, key, value, 0, 0);
+        final Proposal p = propose(n, command(op));
+        op.attempts = 1;
+        n.pendingWrites.put(p.index(), new SimNode.Pending(op, p.term(), 1));
         op.proposedIndex = p.index();
         op.proposedTerm = p.term();
         op.invokeMs = now;
