@@ -216,7 +216,7 @@ All need the admin certificate. They map one-to-one onto the admin API.
 |---|---|---|---|
 | `transfer-leadership [ID]` | `TransferLeadership` | the leader | To the voter ID, or to the most caught-up voter. Prints the new leader |
 | `remove ID` | `Remove` | the leader | Removes a member that can't leave by itself (dead). Prints the server's warnings, e.g. about quorum. Asks first on a terminal unless `-y` |
-| `join ID PEER_ADDR CLIENT_ADDR` | `Join` | the leader | Adds a member by hand (nodes normally join on their own at start). Waits until it is a voter |
+| `join ID PEER_ADDR CLIENT_ADDR` | `Join` | the leader | Adds a member by hand (nodes normally join on their own at start): a running node's full id (`n4#5f3a0c91d2e4`) and `host:port` addresses, else refused. Waits until it is a voter |
 | `set-limits [--max-bytes N] [--session-timeout D] [--max-sessions N] [--max-clock-step D]` | `SetLimits` | the leader | Through the log, so every replica changes together. Prints the limits in force; with no options, changes nothing and just shows them |
 | `leave --node A` | `Leave` | that node | The node leaves the cluster and stops. `--node` is required: this command never picks a node for you. Asks first on a terminal unless `-y` |
 | `snapshot --node A` / `snapshot --all` | `Snapshot` | that node / each node | Compacts the log now. Prints the snapshot index and size per node |

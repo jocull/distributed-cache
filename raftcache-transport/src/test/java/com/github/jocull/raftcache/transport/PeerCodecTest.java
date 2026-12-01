@@ -148,4 +148,18 @@ class PeerCodecTest {
         }
         assertTrue(decoded > 1_000 && rejected > 1_000, "decoded=" + decoded + " rejected=" + rejected);
     }
+
+    @Test
+    void aJoinNamesARunningNodeAndRealAddresses() throws Exception {
+        PeerCodec.checkMemberId("n2#977c239adc24");
+        PeerCodec.checkAddress("peer address", "n2:7000");
+        PeerCodec.checkAddress("peer address", "10.0.0.2:7000");
+        PeerCodec.checkAddress("peer address", "[::1]:7000");
+        for (String id : List.of("n2", "n2#", "#abc", "n 2#abc", "n2#ab-c", "n2#abc#def")) {
+            assertThrows(PeerCodec.InvalidMessageException.class, () -> PeerCodec.checkMemberId(id), id);
+        }
+        for (String a : List.of("n2", "n2:", ":7000", "n2:0", "n2:65536", "n2:70x", "::1:7000", "[]:7000", "n2:7000 ")) {
+            assertThrows(PeerCodec.InvalidMessageException.class, () -> PeerCodec.checkAddress("peer address", a), a);
+        }
+    }
 }

@@ -127,6 +127,9 @@ public final class Main {
         try (AdminClient admin = new AdminClient(cfg.tls())) {
             Joiner.join(node, cfg.seeds(), cfg.bootstrap(), admin);
             log.info("{} is a member of cluster {}", id, cfg.clusterId());
+            // A member removed while it runs never hears of it; this notices and stops it.
+            RemovalWatch.start(node, cfg.seeds(), cfg.tls(),
+                    Math.max(3_000, 10 * cfg.tickMs() * cfg.raft().electionTicks()));
         } catch (IllegalStateException e) {
             log.warn(e.getMessage());
         }

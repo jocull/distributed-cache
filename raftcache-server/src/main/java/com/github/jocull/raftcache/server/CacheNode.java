@@ -479,6 +479,21 @@ public final class CacheNode implements CacheBackend, AdminBackend, AutoCloseabl
         return status;
     }
 
+    /** The client addresses of the other members in this node's latest configuration. */
+    public List<String> otherMemberAddresses() {
+        final Membership m = currentMembership;
+        final List<String> out = new ArrayList<>();
+        for (String id : m.members()) {
+            if (!id.equals(config.nodeId())) {
+                final String a = clientAddressOf(id, m);
+                if (!a.isEmpty()) {
+                    out.add(a);
+                }
+            }
+        }
+        return out;
+    }
+
     public GrpcPeerTransport.Stats transportStats() {
         return transport.stats();
     }

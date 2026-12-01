@@ -300,6 +300,33 @@ public final class PeerCodec {
         }
     }
 
+    /**
+     * Throws unless {@code id} is a process's member id, {@code name#incarnation}: a name of 1 to
+     * 63 letters, digits, '-', '_' or '.', and an incarnation of letters and digits. A node picks
+     * its own id at start, so an id without an incarnation can't be a running process.
+     */
+    public static void checkMemberId(String id) throws InvalidMessageException {
+        checkId("joining node", id);
+        if (!id.matches("[A-Za-z0-9._-]{1,63}#[A-Za-z0-9]+")) {
+            throw new InvalidMessageException("joining node id " + quote(id)
+                    + " is not name#incarnation (a running node's id, as `members` shows it)");
+        }
+    }
+
+    /** Throws unless {@code address} is {@code host:port} (or {@code [ipv6]:port}), port 1-65535. */
+    public static void checkAddress(String what, String address) throws InvalidMessageException {
+        checkId(what, address);
+        final int colon = address.lastIndexOf(':');
+        final String host = colon < 0 ? "" : address.substring(0, colon);
+        final String port = colon < 0 ? "" : address.substring(colon + 1);
+        final boolean hostOk = host.startsWith("[") ? host.length() > 2 && host.endsWith("]")
+                : !host.isEmpty() && host.indexOf(':') < 0;
+        final boolean portOk = port.matches("[0-9]{1,5}") && Integer.parseInt(port) >= 1 && Integer.parseInt(port) <= 65535;
+        if (!hostOk || !portOk) {
+            throw new InvalidMessageException(what + " " + quote(address) + " is not host:port");
+        }
+    }
+
     /** protobuf uint64 arrives as a Java long; values of 2^63 and up are negative and invalid here. */
     private static long unsigned(String field, long value) throws InvalidMessageException {
         if (value < 0) {

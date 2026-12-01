@@ -81,9 +81,9 @@ public final class AdminGrpcService extends AdminGrpc.AdminImplBase {
     @Override
     public void join(JoinRequest request, StreamObserver<JoinResponse> out) {
         try {
-            PeerCodec.checkId("joining node", request.getNodeId());
-            PeerCodec.checkId("peer address", request.getPeerAddress());
-            PeerCodec.checkId("client address", request.getClientAddress());
+            PeerCodec.checkMemberId(request.getNodeId());
+            PeerCodec.checkAddress("peer address", request.getPeerAddress());
+            PeerCodec.checkAddress("client address", request.getClientAddress());
         } catch (InvalidMessageException e) {
             CacheGrpcService.fail(out, CacheGrpcService.status(Status.INVALID_ARGUMENT, ErrorDetail.Code.INVALID_REQUEST,
                     e.getMessage(), null, null));

@@ -143,7 +143,7 @@ A node without `cluster.bootstrap` never bootstraps. If a whole cluster is lost 
 
 ### Joining
 
-A node with seeds joins on start: it asks the leader (through any seed) to add it as a learner, catches up from a snapshot and the log, and the leader promotes it to voter once it is within 8 entries of the commit index. The node reports ready (`/health/ready`) once it is a voter. To add capacity, start another node with the same seeds. (`raftcache join ID PEER CLIENT` adds a node by hand, but nodes don't need it.)
+A node with seeds joins on start: it asks the leader (through any seed) to add it as a learner, catches up from a snapshot and the log, and the leader promotes it to voter once it is within 8 entries of the commit index. The node reports ready (`/health/ready`) once it is a voter. To add capacity, start another node with the same seeds. (`raftcache join ID PEER CLIENT` adds a node by hand, but nodes don't need it. It takes a running process's full id, `name#incarnation`, and `host:port` addresses, and refuses anything else.)
 
 ### Leaving
 
@@ -154,6 +154,8 @@ A node with seeds joins on start: it asks the leader (through any seed) to add i
 ### Removing a dead node
 
 `raftcache remove ID` takes out a member that can't leave by itself, such as a crashed machine. It refuses to remove the last voter and warns when it would leave an even number of voters (no more fault tolerance than one fewer) or a cluster that can't lose another voter. Find the id with `raftcache members`.
+
+To take out a node that is still running, stop it (it leaves) rather than remove it. If a running member is removed anyway, the leader stops talking to it at once, so it never sees its own removal through Raft. Once it has gone without a leader for 10 election timeouts (at least 3 s), it asks the members it knows and its seeds who leads; if the leader of its cluster, in a term at least as new as its own, has a committed configuration without it, the node logs that it was removed, stops, and exits 0 (so `restart: on-failure` leaves it down). Start it again to rejoin as a new member.
 
 ### Restarts and crashes
 

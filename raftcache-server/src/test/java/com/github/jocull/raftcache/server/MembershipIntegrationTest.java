@@ -1,6 +1,7 @@
 package com.github.jocull.raftcache.server;
 
 import com.github.jocull.raftcache.core.Role;
+import com.github.jocull.raftcache.proto.admin.v1.JoinRequest;
 import com.github.jocull.raftcache.proto.admin.v1.MemberStatus;
 import com.github.jocull.raftcache.proto.admin.v1.MembersRequest;
 import com.github.jocull.raftcache.proto.admin.v1.MembersResponse;
@@ -210,6 +211,35 @@ class MembershipIntegrationTest {
         final StatusRuntimeException e = assertThrows(StatusRuntimeException.class, () -> admin.onLeader(
                 leader.advertisedClient(), 10_000, s -> s.remove(RemoveRequest.newBuilder().setNodeId(leader.id()).build())));
         assertEquals(Status.Code.INVALID_ARGUMENT, e.getStatus().getCode(), e.toString());
+    }
+
+    @Test
+    void aLiveMemberThatIsRemovedStopsInsteadOfWaitingForever() throws Exception {
+        final List<CacheNode> nodes = formThree();
+        final String seed = nodes.get(0).advertisedClient();
+        for (CacheNode n : nodes) {
+            RemovalWatch.start(n, List.of(seed), tls("client"), 500);
+        }
+        final CacheNode leader = leaderOf(nodes);
+        final CacheNode victim = nodes.stream().filter(n -> n != leader).findFirst().orElseThrow();
+        admin.onLeader(leader.advertisedClient(), 10_000,
+                s -> s.remove(RemoveRequest.newBuilder().setNodeId(victim.id()).build()));
+        // The leader stops replicating to it at once, so it never sees its removal through Raft.
+        await("the removed node stopped", () -> victim.status().stopped());
+        assertFalse(victim.failed());
+        final List<CacheNode> rest = nodes.stream().filter(n -> n != victim).toList();
+        Thread.sleep(1_500); // longer than the watch's leaderless wait: the members must stay
+        for (CacheNode n : rest) {
+            assertEquals(CacheNode.State.MEMBER, n.status().state(), n.id());
+            assertEquals(2, n.status().voters(), n.id());
+        }
+
+        // A join that can't name a running node is refused before it touches the configuration.
+        final StatusRuntimeException e = assertThrows(StatusRuntimeException.class, () -> admin.onLeader(
+                leader.advertisedClient(), 10_000, s -> s.join(JoinRequest.newBuilder().setNodeId("n2")
+                        .setPeerAddress("n2").setClientAddress("n2").build())));
+        assertEquals(Status.Code.INVALID_ARGUMENT, e.getStatus().getCode(), e.toString());
+        assertEquals(2, members(leader).getMembersCount());
     }
 
     @Test
