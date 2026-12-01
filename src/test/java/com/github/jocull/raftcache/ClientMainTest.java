@@ -9,6 +9,9 @@ import java.io.ByteArrayOutputStream;
 import java.io.File;
 import java.io.IOException;
 import java.io.InputStream;
+import java.net.InetAddress;
+import java.net.ServerSocket;
+import java.net.Socket;
 import java.net.URLDecoder;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
@@ -19,6 +22,7 @@ import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.jar.JarFile;
 import java.util.jar.Manifest;
+import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.TimeUnit;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
@@ -41,6 +45,8 @@ import static org.junit.jupiter.api.Assertions.fail;
  *   <li>{@code expire k PT2S} → exit 0, still served, ~2.5 s later {@code get k} → exit 3;</li>
  *   <li>{@code put k2 @file} (file source) round-trips (text and a binary→hex case);</li>
  *   <li>{@code --servers 127.0.0.1:9999} (nothing listening) → exit 1 with exception context on stderr;</li>
+ *   <li>silent server (accepts, never answers) + {@code --timeout PT2S} → the verb join is
+ *       budgeted: the invocation terminates within the budget and exits 1 instead of hanging;</li>
  *   <li>unknown flag / malformed config → exit 2;</li>
  *   <li>bench: {@code bench --duration 5 --rate 20 --mix 6:2:1:1 --seed 42} against three nodes —
  *       exit 0, a {@code BenchReport} printed, and the run's failure counters at zero
@@ -145,6 +151,48 @@ class ClientMainTest {
                 "expected the bootstrap list on stderr; was: " + put.stderr);
         assertTrue(put.stderr.contains("failed"),
                 "expected the failure context on stderr; was: " + put.stderr);
+    }
+
+    @Test
+    void silentServerTerminatesWithinBudgetInsteadOfHanging() throws Exception {
+        // A server socket that accepts and then says nothing: the verb's future can never
+        // complete on its own. With the bounded join the invocation must give up at the
+        // budget and exit 1 (retryable); an unbounded .join() would hang here forever —
+        // the stage-4 readiness loop's exact failure mode.
+        final List<Socket> held = new CopyOnWriteArrayList<>();
+        final ServerSocket acceptor = new ServerSocket(0, 16, InetAddress.getLoopbackAddress());
+        final Thread acceptorLoop = new Thread(() -> {
+            while (true) {
+                try {
+                    held.add(acceptor.accept()); // hold the connection open; never write
+                } catch (IOException serverClosed) {
+                    return;
+                }
+            }
+        });
+        acceptorLoop.setDaemon(true);
+        acceptorLoop.start();
+        try {
+            final long startNanos = System.nanoTime();
+            final Invocation put = client("--servers", "127.0.0.1:" + acceptor.getLocalPort(),
+                    "--timeout", "PT2S", "put", "k", "hello");
+            final long elapsedSeconds = Duration.ofNanos(System.nanoTime() - startNanos).toSeconds();
+            assertEquals(1, put.exit, () -> "expected exit 1, was " + put.exit
+                    + "; stdout: " + put.stdout + "; stderr: " + put.stderr);
+            assertTrue(put.stderr.contains("failed"),
+                    "expected the failure context on stderr; was: " + put.stderr);
+            assertTrue(elapsedSeconds < 30,
+                    "A budgeted invocation must finish in seconds, not hang; took " + elapsedSeconds + " s");
+        } finally {
+            for (final Socket s : held) {
+                try {
+                    s.close();
+                } catch (IOException alreadyDead) {
+                    // closing a socket the client already dropped
+                }
+            }
+            acceptor.close();
+        }
     }
 
     @Test

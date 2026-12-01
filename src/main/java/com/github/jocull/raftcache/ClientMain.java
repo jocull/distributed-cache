@@ -20,11 +20,15 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.ExecutionException;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
 
 /**
  * The one-shot remote-cache CLI of REMOTE-CLIENT-D §2 D4: each invocation runs
- * <b>exactly one verb</b>, joins it, prints the result, {@code close()}s the client
- * (idempotent), and exits. No REPL, no watch mode (deferred, §6).
+ * <b>exactly one verb</b>, joins it under the invocation budget, prints the result,
+ * {@code close()}s the client (idempotent), and exits. No REPL, no watch mode (deferred, §6).
  *
  * <p>Surface:
  * <pre>
@@ -54,8 +58,9 @@ import java.util.Optional;
  * <h2>Exit codes (the scripting contract, §5.3)</h2>
  * <ul>
  *   <li><b>0</b> — the verb succeeded (a {@code get} hit included).</li>
- *   <li><b>1</b> — the verb threw: exception class + message + the bootstrap list on
- *       stderr. Every B4 verb failure is documented retryable — re-run the invocation
+ *   <li><b>1</b> — the verb threw, or the invocation budget ({@code --timeout}) expired
+ *       before it completed: exception class + message + the bootstrap list on stderr.
+ *       Every B4 verb failure is documented retryable — re-run the invocation
  *       (each invocation is a fresh client with no cached leader).</li>
  *   <li><b>2</b> — configuration error <em>before</em> the client is built: a missing or
  *       malformed {@code --servers}/{@code --timeout}, an unknown global flag or verb,
@@ -183,11 +188,14 @@ public final class ClientMain {
             return configError("unknown verb: " + verb);
         }
 
+        // The join itself is budgeted to the invocation's timeout: the B4 client's
+        // per-request timeout bounds one attempt, not the whole verb (a retrying leader
+        // search can hold the verb future open past it), and a one-shot must always
+        // terminate so a script can retry — hence the bounded await below, not a bare join.
+        final Duration budget = timeout == null ? RemoteCacheClient.DEFAULT_REQUEST_TIMEOUT : timeout;
         final RemoteCacheClient client;
         try {
-            client = timeout == null
-                    ? new RemoteCacheClient(bootstrap)
-                    : new RemoteCacheClient(bootstrap, timeout);
+            client = new RemoteCacheClient(bootstrap, budget);
         } catch (RuntimeException e) {
             // The constructor validates the already-validated bootstrap; a fault here
             // (e.g. the identity bind) is an execution failure, reported like a verb failure.
@@ -197,11 +205,11 @@ public final class ClientMain {
             switch (verb) {
                 case "put": {
                     // putValue was already materialized in the validation phase above.
-                    client.put(verbArgs.get(0), Map.of("value", putValue)).join();
+                    await(client.put(verbArgs.get(0), Map.of("value", putValue)), budget, verb);
                     return EXIT_OK;
                 }
                 case "get": {
-                    final Optional<KeyDataOutput> view = client.get(verbArgs.get(0)).join();
+                    final Optional<KeyDataOutput> view = await(client.get(verbArgs.get(0)), budget, verb);
                     if (view.isEmpty()) {
                         System.err.println("key absent");
                         return EXIT_KEY_ABSENT;
@@ -212,10 +220,10 @@ public final class ClientMain {
                     return EXIT_OK;
                 }
                 case "delete":
-                    client.delete(verbArgs.get(0)).join();
+                    await(client.delete(verbArgs.get(0)), budget, verb);
                     return EXIT_OK;
                 case "expire":
-                    client.expire(verbArgs.get(0), Duration.parse(verbArgs.get(1))).join();
+                    await(client.expire(verbArgs.get(0), Duration.parse(verbArgs.get(1))), budget, verb);
                     return EXIT_OK;
                 default:
                     return configError("unknown verb: " + verb); // unreachable
@@ -224,6 +232,31 @@ public final class ClientMain {
             return verbFailed(verb, bootstrap, e);
         } finally {
             client.close(); // idempotent; the one-shot ends here
+        }
+    }
+
+    /**
+     * Joins the verb's future under the invocation budget: on expiry the future is cancelled
+     * and the failure surfaces like any verb failure (exit 1, retryable) — the one-shot must
+     * always terminate. Unwraps the future's cause so a B4 verb failure keeps its own type
+     * and message in the exit-1 report.
+     */
+    private static <T> T await(CompletableFuture<T> future, Duration budget, String verb) {
+        try {
+            return future.get(budget.toMillis(), TimeUnit.MILLISECONDS);
+        } catch (TimeoutException e) {
+            future.cancel(true);
+            throw new IllegalStateException(
+                    "verb " + verb + " did not complete within " + budget + " (the invocation budget)", e);
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            throw new IllegalStateException("verb " + verb + " interrupted", e);
+        } catch (ExecutionException e) {
+            final Throwable cause = e.getCause() == null ? e : e.getCause();
+            if (cause instanceof RuntimeException re) {
+                throw re;
+            }
+            throw new IllegalStateException(cause);
         }
     }
 
