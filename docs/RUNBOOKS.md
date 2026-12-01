@@ -2,7 +2,7 @@
 
 What to do when a raftcache cluster misbehaves, and the chaos game day and soak that exercise these procedures. Configuration, commands and metrics are in [OPERATIONS.md](OPERATIONS.md); the client's view of failures is in [CLIENT.md](CLIENT.md).
 
-Each runbook names the game-day step that rehearses it. A step that can't be rehearsed yet says so.
+Each runbook names the game-day step that rehearses it. Every testing tool, with its options, is in [TESTING.md](TESTING.md). A step that can't be rehearsed yet says so.
 
 **Before anything else**, remember the two facts that shape every procedure here:
 

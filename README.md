@@ -95,7 +95,7 @@ try (RaftCacheClient cache = RaftCacheClient.builder().seeds("cache-1:7001", "ca
 Building and testing
 =====================
 
-Requires JDK 17 or newer and Maven 3.8+.
+Requires JDK 17 or newer and Maven 3.8+. **[docs/TESTING.md](docs/TESTING.md) has a TL;DR of every test, stress, chaos and soak tool**, with options and where results go.
 
 ```sh
 mvn verify               # build, run all tests, SpotBugs and the whitespace check
