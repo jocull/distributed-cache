@@ -1,12 +1,21 @@
 (ns jepsen.raftcache
-  "Jepsen test for raftcache (docs/PLAN.md H10): linearizable compare-and-set registers, one per
-  key, checked with Knossos, while the nemesis partitions the network, kills and restarts nodes
-  (each restart is a new incarnation that must replace the old), pauses processes, makes nodes
-  leave and rejoin the cluster, and jumps nodes' wall clocks by hours (libfaketime).
+  "Jepsen test for raftcache (docs/PLAN.md H10). Four checks run over one history:
 
-  Faults come one at a time and are healed before the next, so a majority is always alive:
-  raftcache keeps its state in memory, and losing a majority at once loses data by design
-  (docs/PLAN.md D1)."
+  - registers: a linearizable register per key (read, write, delete, compare-and-set including
+    put-if-absent, conditional delete), checked with Knossos. Absent keys read as -1, so reads of
+    deleted or never-written keys are checked too.
+  - ttl: keys written once with a short TTL and read until after it. None may vanish earlier
+    than its TTL allows (counted from the write's invocation, less a second of slack for a
+    deposed leader's stamps), and none may read back a value it wasn't given.
+  - lost-writes: a stream of unique keys; after every fault is healed, each acknowledged key is
+    read back. One missing is a lost acknowledged write.
+  - convergence: at rest, every node at the same applied index must have the same state digest.
+
+  The nemesis runs episodes of up to --max-faults overlapping faults, at most one per kind
+  (network cuts, packet faults, pauses, clock jumps, crashes), then heals them all. Crashes
+  (kill -9, or leaving) take at most a minority of the nodes down at once: raftcache keeps its
+  state in memory, and losing a majority at once loses data by design (docs/PLAN.md D1).
+  Partitions and pauses keep memory, so they may cover a majority."
   (:require [clojure.string :as str]
             [clojure.tools.logging :refer [info warn]]
             [jepsen [checker :as checker]
@@ -15,21 +24,24 @@
                     [control :as c]
                     [db :as db]
                     [generator :as gen]
+                    [history :as h]
                     [independent :as independent]
                     [nemesis :as nemesis]
                     [net :as net]
-                    [tests :as tests]
-                    [util :as util]]
+                    [tests :as tests]]
             [jepsen.checker.timeline :as timeline]
             [jepsen.os :as os]
             [knossos.model :as model])
-  (:import (com.github.jocull.raftcache.proto.client.v1 CacheGrpc ErrorDetail ErrorDetail$Code GetRequest
-                                                        PutRequest RegisterSessionRequest TopologyRequest
-                                                        WriteSession)
+  (:import (com.github.jocull.raftcache.proto.admin.v1 AdminGrpc MembersRequest StatusRequest)
+           (com.github.jocull.raftcache.proto.client.v1 CacheGrpc DeleteRequest ErrorDetail ErrorDetail$Code
+                                                        GetRequest PutRequest RegisterSessionRequest
+                                                        TopologyRequest WriteSession)
            (com.google.protobuf ByteString)
            (io.grpc ManagedChannel ManagedChannelBuilder Metadata$Key StatusRuntimeException)
            (io.grpc.protobuf ProtoUtils)
-           (java.util.concurrent TimeUnit)))
+           (java.util HexFormat)
+           (java.util.concurrent TimeUnit)
+           (knossos.model Model)))
 
 ;; region The database
 
@@ -41,12 +53,11 @@
 ;; Matches the server's command line but not the shell that runs pgrep or pkill with it.
 (def process-pattern "[r]aftcache-server.jar server")
 
-(defn faketime-lib
-  "Where libfaketime's multi-threaded variant lives on this node (the path depends on the
-  architecture). The single-threaded one also intercepts the timed waits the JVM's schedulers
-  use and wrecks Raft's timing: a 5-node cluster went from 1 election in 25 idle seconds to 12."
-  []
-  (c/exec :sh :-c "dpkg -L libfaketime | grep 'libfaketimeMT.so.1$' | head -1"))
+(def faketime-lib
+  "libfaketime's multi-threaded variant, rebuilt without its pthread wrappers (see
+  docker/node/Dockerfile: the packaged one makes the JVM's timed waits spin). The
+  single-threaded variant also intercepts the JVM's timed waits and wrecks Raft's timing."
+  "/usr/local/lib/faketime/libfaketimeMT.so.1")
 
 (defn running? []
   (try (c/exec :pgrep :-f process-pattern) true
@@ -72,7 +83,7 @@
                  "RAFTCACHE_LEAVE_TIMEOUT_MS"  "20000"
                  "RAFTCACHE_TESTING_MUTATIONS" (or (:mutation test) "")
                  "RAFTCACHE_COMPACTION_EVERY"  (str (:compact-every test))
-                 "LD_PRELOAD"                  (faketime-lib)
+                 "LD_PRELOAD"                  faketime-lib
                  "FAKETIME_TIMESTAMP_FILE"     faketime-file
                  "FAKETIME_CACHE_DURATION"     "1"
                  "FAKETIME_DONT_FAKE_MONOTONIC" "1"}
@@ -88,7 +99,7 @@
 
 (defn leave!
   "SIGTERM: the node hands over leadership, asks to be removed, waits for the removal to
-  commit, then exits."
+  commit, then exits (after the leave timeout at the latest, if it can't reach a leader)."
   [node]
   (signal! :-TERM)
   (loop [i 0]
@@ -106,6 +117,24 @@
                       "state: \"MEMBER\"")
        (catch Exception _ false)))
 
+(defn cpu-ticks
+  "CPU time the server process has used, in clock ticks (100 a second)."
+  []
+  (let [pid (str/trim (c/exec :pgrep :-f process-pattern))
+        fields (str/split (c/exec :cat (str "/proc/" pid "/stat")) #" ")]
+    (+ (parse-long (nth fields 13)) (parse-long (nth fields 14)))))
+
+(defn check-idle!
+  "Fails setup if the server burns CPU with nothing to do: a broken preload (libfaketime's
+  pthread wrappers once made it spin six cores) loads the machine and skews every timing."
+  [node]
+  (let [before (cpu-ticks)
+        _ (Thread/sleep 5000)
+        used (- (cpu-ticks) before)]
+    (info node "used" used "CPU ticks in 5 s at rest")
+    (when (> used 250)
+      (throw (ex-info (str node " used " used " CPU ticks in 5 s at rest (over half a core)") {})))))
+
 (defn db []
   (reify
     db/DB
@@ -117,7 +146,8 @@
           (when (> i 120) (throw (ex-info (str node " never became a member") {})))
           (Thread/sleep 1000)
           (recur (inc i))))
-      (info node "is a member"))
+      (info node "is a member")
+      (check-idle! node))
     (teardown! [_ test node]
       (kill! node)
       (c/su (c/exec :rm :-f faketime-file)))
@@ -133,13 +163,83 @@
 
 ;; endregion
 
-;; region The client
+;; region Talking to nodes
 
 (def error-key
   (Metadata$Key/of "raftcache-error-bin" (ProtoUtils/metadataMarshaller (ErrorDetail/getDefaultInstance))))
 
 (defn error-detail [^StatusRuntimeException e]
   (some-> (.getTrailers e) (.get error-key)))
+
+(defn with-channel
+  "Calls (f channel) on a fresh plaintext channel to node's client port."
+  [node f]
+  (let [ch (-> (ManagedChannelBuilder/forTarget (str (name node) ":7001")) (.usePlaintext) (.build))]
+    (try (f ch)
+         (finally (.shutdownNow ch)))))
+
+(defn node-status
+  "A node's admin Status, with its state digest, as a map; {:error ...} if it didn't answer."
+  [node]
+  (try
+    (with-channel node
+      (fn [ch]
+        (let [s (.status (-> (AdminGrpc/newBlockingStub ch) (.withDeadlineAfter 5000 TimeUnit/MILLISECONDS))
+                         (-> (StatusRequest/newBuilder) (.setIncludeStateDigest true) (.build)))]
+          {:node    node
+           :id      (.getNodeId s)
+           :state   (.getState s)
+           :applied (.getAppliedIndex s)
+           :digest  (.formatHex (HexFormat/of) (.toByteArray (.getStateDigest s)))})))
+    (catch Exception e {:node node :error (.getMessage e)})))
+
+(defn leader-name
+  "The current leader's node name, as some node's Topology reports it, or nil."
+  [test]
+  (some (fn [node]
+          (try
+            (with-channel node
+              (fn [ch]
+                (let [t (.topology (-> (CacheGrpc/newBlockingStub ch) (.withDeadlineAfter 1000 TimeUnit/MILLISECONDS))
+                                   (TopologyRequest/getDefaultInstance))
+                      id (.getLeaderId t)]
+                  (when-not (str/blank? id) (first (str/split id #"#"))))))
+            (catch Exception _ nil)))
+        (shuffle (:nodes test))))
+
+(defn one-incarnation-each?
+  "Whether some node reports a leader and exactly one member per node name, every node in it:
+  every restarted node has replaced its old incarnation."
+  [test]
+  (some (fn [node]
+          (try
+            (with-channel node
+              (fn [ch]
+                (let [m (.members (-> (AdminGrpc/newBlockingStub ch) (.withDeadlineAfter 2000 TimeUnit/MILLISECONDS))
+                                  (MembersRequest/getDefaultInstance))
+                      ids (map #(.getId %) (.getMembersList m))
+                      names (map #(first (str/split % #"#")) ids)]
+                  (and (not (str/blank? (.getLeaderId m)))
+                       (= (count ids) (count (set names)))
+                       (= (set names) (set (map name (:nodes test))))))))
+            (catch Exception _ false)))
+        (:nodes test)))
+
+(defn await!
+  "Polls (pred) every half second for up to secs seconds; returns whether it held."
+  [secs pred]
+  (loop [i 0]
+    (cond (pred) true
+          (>= i (* 2 secs)) false
+          :else (do (Thread/sleep 500) (recur (inc i))))))
+
+;; endregion
+
+;; region The client
+
+(def absent
+  "What a read of a key with no value returns, in the history and the model."
+  -1)
 
 (def definitely-not-applied
   "Error codes after which a write certainly did not apply (docs/PROTOCOL.md): it was refused
@@ -180,26 +280,110 @@
 (defn get-key [client key]
   (call client #(.get % (-> (GetRequest/newBuilder) (.setKey key) (.build)))))
 
+(defn value-of
+  "The number a Get returned, or `absent`."
+  [get-response]
+  (if (.getFound get-response)
+    (parse-long (.toStringUtf8 (.getValue get-response)))
+    absent))
+
 (defn session!
-  "A write session, registered on first use: retried writes would apply at most once."
+  "A write session, registered on first use (and again after one expires): retried writes
+  would apply at most once."
   [client]
   (when (zero? @(:session client))
     (reset! (:session client)
-            (.getSessionId (call client #(.registerSession % (RegisterSessionRequest/getDefaultInstance))))))
+            (.getSessionId (call client #(.registerSession % (RegisterSessionRequest/getDefaultInstance)))))
+    (reset! (:seq client) 0))
   @(:session client))
 
-(defn put! [client key value if-version]
-  (let [session (session! client)
-        seq     (swap! (:seq client) inc)
-        req     (cond-> (-> (PutRequest/newBuilder)
-                            (.setSession (-> (WriteSession/newBuilder) (.setSessionId session) (.setSequence seq)))
-                            (.setKey key)
-                            (.setValue (ByteString/copyFromUtf8 (str value))))
-                  if-version (.setIfVersion if-version))]
-    (call client #(.put % (.build req)))))
+(defn write-session [client]
+  (let [session (session! client)]
+    (-> (WriteSession/newBuilder) (.setSessionId session) (.setSequence (swap! (:seq client) inc)))))
 
-(defn value-of [get-response]
-  (when (.getFound get-response) (parse-long (.toStringUtf8 (.getValue get-response)))))
+(defn expired!
+  "Drops the client's session if the response says the cluster expired it; returns r."
+  [client r]
+  (when (.hasSessionExpired r)
+    (reset! (:session client) 0))
+  r)
+
+(defn put!
+  "Puts value at key; with :if-version, only if the key's version is that (0: only if absent);
+  with :ttl-ms, the entry expires that long after the leader accepts it."
+  [client key value {:keys [if-version ttl-ms]}]
+  (let [req (cond-> (-> (PutRequest/newBuilder)
+                        (.setSession (write-session client))
+                        (.setKey key)
+                        (.setValue (ByteString/copyFromUtf8 (str value))))
+              if-version (.setIfVersion if-version)
+              ttl-ms (.setTtlMs ttl-ms))]
+    (expired! client (call client #(.put % (.build req))))))
+
+(defn delete!
+  "Deletes key; with if-version, only if the key's version is that."
+  [client key if-version]
+  (let [req (cond-> (-> (DeleteRequest/newBuilder)
+                        (.setSession (write-session client))
+                        (.setKey key))
+              if-version (.setIfVersion if-version))]
+    (expired! client (call client #(.delete % (.build req))))))
+
+(defn written
+  "Completes a write op from a PutResponse."
+  [op r]
+  (cond (.hasWritten r) (assoc op :type :ok)
+        (.hasConditionFailed r) (assoc op :type :fail :error :changed-since-read)
+        :else (assoc op :type :info :error (str/trim (str r)))))
+
+(defn deleted
+  "Completes a delete op from a DeleteResponse."
+  [op r]
+  (cond (.hasDeleted r) (assoc op :type :ok)
+        (.hasConditionFailed r) (assoc op :type :fail :error :changed-since-read)
+        :else (assoc op :type :info :error (str/trim (str r)))))
+
+(defn with-retries
+  "Calls (f), retrying failed calls for up to a minute."
+  [f]
+  (loop [i 0]
+    (let [r (try {:ok (f)} (catch StatusRuntimeException e (if (< i 120) ::retry (throw e))))]
+      (if (= ::retry r)
+        (do (Thread/sleep 500) (recur (inc i)))
+        (:ok r)))))
+
+;; The keys added by the lost-writes workload so far (the highest number used).
+(def added (atom -1))
+
+(defn read-all
+  "Reads back every key the lost-writes workload tried to add, in parallel chunks: the numbers
+  present, and any that held some other value."
+  [client]
+  (let [one (fn [acc i]
+              (let [v (value-of (with-retries #(get-key client (str "s" i))))]
+                (cond (= v absent) acc
+                      (= v i) (update acc :present conj i)
+                      :else (update acc :wrong conj [i v]))))
+        chunks (partition-all 1000 (range (inc @added)))
+        parts (doall (pmap (fn [chunk] (reduce one {:present [] :wrong []} chunk))
+                           chunks))]
+    {:present (into (sorted-set) (mapcat :present parts))
+     :wrong   (vec (mapcat :wrong parts))}))
+
+(defn converge
+  "Waits for every node to be a member at the same applied index, then compares their state
+  digests. Clock ticks keep advancing the index, so it takes the nodes' statuses together until
+  they line up."
+  [test]
+  (loop [i 0]
+    (let [ss (doall (pmap node-status (:nodes test)))
+          applied (set (map :applied ss))]
+      (cond (and (every? #(= "MEMBER" (:state %)) ss) (= 1 (count applied)))
+            {:identical? (apply = (map :digest ss)), :applied (first applied), :nodes ss}
+
+            (>= i 240) {:identical? :unknown, :nodes ss}
+
+            :else (do (Thread/sleep 250) (recur (inc i)))))))
 
 (defrecord Client [node channels session seq]
   client/Client
@@ -209,33 +393,47 @@
   (setup! [this test])
 
   (invoke! [this test op]
-    (let [[k v] (:value op)
-          key (str "k" k)]
+    (let [[k v] (when (map-entry? (:value op)) (:value op))]
       (try
         (case (:f op)
-          :read (assoc op :type :ok :value (independent/tuple k (value-of (get-key this key))))
+          ;; The register workload, on keys k0, k1, ...
+          :read (assoc op :type :ok :value (independent/tuple k (value-of (get-key this (str "k" k)))))
 
-          :write (let [r (put! this key v nil)]
-                   (if (.hasWritten r)
-                     (assoc op :type :ok)
-                     (assoc op :type :info :error (str r))))
+          :write (written op (put! this (str "k" k) v {}))
+
+          :delete (deleted op (delete! this (str "k" k) nil))
 
           ;; Compare-and-set on values, from a linearizable read and a put conditional on the
           ;; version read: it succeeds only if the key wasn't written in between, and so still
-          ;; held the value read.
+          ;; held the value read. Expecting `absent` puts only if the key is absent (version 0).
           :cas (let [[old new] v
-                     current (get-key this key)]
-                 (if (and (.getFound current) (= old (value-of current)))
-                   (let [r (put! this key new (.getVersion current))]
-                     (cond (.hasWritten r) (assoc op :type :ok)
-                           (.hasConditionFailed r) (assoc op :type :fail :error :changed-since-read)
-                           :else (assoc op :type :info :error (str r))))
-                   (assoc op :type :fail :error :value-mismatch))))
+                     current (get-key this (str "k" k))]
+                 (if (= old (value-of current))
+                   (written op (put! this (str "k" k) new {:if-version (if (.getFound current) (.getVersion current) 0)}))
+                   (assoc op :type :fail :error :value-mismatch)))
+
+          ;; Deletes the key if it holds v: a delete conditional on the version read.
+          :cas-delete (let [current (get-key this (str "k" k))]
+                        (if (and (.getFound current) (= v (value-of current)))
+                          (deleted op (delete! this (str "k" k) (.getVersion current)))
+                          (assoc op :type :fail :error :value-mismatch)))
+
+          ;; The TTL workload: key tK holds K for ttl-ms.
+          :ttl-write (written op (put! this (str "t" k) k {:ttl-ms v}))
+
+          :ttl-read (assoc op :type :ok :value (independent/tuple k (value-of (get-key this (str "t" k)))))
+
+          ;; The lost-writes workload: key sN holds N, forever.
+          :add (written op (put! this (str "s" (:value op)) (:value op) {}))
+
+          :read-all (assoc op :type :ok :value (read-all this))
+
+          :converge (assoc op :type :ok :value (converge test)))
         (catch StatusRuntimeException e
           (let [code (.getCode (.getStatus e))
                 d (some-> (error-detail e) (.getCode))
                 error (str code (when d (str "/" d)))]
-            (cond (= :read (:f op)) (assoc op :type :fail :error error)
+            (cond (#{:read :ttl-read :read-all :converge} (:f op)) (assoc op :type :fail :error error)
                   (contains? definitely-not-applied d) (assoc op :type :fail :error error)
                   (never-sent? e) (assoc op :type :fail :error (str error "/not-sent"))
                   :else (assoc op :type :info :error error)))))))
@@ -250,89 +448,278 @@
 
 ;; region The nemesis
 
-(defn leader-name
-  "The current leader's node name, as some node's Topology reports it, or nil."
-  [test]
-  (some (fn [node]
-          (try
-            (let [ch (-> (ManagedChannelBuilder/forTarget (str node ":7001")) (.usePlaintext) (.build))]
-              (try
-                (let [t (.topology (-> (CacheGrpc/newBlockingStub ch) (.withDeadlineAfter 1000 TimeUnit/MILLISECONDS))
-                                   (TopologyRequest/getDefaultInstance))
-                      id (.getLeaderId t)]
-                  (when-not (str/blank? id) (first (str/split id #"#"))))
-                (finally (.shutdownNow ch))))
-            (catch Exception _ nil)))
-        (shuffle (:nodes test))))
-
-(defn isolate-leader-nemesis
-  "Cuts the current leader off from every other node: it can't know at once that it was
-  deposed, which is when a leader that answers reads without confirming leadership goes stale."
-  []
-  (reify nemesis/Nemesis
-    (setup! [this test] this)
-    (invoke! [this test op]
-      (case (:f op)
-        :isolate-leader (if-let [leader (leader-name test)]
-                          (do (net/drop-all! test (nemesis/complete-grudge [[leader] (remove #{leader} (:nodes test))]))
-                              (assoc op :value [:isolated leader]))
-                          (assoc op :value :no-leader))
-        :heal-leader (do (net/heal! (:net test) test)
-                         (assoc op :value :healed))))
-    (teardown! [this test])))
-
-(defn clock-nemesis
-  "Jumps one node's wall clock by an hour to a day, either way, and back."
-  []
-  (reify nemesis/Nemesis
-    (setup! [this test] this)
-    (invoke! [this test op]
-      (case (:f op)
-        :bump-clock (let [node (rand-nth (:nodes test))
-                          secs (* (rand-nth [-1 1]) (+ 3600 (rand-int 86400)))]
-                      (c/on-nodes test [node] (fn [_ _] (c/su (c/exec :echo (format "%+d" secs) :> faketime-file))))
-                      (assoc op :value {node secs}))
-        :reset-clock (do (c/on-nodes test (fn [_ _] (c/su (c/exec :echo "+0" :> faketime-file))))
-                         (assoc op :value :reset))))
-    (teardown! [this test])))
-
-(defn raftcache-nemesis []
-  (nemesis/compose
-    {{:start-partition :start, :stop-partition :stop} (nemesis/partition-random-halves)
-     {:kill :start, :restart :stop} (nemesis/node-start-stopper rand-nth
-                                                               (fn [_ node] (kill! node))
-                                                               (fn [test node] (start! test node)))
-     {:leave :start, :rejoin :stop} (nemesis/node-start-stopper rand-nth
-                                                               (fn [_ node] (leave! node))
-                                                               (fn [test node] (start! test node)))
-     {:pause :start, :resume :stop} (nemesis/hammer-time "java")
-     ;; A leader frozen past an election wakes with client reads queued up behind it.
-     {:pause-leader :start, :resume-leader :stop} (nemesis/hammer-time
-                                                    (fn [test nodes] (or (leader-name test) (rand-nth nodes)))
-                                                    "java")
-     #{:isolate-leader :heal-leader} (isolate-leader-nemesis)
-     #{:bump-clock :reset-clock} (clock-nemesis)}))
-
 (def faults
-  [[:start-partition :stop-partition]
-   [:kill :restart]
-   [:pause :resume]
-   [:isolate-leader :heal-leader]
-   [:pause-leader :resume-leader]
-   [:leave :rejoin]
-   [:bump-clock :reset-clock]])
+  "Each fault by the name --faults uses, and the slot it takes: at most one fault per slot at a
+  time, so one heal undoes the slot."
+  {:start-partition :net    ; random halves
+   :ring            :net    ; every node sees a majority, but no two see the same one
+   :bridge          :net    ; two halves, and one node that sees both
+   :isolate-leader  :net    ; the leader cut off both ways
+   :leader-deaf     :net    ; the leader drops what the others send it
+   :leader-mute     :net    ; the others drop what the leader sends
+   :packet          :packet ; delay, loss, duplication, reordering, corruption, a slow link
+   :pause           :pause  ; SIGSTOP one node
+   :pause-leader    :pause  ; ... the leader, which wakes with reads queued behind it
+   :pause-majority  :pause  ; ... a majority: no progress until they wake
+   :bump-clock      :clock  ; some nodes' wall clocks jump an hour to a day, either way
+   :kill            :crash  ; kill -9 up to a minority; restarts are new incarnations
+   :leave           :crash}) ; SIGTERM up to a minority: they leave, then rejoin
 
-(defn nemesis-gen
-  "One fault at a time, drawn from the faults whose start is in `enabled`: wait, inject, hold
-  it, heal it."
-  [interval enabled]
-  (mapcat (fn [_]
-            (let [[start stop] (rand-nth (filter (fn [[start _]] (contains? enabled start)) faults))]
-              [(gen/sleep interval) {:type :info :f start} (gen/sleep interval) {:type :info :f stop}]))
-          (range)))
+(def heals
+  "Each slot's heal, in the order an episode ends: the network first, so restarted nodes can
+  join."
+  [[:net :heal-network] [:packet :stop-packet] [:pause :resume] [:clock :reset-clock] [:crash :restart]])
+
+(defn minority [test]
+  (quot (dec (count (:nodes test))) 2))
+
+(def packet-behaviors
+  "tc-netem settings for the packet fault; each start takes a random non-empty subset."
+  {:delay     {:time :30ms :jitter :20ms :correlation :25% :distribution :normal}
+   :loss      {:percent :10% :correlation :25%}
+   :duplicate {:percent :10% :correlation :25%}
+   :reorder   {:percent :20% :correlation :50%}
+   :corrupt   {:percent :5% :correlation :25%}
+   :rate      {:rate :1mbit}})
+
+(defn grudge
+  "Who drops whose packets ({node #{senders}}) for a network fault, or nil if it needs a leader
+  and there is none."
+  [test f]
+  (let [nodes (:nodes test)
+        others (fn [l] (set (remove #{l} nodes)))]
+    (case f
+      :start-partition (nemesis/complete-grudge (nemesis/bisect (shuffle nodes)))
+      :ring (nemesis/majorities-ring nodes)
+      :bridge (nemesis/bridge (shuffle nodes))
+      :isolate-leader (when-let [l (leader-name test)] (nemesis/complete-grudge [[l] (others l)]))
+      :leader-deaf (when-let [l (leader-name test)] {l (others l)})
+      :leader-mute (when-let [l (leader-name test)] (into {} (map (fn [n] [n #{l}]) (others l)))))))
+
+(defn on!
+  "Runs (f node) on each of nodes, in parallel."
+  [test nodes f]
+  (when (seq nodes)
+    (c/on-nodes test nodes (fn [_ node] (f node)))))
+
+(defn raftcache-nemesis
+  "Starts and heals the faults above. Crashed and paused nodes are tracked so a crash never
+  takes down more than a minority, and nothing is both paused and crashed."
+  []
+  (let [down (atom #{})
+        paused (atom #{})]
+    (reify nemesis/Nemesis
+      (setup! [this test]
+        (net/heal! (:net test) test)
+        (net/shape! (:net test) test nil nil)
+        this)
+
+      (invoke! [this test op]
+        (let [nodes (:nodes test)
+              f (:f op)]
+          (assoc op :value
+            (case f
+              (:start-partition :ring :bridge :isolate-leader :leader-deaf :leader-mute)
+              (if-let [g (grudge test f)]
+                (do (net/drop-all! test g) g)
+                :no-leader)
+
+              :heal-network (do (net/heal! (:net test) test) :healed)
+
+              :packet (let [targets (take (inc (rand-int (max 1 (minority test)))) (shuffle nodes))
+                            behaviors (into {} (take (inc (rand-int (count packet-behaviors))) (shuffle (seq packet-behaviors))))]
+                        (net/shape! (:net test) test targets behaviors)
+                        {:targets targets :behaviors (keys behaviors)})
+
+              :stop-packet (do (net/shape! (:net test) test nil nil) :stopped)
+
+              (:pause :pause-leader :pause-majority)
+              (let [up (remove @down nodes)
+                    targets (case f
+                              :pause [(rand-nth up)]
+                              :pause-leader [(or (some (set up) [(leader-name test)]) (rand-nth up))]
+                              :pause-majority (take (inc (minority test)) (shuffle up)))]
+                (on! test targets (fn [_] (signal! :-STOP)))
+                (swap! paused into targets)
+                targets)
+
+              :resume (let [targets @paused]
+                        (on! test targets (fn [_] (signal! :-CONT)))
+                        (reset! paused #{})
+                        targets)
+
+              :bump-clock (let [targets (take (inc (rand-int (count nodes))) (shuffle nodes))]
+                            (into {} (on! test targets
+                                          (fn [_]
+                                            (let [secs (* (rand-nth [-1 1]) (+ 3600 (rand-int 86400)))]
+                                              (c/su (c/exec :echo (format "%+d" secs) :> faketime-file))
+                                              secs)))))
+
+              :reset-clock (do (on! test nodes (fn [_] (c/su (c/exec :echo "+0" :> faketime-file))))
+                               :reset)
+
+              (:kill :leave)
+              (let [room (- (minority test) (count @down))
+                    up (remove (into @down @paused) nodes)
+                    targets (take (inc (rand-int (max 1 room))) (shuffle up))]
+                (if (and (pos? room) (seq targets))
+                  (do (on! test targets (if (= :kill f) kill! leave!))
+                      (swap! down into targets)
+                      targets)
+                  :none-to-spare))
+
+              ;; Restart the crashed nodes, then wait for each to be a member and for every old
+              ;; incarnation to be replaced, so the next crash starts from a whole cluster.
+              :restart (let [targets @down]
+                         (on! test targets (fn [node] (start! test node)))
+                         (let [joined (await! 120 #(every? (fn [n] (= "MEMBER" (:state (node-status n)))) targets))
+                               settled (await! 60 #(one-incarnation-each? test))]
+                           (reset! down #{})
+                           (when-not (and joined settled)
+                             (warn "after restarting" targets "joined:" joined "settled:" settled))
+                           {:restarted targets :joined joined :settled settled}))))))
+
+      (teardown! [this test]
+        (net/heal! (:net test) test)
+        (net/shape! (:net test) test nil nil)))))
+
+(defn episode
+  "Up to max-faults faults of different slots, started a random few seconds apart, held for
+  interval seconds, healed, then interval seconds of quiet."
+  [{:keys [faults-enabled max-faults interval]}]
+  (let [by-slot (group-by faults faults-enabled)
+        slots (take (inc (rand-int max-faults)) (shuffle (keys by-slot)))]
+    (concat (mapcat (fn [slot] [{:type :info :f (rand-nth (by-slot slot))}
+                                (gen/sleep (rand-int (inc (quot interval 2))))])
+                    slots)
+            [(gen/sleep interval)]
+            (for [[slot heal] heals :when (some #{slot} slots)] {:type :info :f heal})
+            [(gen/sleep interval)])))
+
+(defn nemesis-gen [opts]
+  (mapcat (fn [_] (episode opts)) (range)))
 
 (def heal-all
-  (map (fn [[_ stop]] {:type :info :f stop}) faults))
+  (map (fn [[_ heal]] {:type :info :f heal}) heals))
+
+;; endregion
+
+;; region The checkers
+
+(defrecord Register [value]
+  Model
+  (step [r op]
+    (let [v (:value op)]
+      (case (:f op)
+        :read (if (or (nil? v) (= value v)) r (model/inconsistent (str "can't read " v " from " value)))
+        :write (Register. v)
+        :delete (Register. absent)
+        :cas (let [[old new] v]
+               (if (= old value) (Register. new) (model/inconsistent (str "can't cas " old "->" new " on " value))))
+        :cas-delete (if (= v value) (Register. absent) (model/inconsistent (str "can't delete " v " from " value)))))))
+
+(defn only
+  "Checks just the ops with these :fs."
+  [fs chk]
+  (reify checker/Checker
+    (check [_ test history opts]
+      (checker/check chk test (h/filter-f fs history) opts))))
+
+(defn pairs
+  "Each completed op with its invocation, from a history of client ops."
+  [history]
+  (loop [ops (seq history), pending {}, out []]
+    (if-let [op (first ops)]
+      (if (= :invoke (:type op))
+        (recur (next ops) (assoc pending (:process op) op) out)
+        (recur (next ops) (dissoc pending (:process op)) (conj out [(pending (:process op)) op])))
+      out)))
+
+(defn ttl-checker
+  "No key may read as absent after its write was acknowledged and before its TTL ran out
+  (counted from the write's invocation, less slack-ms: replicated time never runs ahead of real
+  time by more than a deposed leader's stamps). A key never holds a value it wasn't given. Keys
+  still present well after their TTL are counted, not failed: time without a leader doesn't
+  count, so an outage legitimately extends TTLs."
+  [ttl-ms slack-ms]
+  (reify checker/Checker
+    (check [_ test history opts]
+      (let [ps (pairs history)
+            ms #(long (/ % 1e6))
+            writes (into {} (for [[inv done] ps :when (and (= :ttl-write (:f done)) (= :ok (:type done)))]
+                              [(key (:value done)) {:invoked (:time inv) :acked (:time done)}]))
+            reads (for [[inv done] ps :when (and (= :ttl-read (:f done)) (= :ok (:type done)))]
+                    {:key (key (:value done)) :value (val (:value done)) :invoked (:time inv) :done (:time done)})
+            early (filter (fn [{k :key :keys [value invoked done]}]
+                            (when-let [w (writes k)]
+                              (and (= absent value)
+                                   (> invoked (:acked w))
+                                   (< done (+ (:invoked w) (* 1e6 (- ttl-ms slack-ms)))))))
+                          reads)
+            wrong (filter (fn [{k :key v :value}] (not (#{absent k} v))) reads)
+            late (filter (fn [{k :key :keys [value invoked]}]
+                           (when-let [w (writes k)]
+                             (and (not= absent value) (> invoked (+ (:invoked w) (* 1e6 (+ ttl-ms 2000)))))))
+                         reads)
+            show (fn [rs] (vec (for [{k :key :keys [value invoked done]} (take 10 rs)
+                                     :let [w (writes k)]]
+                                 {:key k :value value
+                                  :ms-after-write-invoked (some-> w :invoked (#(ms (- done %))))})))]
+        {:valid?        (and (empty? early) (empty? wrong) (seq writes) (seq reads) true)
+         :acked-writes  (count writes)
+         :reads         (count reads)
+         :early-count   (count early)
+         :early         (show early)
+         :wrong         (show wrong)
+         :late-count    (count late)}))))
+
+(defn lost-writes-checker
+  "Every acknowledged add must be present in the final read-all, holding its own number, and
+  nothing that wasn't added may be."
+  []
+  (reify checker/Checker
+    (check [_ test history opts]
+      (let [adds (h/filter-f :add history)
+            attempted (set (map :value (h/invokes adds)))
+            acked (set (map :value (h/oks adds)))
+            final (first (map :value (h/oks (h/filter-f :read-all history))))]
+        (if-not final
+          {:valid? :unknown :error "the final read-all never succeeded"}
+          (let [present (:present final)
+                lost (sort (remove present acked))
+                unexpected (sort (remove attempted present))]
+            {:valid?       (and (empty? lost) (empty? unexpected) (empty? (:wrong final)) (seq acked) true)
+             :attempted    (count attempted)
+             :acknowledged (count acked)
+             :present      (count present)
+             :recovered    (count (remove acked present))
+             :lost-count   (count lost)
+             :lost         (vec (take 50 lost))
+             :unexpected   (vec (take 50 unexpected))
+             :wrong        (vec (take 50 (:wrong final)))}))))))
+
+(defn crash-checker
+  "No client or nemesis op may crash: a crash is a bug in this test, and it hides what the op
+  would have checked."
+  []
+  (reify checker/Checker
+    (check [_ test history opts]
+      (let [crashed (filter :exception history)]
+        {:valid? (empty? crashed)
+         :count  (count crashed)
+         :by-f   (frequencies (map :f crashed))
+         :first  (some-> (first crashed) (select-keys [:process :f :value :error]))}))))
+
+(defn convergence-checker
+  "At rest, the replicas' state digests at one applied index are identical."
+  []
+  (reify checker/Checker
+    (check [_ test history opts]
+      (if-let [r (first (map :value (h/oks (h/filter-f :converge history))))]
+        {:valid? (:identical? r)
+         :applied (:applied r)
+         :nodes (mapv #(select-keys % [:id :state :applied :digest :error]) (:nodes r))}
+        {:valid? :unknown :error "the convergence check never ran"}))))
 
 ;; endregion
 
@@ -340,53 +727,96 @@
 
 (defn r [_ _] {:type :invoke, :f :read, :value nil})
 (defn w [_ _] {:type :invoke, :f :write, :value (rand-int 5)})
-(defn cas [_ _] {:type :invoke, :f :cas, :value [(rand-int 5) (rand-int 5)]})
+(defn d [_ _] {:type :invoke, :f :delete, :value nil})
+(defn cas [_ _] {:type :invoke, :f :cas, :value [(rand-nth (range absent 5)) (rand-int 5)]})
+(defn cas-d [_ _] {:type :invoke, :f :cas-delete, :value (rand-int 5)})
+
+(def ttl-threads 3)
+(def lost-writes-threads 2)
+
+(defn workloads
+  "The client generator: ttl-threads on the TTL workload, lost-writes-threads adding keys, and
+  the rest on registers."
+  [opts]
+  (let [ttl-ms (:ttl-ms opts)]
+    (gen/reserve
+      ttl-threads
+      (independent/concurrent-generator
+        1 (range)
+        (fn [_] [{:type :invoke :f :ttl-write :value ttl-ms}
+                 (->> (repeat {:type :invoke :f :ttl-read})
+                      (gen/stagger 0.2)
+                      (gen/time-limit (/ (+ ttl-ms 3000) 1000.0)))]))
+
+      lost-writes-threads
+      (->> (fn [_ _] {:type :invoke :f :add :value (swap! added inc)})
+           (gen/stagger (/ (:rate opts))))
+
+      (independent/concurrent-generator
+        (:per-key-concurrency opts) (range)
+        (fn [_] (->> (gen/mix [r r w w d cas cas cas-d])
+                     (gen/stagger (/ (:rate opts)))
+                     (gen/limit (:ops-per-key opts))))))))
 
 (defn raftcache-test [opts]
+  (reset! added -1)
   (merge tests/noop-test
          opts
-         {:name      "raftcache"
-          :os        os/noop
-          :db        (db)
-          :client    (map->Client {})
-          :nemesis   (raftcache-nemesis)
-          :checker   (checker/compose
-                       {:perf        (checker/perf)
-                        :exceptions  (checker/unhandled-exceptions)
-                        :registers   (independent/checker
-                                       (checker/compose
-                                         {:linear   (checker/linearizable {:model     (model/cas-register)
-                                                                           :algorithm :linear})
-                                          :timeline (timeline/html)}))})
-          :generator (gen/phases
-                       (->> (independent/concurrent-generator
-                              (:per-key-concurrency opts)
-                              (range)
-                              (fn [_] (->> (gen/mix [r w cas])
-                                           (gen/stagger (/ (:rate opts)))
-                                           (gen/limit (:ops-per-key opts)))))
-                            (gen/nemesis (nemesis-gen (:nemesis-interval opts) (:faults opts)))
-                            (gen/time-limit (:time-limit opts)))
-                       (gen/log "Healing every fault")
-                       (gen/nemesis heal-all)
-                       (gen/log "Letting the cluster settle")
-                       (gen/sleep 20))}))
+         {:name        "raftcache"
+          :os          os/noop
+          :db          (db)
+          :client      (map->Client {})
+          :nemesis     (raftcache-nemesis)
+          ;; Two groups of register clients, plus the other workloads' threads.
+          :concurrency (+ (* 2 (:per-key-concurrency opts)) ttl-threads lost-writes-threads)
+          :checker     (checker/compose
+                         {:perf        (checker/perf)
+                          :exceptions  (checker/unhandled-exceptions)
+                          :crashes     (crash-checker)
+                          :registers   (only #{:read :write :delete :cas :cas-delete}
+                                             (independent/checker
+                                               (checker/compose
+                                                 {:linear   (checker/linearizable {:model     (->Register absent)
+                                                                                   :algorithm :linear})
+                                                  :timeline (timeline/html)})))
+                          :ttl         (only #{:ttl-write :ttl-read} (ttl-checker (:ttl-ms opts) 1000))
+                          :lost-writes (lost-writes-checker)
+                          :convergence (convergence-checker)})
+          :generator   (gen/phases
+                         (->> (workloads opts)
+                              (gen/nemesis (nemesis-gen {:faults-enabled (:faults opts)
+                                                         :max-faults     (:max-faults opts)
+                                                         :interval       (:nemesis-interval opts)}))
+                              (gen/time-limit (:time-limit opts)))
+                         (gen/log "Healing every fault")
+                         (gen/nemesis heal-all)
+                         (gen/log "Letting the cluster settle")
+                         (gen/sleep 20)
+                         (gen/log "Reading back every added key")
+                         (gen/clients {:type :invoke :f :read-all})
+                         (gen/log "Comparing the replicas")
+                         (gen/clients {:type :invoke :f :converge}))}))
 
 (def opt-spec
   [[nil "--rate HZ" "Requests per second per client" :default 20 :parse-fn parse-double]
-   [nil "--ops-per-key N" "Operations on each key before moving on" :default 100 :parse-fn parse-long]
-   [nil "--per-key-concurrency N" "Clients working on one key at a time" :default 5 :parse-fn parse-long]
+   [nil "--ops-per-key N" "Operations on each register key before moving on" :default 100 :parse-fn parse-long]
+   [nil "--per-key-concurrency N" "Clients working on one register key at a time" :default 5 :parse-fn parse-long]
    [nil "--mutation NAME" (str "Run the servers with a deliberately reintroduced bug (a TestMutation or "
-                              "CacheMutation), to check that this test catches it")]
+                              "CacheMutation), to check that this test catches it")
+    :validate [#(re-matches #"[A-Z_]+" %) "must be a mutation's NAME"]]
    [nil "--faults LIST" (str "Comma-separated faults to inject (default all): "
-                            (str/join ", " (map (comp name first) faults)))
-    :default (set (map first faults))
+                            (str/join ", " (map name (sort (keys faults)))))
+    :default (set (keys faults))
     :parse-fn (fn [s] (set (map keyword (str/split s #","))))
-    :validate [(fn [fs] (and (seq fs) (every? (set (map first faults)) fs))) "unknown fault"]]
+    :validate [(fn [fs] (and (seq fs) (every? faults fs))) "unknown fault"]]
+   [nil "--max-faults N" "Faults (of different kinds) overlapping at once" :default 3
+    :parse-fn parse-long :validate [pos? "must be positive"]]
+   [nil "--ttl-ms MS" "TTL of the TTL workload's keys" :default 4000
+    :parse-fn parse-long :validate [#(>= % 2000) "must be at least 2000"]]
    [nil "--compact-every N" (str "Snapshot and drop the log every N applied entries (the server's default is "
                                  "10000; a small value runs compaction and snapshot installs under every fault)")
     :default 10000 :parse-fn parse-long :validate [pos? "must be positive"]]
-   [nil "--nemesis-interval SECONDS" "Seconds between faults, and how long each lasts" :default 8
+   [nil "--nemesis-interval SECONDS" "How long faults are held, and the quiet between episodes" :default 8
     :parse-fn parse-long]])
 
 (defn -main [& args]

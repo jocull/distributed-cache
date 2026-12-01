@@ -10,7 +10,7 @@ Every way raftcache gets tested, from the unit tests to the chaos game day. Runb
 | Simulator sweep | `SimRunner --seeds 100000 --nodes 3,5,7` | ~3 min | JDK | Safety, linearizability and liveness under every fault, in virtual time |
 | Fuzzing | `JAZZER_FUZZ=1 mvn -pl raftcache-fuzz test ...` | as long as you like | JDK | Decoders reject bad bytes instead of crashing |
 | Container suite | `mvn -Pcontainers verify` | minutes | Docker | The real image: clusters, faults, membership changes, linearizable histories |
-| **Jepsen** | `raftcache-jepsen/run.sh` | ~7 min | Docker | Independent linearizability check under partitions, kills, pauses, leaves, clock jumps |
+| **Jepsen** | `raftcache-jepsen/run.sh [--db-nodes 7]` | ~7 min | Docker | Independent checks (linearizable registers with deletes, TTLs never early, no lost acknowledged write, identical replicas) under up to three overlapping faults: partitions of every shape, packet loss, corruption and delay, kills, pauses, leaves, clock jumps |
 | Jepsen, compaction under faults | `raftcache-jepsen/run.sh --compact-every 20` | ~7 min | Docker | The same, snapshotting every half second |
 | **Chaos game day** | `docker/chaos/gameday.sh` | ~5 min | Docker | Ten failure scenarios under load: recovery time, errors, latency, identical replicas, no lost writes |
 | **Soak** | `docker/chaos/soak.sh` | 10 min (`--duration 72h`) | Docker | Steady load and periodic faults with no leaks, drift or slowdown |
@@ -68,14 +68,30 @@ Output goes to `docker/chaos/out/soak-TIME/`: `report.txt`, `metrics.csv`, `load
 ## Jepsen
 
 ```sh
-raftcache-jepsen/run.sh                                  # 180 s, every fault
-raftcache-jepsen/run.sh --time-limit 300 --compact-every 20
-raftcache-jepsen/run.sh --faults start-partition,kill    # some faults only (also pause, isolate-leader, pause-leader, leave, bump-clock)
+raftcache-jepsen/run.sh                                  # 5 nodes, 180 s, every fault, up to 3 at once
+raftcache-jepsen/run.sh --db-nodes 7 --time-limit 600    # 7 nodes (--db-nodes must come first)
+raftcache-jepsen/run.sh --max-faults 1                   # one fault at a time
+raftcache-jepsen/run.sh --faults ring,bridge,leader-deaf,leader-mute,packet
 raftcache-jepsen/run.sh --mutation IGNORE_VERSION_CHECK  # a reintroduced bug: must FAIL
 mvn -Pjepsen verify -Djepsen.args="--time-limit 300"
 ```
 
-Five DB nodes and a control node, all in Docker. Knossos checks a compare-and-set register per key. Results go to `raftcache-jepsen/docker/store/latest/`: `results.edn` (`:valid? true` is a pass), `history.txt`, latency plots, and per node in `nN/` the log, final `/metrics` and `raftcache status`. **Don't rebuild `raftcache-server` while a run is going**: the nodes run its jar straight from `target/`. Details: [raftcache-jepsen/README.md](../raftcache-jepsen/README.md).
+Five (or seven) DB nodes and a control node, all in Docker. Four checks run over one history:
+
+- **registers:** Knossos checks a register per key with reads, writes, deletes, compare-and-set (including put-if-absent) and conditional deletes.
+- **ttl:** no key expires before its TTL.
+- **lost-writes:** after every fault is healed, every acknowledged write of a stream of unique keys is still there.
+- **convergence:** at rest, all replicas have the same state digest at the same applied index.
+
+The nemesis overlaps up to `--max-faults` faults of different kinds:
+
+- network cuts (random halves, a majority ring, a bridge, an isolated, deaf or mute leader);
+- tc-netem packet delay, loss, duplication, reordering, corruption and a slow link;
+- pauses of one node, the leader or a majority;
+- wall-clock jumps;
+- crashes (`kill -9` or leaving) of up to a minority.
+
+Results go to `raftcache-jepsen/docker/store/latest/`: `results.edn` (`:valid? true` is a pass, with one entry per check), `history.txt`, latency plots, and per node in `nN/` the log, final `/metrics` and `raftcache status`. **Don't rebuild `raftcache-server` while a run is going**: the nodes run its jar straight from `target/`. Details, including each fault: [raftcache-jepsen/README.md](../raftcache-jepsen/README.md).
 
 ## The load generator
 
