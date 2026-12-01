@@ -125,6 +125,42 @@ public class SocketChannelMiddleware implements ChannelMiddleware, AutoCloseable
     }
 
     /**
+     * Bind the server socket to an explicit host:port. The bound address is the wire address
+     * this middleware's node is reachable at (REMOTE-CLIENT-D §2 D1).
+     *
+     * <p>{@link #getAddress()} returns exactly {@code host:port} — not the actual local port —
+     * so the advertised {@link NodeAddress}, the discovery list, and the dial target all match
+     * one string. A bind conflict fails fast: a node must never silently appear at a different
+     * address, so there is no retry and no fallback.
+     *
+     * @throws IllegalArgumentException if {@code port} is outside 1..65535
+     * @throws IllegalStateException   if the socket cannot be bound (e.g. the port is already
+     *         in use) — the message names the full {@code host:port}
+     */
+    public SocketChannelMiddleware(String host, int port) {
+        Objects.requireNonNull(host, "host");
+        if (port < 1 || port > 65535) {
+            throw new IllegalArgumentException("port must be in 1..65535, got " + port);
+        }
+        final ServerSocket bound;
+        try {
+            bound = new ServerSocket();
+            bound.setReuseAddress(true);
+            bound.bind(new InetSocketAddress(host, port));
+        } catch (IOException e) {
+            throw new IllegalStateException("Could not bind server socket on " + host + ":" + port, e);
+        }
+        this.serverSocket = bound;
+        this.ownAddress = new NodeAddress(host + ":" + port);
+
+        final Thread acceptor = new Thread(this::acceptLoop,
+                "socket-mw-acceptor-" + THREAD_COUNTER.getAndIncrement());
+        acceptor.setDaemon(true);
+        acceptor.start();
+        this.acceptorThread = acceptor;
+    }
+
+    /**
      * @return this middleware's bound wire address (the address remote nodes should dial).
      */
     public NodeAddress getAddress() {

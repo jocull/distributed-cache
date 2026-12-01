@@ -42,4 +42,37 @@ public class SocketChannelMiddlewareConstructionTest {
                             + middleware.getAddress());
         }
     }
+
+    // --- Fixed-port intake (REMOTE-CLIENT-D §2 D1): the port axis must be named before the bind ---
+
+    /*
+     * The new (String host, int port) constructor validates the port axis up front: an
+     * out-of-range port dies before the bind with the axis named (no socket, no acceptor
+     * thread). port 0 is the legal "ephemeral" value for the host-only constructor, so it
+     * is the one a caller would plausibly mis-pass to the fixed-port form and expect to
+     * bind an ephemeral port — it must instead be refused, forcing the host-only form.
+     */
+    @Test
+    void testFixedPortOutOfRangeRefusedBeforeBind() {
+        for (final int badPort : new int[]{0, -1, 70000}) {
+            final IllegalArgumentException ex = assertThrows(IllegalArgumentException.class,
+                    () -> new SocketChannelMiddleware("127.0.0.1", badPort),
+                    "port " + badPort + " is outside 1..65535 and must be refused");
+            assertTrue(ex.getMessage().contains("port"),
+                    "The refusal must name the port axis, was: " + ex.getMessage());
+        }
+    }
+
+    /*
+     * A null host to the fixed-port form is refused at the same intake as the host-only form:
+     * the axis is named and the refusal precedes the bind.
+     */
+    @Test
+    void testFixedPortNullHostNamesAxis() {
+        final NullPointerException ex = assertThrows(NullPointerException.class,
+                () -> new SocketChannelMiddleware(null, 12345),
+                "A null host must be refused at the constructor");
+        assertEquals("host", ex.getMessage(),
+                "A constructor carrier must name the dependency it refuses");
+    }
 }
