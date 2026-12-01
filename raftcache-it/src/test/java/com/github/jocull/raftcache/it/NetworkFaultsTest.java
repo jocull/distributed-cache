@@ -24,6 +24,7 @@ import org.testcontainers.Testcontainers;
 import org.testcontainers.toxiproxy.ToxiproxyContainer;
 
 import java.io.IOException;
+import java.net.InetSocketAddress;
 import java.net.ServerSocket;
 import java.util.ArrayList;
 import java.util.List;
@@ -56,6 +57,9 @@ class NetworkFaultsTest {
     private static ToxiproxyContainer toxiproxy;
     private static ToxiproxyClient toxiproxyClient;
     private static final List<int[]> PORTS = new ArrayList<>();
+    // The sockets holding each cluster's peer ports until it starts: a port that was free but
+    // released early can be handed to some outgoing connection meanwhile (it happened in CI).
+    private static final List<ServerSocket[]> RESERVED = new ArrayList<>();
     private static int nextCluster;
     private ProxiedCluster cluster;
 
@@ -67,13 +71,16 @@ class NetworkFaultsTest {
         final List<Integer> all = new ArrayList<>();
         for (int c = 0; c < CLUSTERS; c++) {
             final int[] ports = new int[3];
+            final ServerSocket[] held = new ServerSocket[3];
             for (int i = 0; i < 3; i++) {
-                try (ServerSocket s = new ServerSocket(0)) {
-                    ports[i] = s.getLocalPort();
-                }
+                held[i] = new ServerSocket();
+                held[i].setReuseAddress(true);
+                held[i].bind(new InetSocketAddress("127.0.0.1", 0));
+                ports[i] = held[i].getLocalPort();
                 all.add(ports[i]);
             }
             PORTS.add(ports);
+            RESERVED.add(held);
         }
         Testcontainers.exposeHostPorts(all.stream().mapToInt(Integer::intValue).toArray());
         toxiproxy = new ToxiproxyContainer("ghcr.io/shopify/toxiproxy:2.5.0");
@@ -82,7 +89,10 @@ class NetworkFaultsTest {
     }
 
     @AfterAll
-    static void stopToxiproxy() {
+    static void stopToxiproxy() throws IOException {
+        for (ServerSocket[] held : RESERVED) {
+            release(held);
+        }
         if (toxiproxy != null) {
             toxiproxy.stop();
         }
@@ -98,10 +108,17 @@ class NetworkFaultsTest {
     private ProxiedCluster start(String name, UnaryOperator<CacheNode.Config> customize) throws Exception {
         final int index = nextCluster++;
         assertTrue(index < CLUSTERS, "raise CLUSTERS");
+        release(RESERVED.get(index));
         // Each cluster gets its own six proxy ports (the container maps 8666-8697).
         cluster = new ProxiedCluster(toxiproxy, toxiproxyClient, PORTS.get(index), FIRST_PROXY_PORT + 6 * index,
                 name, customize);
         return cluster;
+    }
+
+    private static void release(ServerSocket[] held) throws IOException {
+        for (ServerSocket s : held) {
+            s.close();
+        }
     }
 
     /**
