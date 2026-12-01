@@ -93,6 +93,20 @@ dev/n1> quit
 
 The prompt shows the cluster and the current leader, and changes as leadership moves (`dev/?>` while there is none). Commands are case-insensitive; `set` is an alias of `put`, `del` of `delete`, `exit` of `quit`. Quote values with spaces: `put motd "hello world"`.
 
+Editing works as in a shell:
+
+| Keys | Does |
+|---|---|
+| ← → , Home/End (Ctrl-A, Ctrl-E), Alt-B/Alt-F | move along the line |
+| Backspace, Ctrl-W, Ctrl-U, Ctrl-K | delete a character, the word before, the line before or after the cursor |
+| ↑ ↓ | earlier and later commands, including those from past sessions |
+| Ctrl-R | search the history as you type; Enter runs the match |
+| Tab | complete a command, an option (`status --d` → `--digest`), a member's name (`transfer-leadership`, `remove`) or address (after `--node`) |
+| Ctrl-C | drop the line being typed; while a command runs, stop the CLI |
+| Ctrl-D, `quit` | leave (Ctrl-D on an empty line) |
+
+History is kept in `~/.raftcache_cli_history` (readable only by you), 1,000 lines. Commands can carry values, so start a line with a space to keep it out of the history, or set `RAFTCACHE_CLI_HISTFILE` to another file, or to an empty value to keep none.
+
 ### One command, and scripts
 
 ```sh
@@ -132,7 +146,7 @@ bin/raftcache-cli remove n2                       # remove a dead member (asks f
 
 ## 1. Where it lives and how it ships
 
-- **Code:** the `raftcache-client` module, package `com.github.jocull.raftcache.client.cli`, main class `RaftCacheCli`. It adds no runtime dependencies to the library: no argument-parsing library, no JSON library, no line editor. Applications that depend on `raftcache-client` get the CLI classes too, but nothing new on their classpath.
+- **Code:** the `raftcache-client` module, package `com.github.jocull.raftcache.client.cli`, main class `RaftCacheCli`. Its one dependency is JLine, for the prompt's line editing, and that is optional: applications that depend on `raftcache-client` get the CLI classes too, but nothing new on their classpath. Without JLine, or without a terminal JLine can use, the prompt still works, reading plain lines. No argument-parsing or JSON library.
 - **Executable:** the module also builds `raftcache-client/target/raftcache-cli.jar`, a shaded jar with everything it needs (attached with the classifier `cli`, so `mvn install` publishes it next to the library). `bin/raftcache-cli` at the repository root is a small launcher for it. Java 17 or newer; run directly with `java -jar` on JDK 23 or later, add `--sun-misc-unsafe-memory-access=allow` to silence a warning about Netty and Guava (the launchers do).
 - **Docker:** the tools image (`docker/tools.Dockerfile`) has a `raftcache-cli` command, next to `load` and `probe`. `docker/cli.env` holds the settings for using the dev cluster from the host.
 - **Terminals:** whether stdin and stdout are terminals decides the mode and the output format. The launchers (`bin/raftcache-cli`, the tools image's command) tell the JVM separately for each; `java -jar raftcache-cli.jar` alone can only tell whether both are.
@@ -223,7 +237,9 @@ Data commands get their retry rules from CLIENT.md. Admin calls need their own, 
 
 ## 6. The interactive prompt and `loop`
 
-**The prompt** keeps one client and its sessions. It shows `CLUSTER/LEADER>` and updates as leadership moves (`dev/?>` while there is no leader). A failed command prints its error and the prompt carries on. `help` lists the commands and `help COMMAND` shows one. No line editing or history, to keep the library free of extra dependencies; `rlwrap bin/raftcache-cli` adds them.
+**The prompt** keeps one client and its sessions. It shows `CLUSTER/LEADER>` and updates as leadership moves (`dev/?>` while there is no leader). A failed command prints its error and the prompt carries on. `help` lists the commands and `help COMMAND` shows one. Line editing, history and Tab completion come from JLine (keys in the quick reference above). Member names and addresses for completion come from the last topology the CLI saw; pressing Tab never waits on the network, and refreshes them in the background when they are more than a few seconds old.
+
+While a line is being typed, the terminal's signal keys are off and Ctrl-C reaches the editor as a key, which drops the line. Between lines, while a command runs, they are back on: Ctrl-C stops the CLI as it would any program, after shutdown hooks such as `loop`'s summary, with exit code 130.
 
 **`loop`** shows the client riding through failures, for demos, runbooks and game days, like `redis-cli --latency` with writes. It writes a counter to a key and reads it back, over and over, one line per operation. Here the leader was killed with `pkill -9 java` during the 16th read:
 
@@ -276,7 +292,7 @@ The CLI itself (argument parsing, formatting, the prompt, `loop`, `check`) lives
 
 ## 9. Tests
 
-- **Unit tests** (raftcache-client): prompt tokenizing, durations, sizes, address maps, command options and `-x` bytes (`ArgsTest`); value quoting, hex, JSON and human numbers (`OutputTest`); help, usage errors and an unreachable cluster with their exit codes (`RaftCacheCliTest`); the address mapper and listener against a fake node (`AddressMapperTest`).
+- **Unit tests** (raftcache-client): prompt tokenizing, durations, sizes, address maps, command options and `-x` bytes (`ArgsTest`); value quoting, hex, JSON and human numbers (`OutputTest`); help, usage errors and an unreachable cluster with their exit codes (`RaftCacheCliTest`); the address mapper and listener against a fake node (`AddressMapperTest`); Tab completion of commands, options, member names and addresses, and the history file setting (`LineEditorTest`). The editing itself was checked by hand on a terminal (arrows, history across sessions, Ctrl-R, Ctrl-C at the prompt and during a command, Ctrl-D).
 - **End to end** (`CliTest` in raftcache-conformance: three real nodes in one JVM behind fault-injecting proxies, which also record admin calls):
   - data commands with their terminal, raw and JSON output and exit codes; usage errors;
   - binary values through `-x`, raw output byte for byte, hex and base64;
@@ -292,7 +308,6 @@ The CLI itself (argument parsing, formatting, the prompt, `loop`, `check`) lives
 ## 10. Not included
 
 - Listing or scanning keys: the protocol has no such call.
-- Line editing and history in the prompt (use `rlwrap`).
 - Replacing the server's admin commands.
 - Bulk loading and benchmarking (that's `LoadGenerator`), and multi-group routing (Phases 7–9 will extend this CLI along with the client).
 - Finer-grained admin roles: the server has none (D11).
@@ -307,3 +322,4 @@ Made 2026-11-30, when it was built:
 | C2 | The CLI's classes in the library jar, or a separate module | In `raftcache-client`: no new dependencies, and the shaded jar is a separate artifact. A separate module is easy later if the library should stay minimal |
 | C3 | `ClientListener` and `addressMapper` as public library API | Yes: both are small, optional, and useful to applications (tracing, port forwarding) |
 | C4 | `remove` and `leave` ask first on a terminal | Yes, skipped with `-y`, and never asked when stdin isn't a terminal |
+| C5 | Line editing and history at the prompt (2026-12-01; first left to `rlwrap`) | JLine 3, an optional dependency of `raftcache-client`, so library users don't get it. Its `exec` terminal (stty, no native library and no JVM warnings), with the signal keys off while a line is read: as a signal, Ctrl-C raced the editor and sometimes ended the prompt as if Ctrl-D had been pressed |

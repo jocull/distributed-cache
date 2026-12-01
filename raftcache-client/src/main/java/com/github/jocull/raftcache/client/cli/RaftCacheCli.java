@@ -42,8 +42,12 @@ public final class RaftCacheCli {
     static final int OUTCOME_UNKNOWN = 4;
     static final int REFUSED = 5;
 
-    /** Kept so their levels stick: gRPC and Netty log transport noise the CLI reports itself. */
-    private static final List<Logger> QUIET = List.of(Logger.getLogger("io.grpc"), Logger.getLogger("io.netty"));
+    /**
+     * Kept so their levels stick: gRPC and Netty log transport noise the CLI reports itself, and
+     * JLine says when it can't use the terminal, which the prompt handles by reading plain lines.
+     */
+    private static final List<Logger> QUIET = List.of(Logger.getLogger("io.grpc"), Logger.getLogger("io.netty"),
+            Logger.getLogger("org.jline"));
     private static final java.util.Set<String> VALUED = java.util.Set.of("-s", "--seeds", "--ca", "--cert", "--key",
             "--address-map", "-t", "--timeout", "--attempt-timeout", "-r", "-i");
     private static final DateTimeFormatter CLOCK = DateTimeFormatter.ofPattern("HH:mm:ss.SSS", Locale.ROOT);
@@ -56,6 +60,8 @@ public final class RaftCacheCli {
     final boolean installHooks;
     Output out;
     private BufferedReader lines;
+    /** The prompt's line editor on a real terminal; null elsewhere (tests, pipes, no JLine). */
+    private LineEditor editor;
 
     // Settings
     private final List<String> seeds = new ArrayList<>();
@@ -79,6 +85,10 @@ public final class RaftCacheCli {
     // What the client's events say, for the prompt and `loop`.
     volatile String clusterId = "";
     volatile String leaderId = "";
+    /** The members last seen, for completing ids and addresses at the prompt. */
+    private volatile List<Member> members = List.of();
+    private volatile long membersAtNanos;
+    private final java.util.concurrent.atomic.AtomicBoolean refreshingMembers = new java.util.concurrent.atomic.AtomicBoolean();
     final AtomicInteger redirects = new AtomicInteger();
     final AtomicInteger backoffs = new AtomicInteger();
 
@@ -341,6 +351,8 @@ public final class RaftCacheCli {
     private int prompt() {
         try {
             final Topology t = client.topology();
+            members = t.members();
+            membersAtNanos = System.nanoTime();
             final long voters = t.members().stream().filter(Member::voter).count();
             final long learners = t.members().size() - voters;
             out.line("Connected to cluster " + t.clusterId() + ": "
@@ -350,12 +362,13 @@ public final class RaftCacheCli {
         } catch (RaftCacheException e) {
             failure(e);
         }
+        if (installHooks) {
+            editor = LineEditor.open(historyFile(), this::knownMembers);
+        }
         try {
             while (true) {
-                out.out.print((clusterId.isEmpty() ? "?" : clusterId) + "/"
+                final String line = readLine((clusterId.isEmpty() ? "?" : clusterId) + "/"
                         + (leaderId.isEmpty() ? "?" : Output.name(leaderId)) + "> ");
-                out.out.flush();
-                final String line = reader().readLine();
                 if (line == null) {
                     out.line("");
                     return OK;
@@ -383,7 +396,58 @@ public final class RaftCacheCli {
             }
         } catch (IOException e) {
             throw new UncheckedIOException(e);
+        } finally {
+            if (editor != null) {
+                editor.close();
+                editor = null;
+            }
         }
+    }
+
+    /** One line typed at the prompt, through the line editor if there is one; null at the end. */
+    private String readLine(String prompt) throws IOException {
+        if (editor != null) {
+            return editor.readLine(prompt);
+        }
+        out.out.print(prompt);
+        out.out.flush();
+        return reader().readLine();
+    }
+
+    /**
+     * Where the prompt keeps its history: {@code RAFTCACHE_CLI_HISTFILE}, or
+     * {@code ~/.raftcache_cli_history}. Empty or {@code /dev/null} keeps none.
+     */
+    Path historyFile() {
+        final String set = env.get("RAFTCACHE_CLI_HISTFILE");
+        if (set != null) {
+            return set.isBlank() || set.equals("/dev/null") ? null : Path.of(set);
+        }
+        final String home = System.getProperty("user.home");
+        return home == null || home.isEmpty() ? null : Path.of(home, ".raftcache_cli_history");
+    }
+
+    /**
+     * The members last seen, for completion: never waits on the network. If they are more than a
+     * few seconds old, a background lookup refreshes them for the next Tab.
+     */
+    private List<Member> knownMembers() {
+        if (System.nanoTime() - membersAtNanos > Duration.ofSeconds(5).toNanos()
+                && refreshingMembers.compareAndSet(false, true)) {
+            final Thread t = new Thread(() -> {
+                try {
+                    members = client.topology().members();
+                    membersAtNanos = System.nanoTime();
+                } catch (RuntimeException e) {
+                    // Keep the old list.
+                } finally {
+                    refreshingMembers.set(false);
+                }
+            }, "raftcache-cli-members");
+            t.setDaemon(true);
+            t.start();
+        }
+        return members;
     }
 
     /** Runs one command; every failure becomes a printed error and an exit code. */
@@ -455,6 +519,10 @@ public final class RaftCacheCli {
     boolean confirm(String question) {
         if (yes || !ttyIn) {
             return true;
+        }
+        if (editor != null) {
+            final String answer = editor.ask(question + " [y/N] ");
+            return answer != null && (answer.strip().equalsIgnoreCase("y") || answer.strip().equalsIgnoreCase("yes"));
         }
         out.out.print(question + " [y/N] ");
         out.out.flush();

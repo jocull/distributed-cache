@@ -34,6 +34,17 @@
             <artifactId>raftcache-client</artifactId>
             <version>${project.version}</version>
         </dependency>
+        <!-- raftcache-cli's line editor, optional in raftcache-client, for the tools image. -->
+        <dependency>
+            <groupId>org.jline</groupId>
+            <artifactId>jline-reader</artifactId>
+            <scope>runtime</scope>
+        </dependency>
+        <dependency>
+            <groupId>org.jline</groupId>
+            <artifactId>jline-terminal</artifactId>
+            <scope>runtime</scope>
+        </dependency>
         <dependency>
             <!-- LoadGenerator's local mode runs nodes in-process. -->
             <groupId>com.github.jocull</groupId>

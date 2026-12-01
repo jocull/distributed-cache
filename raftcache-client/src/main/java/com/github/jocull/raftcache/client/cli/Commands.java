@@ -108,6 +108,35 @@ final class Commands {
         return null;
     }
 
+    /** Every word that starts a command at the prompt, for completion. */
+    static List<String> names() {
+        final List<String> names = new ArrayList<>();
+        for (Spec s : SPECS) {
+            names.add(s.name);
+            names.addAll(s.aliases);
+        }
+        names.addAll(List.of("help", "quit", "exit"));
+        return names;
+    }
+
+    /** A command's options, for completion; empty for an unknown command. */
+    static List<String> options(String name) {
+        final Spec s = spec(name);
+        if (s == null) {
+            return List.of();
+        }
+        final List<String> options = new ArrayList<>(s.valued);
+        options.addAll(s.flags);
+        options.sort(null);
+        return options;
+    }
+
+    /** The usage line of a command, or null for an unknown one. */
+    static String usage(String name) {
+        final Spec s = spec(name);
+        return s == null ? null : s.usage;
+    }
+
     static int run(RaftCacheCli c, String name, List<String> words, byte[] stdinValue) {
         final Spec s = spec(name);
         if (s == null) {

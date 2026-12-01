@@ -36,6 +36,7 @@
         <micrometer.version>1.14.2</micrometer.version>
         <opentelemetry.version>1.44.1</opentelemetry.version>
         <snakeyaml.version>2.3</snakeyaml.version>
+        <jline.version>3.30.17</jline.version>
     </properties>
 
     <dependencyManagement>
@@ -67,6 +68,16 @@
                 <version>${opentelemetry.version}</version>
                 <type>pom</type>
                 <scope>import</scope>
+            </dependency>
+            <dependency>
+                <groupId>org.jline</groupId>
+                <artifactId>jline-reader</artifactId>
+                <version>${jline.version}</version>
+            </dependency>
+            <dependency>
+                <groupId>org.jline</groupId>
+                <artifactId>jline-terminal</artifactId>
+                <version>${jline.version}</version>
             </dependency>
             <dependency>
                 <groupId>org.yaml</groupId>
