@@ -36,14 +36,20 @@ class CliContainerTest {
     }
 
     private Run cli(String... args) throws IOException, InterruptedException {
+        return cli(true, args);
+    }
+
+    private Run cli(boolean adminCertificate, String... args) throws IOException, InterruptedException {
         final String map = THREE.stream().map(n -> n + ":7001=localhost:" + cluster.clientPorts.get(n))
                 .collect(Collectors.joining(","));
         final List<String> command = new ArrayList<>(List.of(
                 ProcessHandle.current().info().command().orElse("java"), "-jar", JAR.toString(),
                 "--seeds", "localhost:" + cluster.clientPorts.get("n1"), "--address-map", map,
-                "--ca", ContainerCluster.TLS.resolve("ca.pem").toString(),
-                "--cert", ContainerCluster.TLS.resolve("client.pem").toString(),
-                "--key", ContainerCluster.TLS.resolve("client-key.pem").toString()));
+                "--ca", ContainerCluster.TLS.resolve("ca.pem").toString()));
+        if (adminCertificate) {
+            command.addAll(List.of("--cert", ContainerCluster.TLS.resolve("client.pem").toString(),
+                    "--key", ContainerCluster.TLS.resolve("client-key.pem").toString()));
+        }
         command.addAll(List.of(args));
         final Path out = Files.createTempFile("cli", ".out");
         final Path err = Files.createTempFile("cli", ".err");
@@ -76,6 +82,13 @@ class CliContainerTest {
         final Run status = cli("--no-raw", "status");
         assertEquals(0, status.code(), status::toString);
         assertEquals(4, status.out().strip().split("\n").length, status::toString);
+
+        // Without a client certificate, data commands work and admin commands are refused (exit 5).
+        assertEquals("hello", cli(false, "get", "greeting").out());
+        final Run refused = cli(false, "status");
+        assertEquals(5, refused.code(), refused::toString);
+        assertTrue(refused.err().contains("UNAUTHENTICATED"), refused::toString);
+        assertEquals(5, cli(false, "check").code());
 
         // The leader crashes; Docker restarts it as a new incarnation, and the CLI follows the new leader.
         final String leader = cli("leader").out().split("#")[0];

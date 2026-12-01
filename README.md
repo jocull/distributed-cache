@@ -71,6 +71,8 @@ The plan to finish the project, with an evaluation of the original code, lives i
 
 The original prototype (its Raft, topology and partitioned map) was replaced by these modules; git history keeps it.
 
+**New here? [docs/GETTING_STARTED.md](docs/GETTING_STARTED.md)** takes you from a fresh clone to a three-node cluster in Docker with the command-line client connected, certificates included, in about five minutes.
+
 Running a cluster, the configuration reference, membership changes, monitoring and known limitations: [docs/OPERATIONS.md](docs/OPERATIONS.md). The wire protocols: [docs/PROTOCOL.md](docs/PROTOCOL.md). What a client must do, and the Java client: [docs/CLIENT.md](docs/CLIENT.md).
 
 ```sh

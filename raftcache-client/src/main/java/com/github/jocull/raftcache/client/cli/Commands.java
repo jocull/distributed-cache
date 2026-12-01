@@ -636,6 +636,9 @@ final class Commands {
             }
             return null;
         } catch (RaftCacheException e) {
+            if (e.kind() == RaftCacheException.Kind.INVALID_REQUEST) {
+                throw e; // refused (no client certificate, say): waiting won't help
+            }
             return e.getMessage();
         }
     }

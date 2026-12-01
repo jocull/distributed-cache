@@ -166,19 +166,36 @@ public final class RaftCacheAdmin {
 
     /**
      * Every member's status, asked at once, each within one attempt timeout so that a node that
-     * is down shows quickly. The members come from {@link #topology()}.
+     * is down shows quickly. The members come from {@link #topology()}. A node that doesn't
+     * answer is reported with its error; a refusal (INVALID_REQUEST, such as a missing client
+     * certificate) is thrown instead, since it applies to every node.
      */
     public List<NodeReport> statusAll(boolean digest) {
         final Topology t = topology();
         final StatusRequest request = StatusRequest.newBuilder().setIncludeStateDigest(digest).build();
         final long deadline = System.nanoTime() + core.attemptTimeoutNanos();
         final List<CompletableFuture<NodeReport>> calls = new ArrayList<>();
+        final List<RaftCacheException> refusals = new java.util.concurrent.CopyOnWriteArrayList<>();
         for (Member m : t.members()) {
             calls.add(new AdminCall<>(core, deadline, "Status", m.address(), false, true, s -> s.status(request)).start()
-                    .handle((r, e) -> e == null ? new NodeReport(m, Optional.of(NodeStatus.of(r)), "")
-                            : new NodeReport(m, Optional.empty(), message(e))));
+                    .handle((r, e) -> {
+                        if (e == null) {
+                            return new NodeReport(m, Optional.of(NodeStatus.of(r)), "");
+                        }
+                        final Throwable c = e instanceof CompletionException && e.getCause() != null ? e.getCause() : e;
+                        if (c instanceof RaftCacheException x && x.kind() == RaftCacheException.Kind.INVALID_REQUEST) {
+                            refusals.add(x);
+                        }
+                        return new NodeReport(m, Optional.empty(), message(e));
+                    }));
         }
-        return calls.stream().map(CompletableFuture::join).toList();
+        final List<NodeReport> reports = calls.stream().map(CompletableFuture::join).toList();
+        if (!refusals.isEmpty()) {
+            // Refused, not unreachable: no client certificate, say. That isn't one node's problem.
+            final RaftCacheException r = refusals.get(0);
+            throw new RaftCacheException(r.kind(), r.getMessage().substring(r.kind().name().length() + 2), r);
+        }
+        return reports;
     }
 
     /**

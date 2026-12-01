@@ -7,6 +7,8 @@ Underneath, it follows [CLIENT.md](CLIENT.md): it finds the leader, follows redi
 - **For people:** the one tool to poke a cluster by hand, script against it, and run the runbooks, including from the host against the Docker dev cluster.
 - **For client authors:** with `-v` it prints every discovery, attempt, redirect and backoff, so it shows the protocol at work. It uses only the public `raftcache-client` API, so it is also a worked example of that library.
 
+First time? [GETTING_STARTED.md](GETTING_STARTED.md) sets up the certificates, starts the Docker cluster and connects this CLI to it, step by step.
+
 ## Quick reference
 
 ### Build and run
@@ -131,7 +133,7 @@ bin/raftcache-cli remove n2                       # remove a dead member (asks f
 ## 1. Where it lives and how it ships
 
 - **Code:** the `raftcache-client` module, package `com.github.jocull.raftcache.client.cli`, main class `RaftCacheCli`. It adds no runtime dependencies to the library: no argument-parsing library, no JSON library, no line editor. Applications that depend on `raftcache-client` get the CLI classes too, but nothing new on their classpath.
-- **Executable:** the module also builds `raftcache-client/target/raftcache-cli.jar`, a shaded jar with everything it needs (attached with the classifier `cli`, so `mvn install` publishes it next to the library). `bin/raftcache-cli` at the repository root is a small launcher for it. Java 17 or newer.
+- **Executable:** the module also builds `raftcache-client/target/raftcache-cli.jar`, a shaded jar with everything it needs (attached with the classifier `cli`, so `mvn install` publishes it next to the library). `bin/raftcache-cli` at the repository root is a small launcher for it. Java 17 or newer; run directly with `java -jar` on JDK 23 or later, add `--sun-misc-unsafe-memory-access=allow` to silence a warning about Netty and Guava (the launchers do).
 - **Docker:** the tools image (`docker/tools.Dockerfile`) has a `raftcache-cli` command, next to `load` and `probe`. `docker/cli.env` holds the settings for using the dev cluster from the host.
 - **Terminals:** whether stdin and stdout are terminals decides the mode and the output format. The launchers (`bin/raftcache-cli`, the tools image's command) tell the JVM separately for each; `java -jar raftcache-cli.jar` alone can only tell whether both are.
 - **The server's admin commands** (`raftcache status`, `members`, ... in `raftcache-server`) stay for now. They could become a thin wrapper over this CLI later.
@@ -187,7 +189,7 @@ Each one-shot invocation opens a new session (CLIENT.md §6), which the cluster 
 | `topology` | CA only | What the cluster tells clients: cluster id, term, leader, each member's id, client address and voter flag. Asks every known address and prints the highest-term answer, as discovery does |
 | `leader` | CA only | The leader's id and address (raw: `ID ADDRESS`). Exit 3 if none was found before the timeout |
 | `members` | admin cert | The configuration as the leader sees it, with match indexes and how far behind the commit index each member is |
-| `status [--node A] [--digest]` | admin cert | Without `--node`: one row per member, asked in parallel (role, state, term, commit, applied, snapshot index, keys, bytes, entries behind the leader's commit index); a member that doesn't answer within one attempt timeout shows as `unreachable`. With `--digest`, also each state digest, and whether replicas at the same applied index agree. With `--node`: that node's full status |
+| `status [--node A] [--digest]` | admin cert | Without `--node`: one row per member, asked in parallel (role, state, term, commit, applied, snapshot index, keys, bytes, entries behind the leader's commit index); a member that doesn't answer within one attempt timeout shows as `unreachable`; a refusal (no client certificate) is an error, exit 5. With `--digest`, also each state digest, and whether replicas at the same applied index agree. With `--node`: that node's full status |
 | `check [--voters N] [--wait D] [--digest]` | admin cert | Health: every member answers and is a `MEMBER`, all agree on one leader, the configuration is committed, no learners, no two incarnations of one name, everyone within 1,000 entries of the commit index, and (with `--voters`) exactly N voters. `--wait` keeps checking until healthy or the time is up. Exit 0 healthy, 3 not, with the reason. The same test as `probe healthy` in the chaos tools |
 
 `check --digest` then waits (up to 5 s, or the rest of `--wait`) for the applied indexes to agree and compares state digests: exit 1 if replicas at the same index differ. It is meant for a quiet cluster; under steady writes the indexes keep moving, and it says `replicas not compared` (exit 3) rather than raise a false alarm.

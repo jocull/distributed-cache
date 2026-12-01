@@ -6,6 +6,8 @@ A cluster is one Raft group: every node holds the whole cache, one node leads, a
 
 ## Quick start (Docker)
 
+The step-by-step version, with the certificates explained and fixes for common errors, is [GETTING_STARTED.md](GETTING_STARTED.md).
+
 A three-node cluster on your machine, then the Java client against it. Everything runs in containers; the host needs only the JDK, Maven and Docker.
 
 **1. Build** (once, and again after changing the code):
