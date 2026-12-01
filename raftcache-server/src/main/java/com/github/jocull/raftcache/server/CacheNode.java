@@ -41,6 +41,7 @@ import com.github.jocull.raftcache.transport.CacheBackend;
 import com.github.jocull.raftcache.transport.CacheGrpcService;
 import com.github.jocull.raftcache.transport.CacheUnavailableException;
 import com.github.jocull.raftcache.transport.CacheUnavailableException.Code;
+import com.github.jocull.raftcache.transport.ConnectionCounter;
 import com.github.jocull.raftcache.transport.GrpcPeerTransport;
 import com.github.jocull.raftcache.transport.TlsConfig;
 import io.grpc.Server;
@@ -236,7 +237,8 @@ public final class CacheNode implements CacheBackend, AdminBackend, AutoCloseabl
     /** What the node looks like right now; safe to read from any thread. */
     public record Status(String nodeId, Role role, long term, String leaderId, long commitIndex, long appliedIndex,
                          long lastIndex, long snapshotIndex, String membership, boolean stopped, State state,
-                         int voters, int learners, long cacheBytes, int cacheKeys, long snapshotsInstalled) {
+                         int voters, int learners, long cacheBytes, int cacheKeys, long snapshotsInstalled,
+                         int cacheSessions) {
     }
 
     private final Config config;
@@ -258,6 +260,7 @@ public final class CacheNode implements CacheBackend, AdminBackend, AutoCloseabl
     private final Map<String, String> clientAddresses = new ConcurrentHashMap<>();
     private final GrpcPeerTransport transport;
     private final Server clientServer;
+    private final ConnectionCounter clientConnections = new ConnectionCounter();
     private final String advertisedPeer;
     private final String advertisedClient;
     private final CompletableFuture<Void> stoppedFuture = new CompletableFuture<>();
@@ -323,7 +326,7 @@ public final class CacheNode implements CacheBackend, AdminBackend, AutoCloseabl
         try {
             this.clientServer = CacheGrpcService.start(this, this, config.bindHost(), config.clientPort(),
                     config.clientTls(), false, config.maxFrameBytes(), config.maxRequestMs(),
-                    Math.max(config.maxRequestMs(), 60_000));
+                    Math.max(config.maxRequestMs(), 60_000), clientConnections);
         } catch (IOException e) {
             transport.close();
             throw e;
@@ -399,6 +402,12 @@ public final class CacheNode implements CacheBackend, AdminBackend, AutoCloseabl
                 .description("0 joining, 1 member, 2 leaving, 3 stopped").register(metrics);
         Gauge.builder("raftcache.cache.bytes", this, n -> n.status.cacheBytes()).register(metrics);
         Gauge.builder("raftcache.cache.keys", this, n -> n.status.cacheKeys()).register(metrics);
+        Gauge.builder("raftcache.cache.sessions", this, n -> n.status.cacheSessions())
+                .description("Client write sessions held by the state machine").register(metrics);
+        Gauge.builder("raftcache.raft.log.entries", this, n -> n.status.lastIndex() - n.status.snapshotIndex())
+                .description("Entries in the log since the last snapshot").register(metrics);
+        Gauge.builder("raftcache.client.connections", clientConnections, ConnectionCounter::open)
+                .description("Open connections on the client port").register(metrics);
         io.micrometer.core.instrument.FunctionCounter.builder("raftcache.transport.sent", transport,
                 t -> t.stats().sent()).register(metrics);
         io.micrometer.core.instrument.FunctionCounter.builder("raftcache.transport.dropped", transport,
@@ -1176,7 +1185,8 @@ public final class CacheNode implements CacheBackend, AdminBackend, AutoCloseabl
                 : m.isVoter(config.nodeId()) ? State.MEMBER : State.JOINING;
         status = new Status(config.nodeId(), raft.role(), raft.term(), raft.leaderId(), raft.commitIndex(),
                 raft.commitIndex(), raft.lastIndex(), raft.snapshotIndex(), m.toString(), stopped, state,
-                m.voters().size(), m.learners().size(), sm.usedBytes(), sm.size(), snapshotsInstalled);
+                m.voters().size(), m.learners().size(), sm.usedBytes(), sm.size(), snapshotsInstalled,
+                sm.sessionCount());
     }
 
     private <T> CompletableFuture<T> onLoop(java.util.function.Supplier<T> task) {

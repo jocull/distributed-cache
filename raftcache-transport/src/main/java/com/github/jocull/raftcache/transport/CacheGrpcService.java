@@ -88,9 +88,20 @@ public final class CacheGrpcService extends CacheGrpc.CacheImplBase {
     public static Server start(CacheBackend backend, AdminBackend admin, String bindHost, int port, TlsConfig tls,
                                boolean requireClientTls, int maxFrameBytes, long maxRequestMs, long maxAdminMs)
             throws IOException {
+        return start(backend, admin, bindHost, port, tls, requireClientTls, maxFrameBytes, maxRequestMs, maxAdminMs,
+                null);
+    }
+
+    /** As above, counting open connections in {@code connections} if it isn't null. */
+    public static Server start(CacheBackend backend, AdminBackend admin, String bindHost, int port, TlsConfig tls,
+                               boolean requireClientTls, int maxFrameBytes, long maxRequestMs, long maxAdminMs,
+                               ConnectionCounter connections) throws IOException {
         final NettyServerBuilder sb = NettyServerBuilder.forAddress(new InetSocketAddress(bindHost, port))
                 .maxInboundMessageSize(maxFrameBytes)
                 .addService(new CacheGrpcService(backend, maxRequestMs));
+        if (connections != null) {
+            sb.addTransportFilter(connections);
+        }
         if (admin != null) {
             sb.addService(AdminGrpcService.authorized(admin, maxAdminMs, tls != null));
         }

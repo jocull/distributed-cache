@@ -94,6 +94,7 @@ public final class Main {
         }
         final PrometheusMeterRegistry registry = new PrometheusMeterRegistry(PrometheusConfig.DEFAULT);
         registry.config().commonTags("node", cfg.name(), "cluster", cfg.clusterId());
+        bindJvmMetrics(registry);
         final OpenTelemetry telemetry = cfg.tracing()
                 ? AutoConfiguredOpenTelemetrySdk.builder().addResourceCustomizer((r, c) -> r.merge(
                         io.opentelemetry.sdk.resources.Resource.create(io.opentelemetry.api.common.Attributes.of(
@@ -234,4 +235,18 @@ public final class Main {
     }
 
     // endregion
+
+    /** Heap and other memory pools, GC pauses, threads, CPU and uptime: what a soak watches for drift. */
+    private static void bindJvmMetrics(PrometheusMeterRegistry registry) {
+        new io.micrometer.core.instrument.binder.jvm.JvmMemoryMetrics().bindTo(registry);
+        new io.micrometer.core.instrument.binder.jvm.JvmThreadMetrics().bindTo(registry);
+        new io.micrometer.core.instrument.binder.jvm.ClassLoaderMetrics().bindTo(registry);
+        new io.micrometer.core.instrument.binder.system.ProcessorMetrics().bindTo(registry);
+        new io.micrometer.core.instrument.binder.system.UptimeMetrics().bindTo(registry);
+        new io.micrometer.core.instrument.binder.system.FileDescriptorMetrics().bindTo(registry);
+        @SuppressWarnings("resource") // lives as long as the process
+        final io.micrometer.core.instrument.binder.jvm.JvmGcMetrics gc =
+                new io.micrometer.core.instrument.binder.jvm.JvmGcMetrics();
+        gc.bindTo(registry);
+    }
 }

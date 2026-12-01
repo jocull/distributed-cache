@@ -152,7 +152,13 @@ Port `listen.http-port` serves:
 | `raftcache_requests_seconds{op,outcome}` | client reads and writes by outcome (`ok`, `not_leader`, `no_leader`, `overloaded`, `outcome_unknown`, `timeout`, ...), with latency |
 | `raftcache_transport_sent_total`, `_dropped_total`, `_received_total`, `_rejected_total`, `_handshakes_rejected_total`, `_streams_opened_total` | peer traffic; drops are backpressure, rejections are invalid messages, refused handshakes are wrong clusters or certificates |
 | `raftcache_cache_bytes`, `raftcache_cache_keys`, `raftcache_cache_evictions_total`, `raftcache_cache_expirations_total` | the cache |
+| `raftcache_cache_sessions` | client write sessions held (capped by `cache.max-sessions`) |
+| `raftcache_raft_log_entries` | entries in the log since the last snapshot; stays near `compaction.every` unless a catching-up follower holds it longer |
+| `raftcache_client_connections` | open connections on the client port |
 | `raftcache_node_state` | 0 joining, 1 member, 2 leaving, 3 stopped |
+| `jvm_*`, `process_*` | heap and other memory pools, live data after GC, GC pauses, threads, classes, open files, CPU and uptime |
+
+What to do when these go wrong is in [RUNBOOKS.md](RUNBOOKS.md).
 
 **Logs** are JSON, one object per line on stdout. **Traces** (with `tracing.enabled`) have one span per client read or write, with a `proposed` event carrying the log index and term, and the outcome.
 
