@@ -35,6 +35,8 @@
 
 (def jar "/opt/raftcache/raftcache-server.jar")
 (def logfile "/var/log/raftcache.log")
+(def metrics-file "/var/log/raftcache-metrics.txt")
+(def status-file "/var/log/raftcache-status.txt")
 (def faketime-file "/tmp/raftcache-faketime")
 ;; Matches the server's command line but not the shell that runs pgrep or pkill with it.
 (def process-pattern "[r]aftcache-server.jar server")
@@ -69,6 +71,7 @@
                  "RAFTCACHE_TLS_DISABLED"      "true"
                  "RAFTCACHE_LEAVE_TIMEOUT_MS"  "20000"
                  "RAFTCACHE_TESTING_MUTATIONS" (or (:mutation test) "")
+                 "RAFTCACHE_COMPACTION_EVERY"  (str (:compact-every test))
                  "LD_PRELOAD"                  (faketime-lib)
                  "FAKETIME_TIMESTAMP_FILE"     faketime-file
                  "FAKETIME_CACHE_DURATION"     "1"
@@ -120,7 +123,13 @@
       (c/su (c/exec :rm :-f faketime-file)))
 
     db/LogFiles
-    (log-files [_ test node] [logfile])))
+    (log-files [_ test node]
+      ;; The node's metrics and status at the end (transport drops and rejections, elections,
+      ;; compactions), next to its log. Best effort: the node may be down.
+      (c/exec :sh :-c (str "curl -s -m 5 localhost:7002/metrics > " metrics-file " || true"))
+      (c/exec :sh :-c (str "/opt/java/openjdk/bin/java --sun-misc-unsafe-memory-access=allow -jar " jar
+                           " status --plaintext --node localhost:7001 > " status-file " 2>&1 || true"))
+      [logfile metrics-file status-file])))
 
 ;; endregion
 
@@ -374,6 +383,9 @@
     :default (set (map first faults))
     :parse-fn (fn [s] (set (map keyword (str/split s #","))))
     :validate [(fn [fs] (and (seq fs) (every? (set (map first faults)) fs))) "unknown fault"]]
+   [nil "--compact-every N" (str "Snapshot and drop the log every N applied entries (the server's default is "
+                                 "10000; a small value runs compaction and snapshot installs under every fault)")
+    :default 10000 :parse-fn parse-long :validate [pos? "must be positive"]]
    [nil "--nemesis-interval SECONDS" "Seconds between faults, and how long each lasts" :default 8
     :parse-fn parse-long]])
 
