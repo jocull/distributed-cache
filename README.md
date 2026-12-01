@@ -64,10 +64,10 @@ The plan to finish the project, with an evaluation of the original code, lives i
 | `raftcache-it` | Real nodes over real sockets with network faults from Toxiproxy (needs Docker; skipped without it), checking client histories for linearizability |
 | `raftcache-conformance` | The client conformance suite: a real cluster behind fault-injecting proxies, driving any client through a small driver service |
 | `raftcache-fuzz` | Coverage-guided fuzzing (Jazzer) of every decoder that takes outside bytes |
-| `raftcache-bench` | JMH microbenchmarks, the peer transport benchmark, and an open-loop load generator on the real client (not run by the build) |
+| `raftcache-bench` | JMH microbenchmarks, the peer transport benchmark, an open-loop load generator on the real client, and the cluster probe and metrics sampler for chaos and soak runs (not run by the build, apart from unit tests) |
 | `raftcache-containers` | Real clusters of the Docker image under faults and membership changes, with client histories checked for linearizability (`-Pcontainers`) |
 | `raftcache-jepsen` | A Jepsen test in Docker: Knossos-checked registers under partitions, kill -9, pauses, membership changes and clock jumps (`-Pjepsen`) |
-| `docker/` | The Docker image, a three-node compose cluster, and a development CA script |
+| `docker/` | The Docker image, a three-node compose cluster, a development CA script, the tools image, and the chaos game day and soak (`docker/chaos/`; see [docs/RUNBOOKS.md](docs/RUNBOOKS.md)) |
 
 The original prototype (its Raft, topology and partitioned map) was replaced by these modules; git history keeps it.
 
@@ -102,6 +102,8 @@ mvn verify               # build, run all tests, SpotBugs and the whitespace che
 mvn spotless:apply       # fix whitespace problems
 mvn -Pcontainers verify  # also the Testcontainers suite on the real image (minutes; needs Docker)
 mvn -Pjepsen verify      # also the Jepsen test in Docker (minutes; see raftcache-jepsen/README.md)
+docker/chaos/gameday.sh  # the chaos game day on a Docker cluster under load (about 5 minutes)
+docker/chaos/soak.sh     # a soak with periodic faults and drift checks (10 minutes; --duration 72h)
 ```
 
 The Toxiproxy tests in `raftcache-it` need Docker and are skipped without it.
