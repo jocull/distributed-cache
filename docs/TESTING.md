@@ -15,7 +15,7 @@ Every way raftcache gets tested, from the unit tests to the chaos game day. Runb
 | **Chaos game day** | `docker/chaos/gameday.sh` | ~5 min | Docker | Ten failure scenarios under load: recovery time, errors, latency, identical replicas, no lost writes |
 | **Soak** | `docker/chaos/soak.sh` | 10 min (`--duration 72h`) | Docker | Steady load and periodic faults with no leaks, drift or slowdown |
 | Load / stress | `LoadGenerator --local 3 --rate 30000` | you choose | JDK | Throughput and latency through the real client, open loop |
-| Trying it by hand | [OPERATIONS.md, Quick start](OPERATIONS.md#quick-start-docker) | minutes | Docker | A three-node Docker cluster, the Java client in a container shell, load, crashes and joins |
+| Trying it by hand | [OPERATIONS.md, Quick start](OPERATIONS.md#quick-start-docker); planned: [`raftcache-cli`](CLI.md) | minutes | Docker | A three-node Docker cluster, the Java client in a container shell, load, crashes and joins |
 | Client conformance | `mvn -pl raftcache-conformance -am verify -Dconformance.driver=...` | ~25 s | JDK | Any client follows [CLIENT.md](CLIENT.md) |
 
 **Pass criteria everywhere:** no acknowledged write lost, every replica identical, the history linearizable (where checked), and the exit status 0.

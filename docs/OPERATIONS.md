@@ -23,7 +23,7 @@ docker compose -f docker/compose.yaml up -d           # n1 bootstraps, n2 and n3
 docker compose -f docker/compose.yaml exec n1 raftcache members    # three voters and a leader_id once it's up
 ```
 
-**3. Use the client from inside the cluster's network.** The nodes advertise themselves as `n1:7001`, `n2:7001` and `n3:7001`, and a client follows those addresses to find the leader (topology and redirects, [CLIENT.md](CLIENT.md) §3). The host can't resolve those names, so a client on the host fails with `UnknownHostException: n2` even when it's given `localhost:17001`. Run it in a container on the compose network, `docker_default`, instead. An interactive Java shell with the client on its classpath:
+**3. Use the client from inside the cluster's network.** (Planned: `raftcache-cli`, a `redis-cli`-style command-line client that also works from the host; see [CLI.md](CLI.md).) The nodes advertise themselves as `n1:7001`, `n2:7001` and `n3:7001`, and a client follows those addresses to find the leader (topology and redirects, [CLIENT.md](CLIENT.md) §3). The host can't resolve those names, so a client on the host fails with `UnknownHostException: n2` even when it's given `localhost:17001`. Run it in a container on the compose network, `docker_default`, instead. An interactive Java shell with the client on its classpath:
 
 ```sh
 docker run --rm -it --network docker_default \

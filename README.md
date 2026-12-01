@@ -81,7 +81,7 @@ docker compose -f docker/compose.yaml up -d            # three nodes: one bootst
 docker compose -f docker/compose.yaml exec n1 raftcache members
 ```
 
-[OPERATIONS.md, Quick start](docs/OPERATIONS.md#quick-start-docker) walks through the rest: the Java client in a container shell against this cluster (a client on the host can't resolve the nodes' advertised names), load, crashes, joins and teardown.
+[OPERATIONS.md, Quick start](docs/OPERATIONS.md#quick-start-docker) walks through the rest: the Java client in a container shell against this cluster (a client on the host can't resolve the nodes' advertised names), load, crashes, joins and teardown. A `redis-cli`-style command-line client, `raftcache-cli`, is specified in [docs/CLI.md](docs/CLI.md) (planned, not built yet).
 
 Using the Java client:
 
