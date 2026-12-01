@@ -9,3 +9,4 @@ raftcache-bench/bench.cp
 
 # Development certificates from docker/dev-ca.sh
 docker/certs/
+docker/chaos/out/

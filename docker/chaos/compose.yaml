@@ -1,0 +1,35 @@
+# Chaos and soak runs (docs/RUNBOOKS.md): the development cluster from docker/compose.yaml, plus
+# a tools container and a load container on the same network. Used by gameday.sh and soak.sh
+# under the project name raftcache-chaos; not meant to be used by hand.
+#
+# The nodes publish no host ports here, so a run doesn't collide with a development cluster.
+# COMPACTION_EVERY sets the nodes' compaction.every (a small value snapshots constantly).
+x-chaos-node: &chaos-node
+  ports: !reset []
+  environment:
+    RAFTCACHE_COMPACTION_EVERY: ${COMPACTION_EVERY:-10000}
+
+services:
+  n1: *chaos-node
+  n2: *chaos-node
+  n3: *chaos-node
+  n4: *chaos-node
+  tools:
+    image: raftcache-tools:dev
+    init: true
+    volumes:
+      - ./certs:/certs:ro
+      - ${CHAOS_OUT:?set CHAOS_OUT}:/out
+  load:
+    image: raftcache-tools:dev
+    profiles: [load]
+    init: true
+    # A stop file ends the run cleanly, so the exit status is the verification's.
+    stop_grace_period: 90s
+    command: >
+      load --seeds n1:7001,n2:7001,n3:7001 --tls /certs/ca.pem
+      --csv /out/load.csv --hold-file /out/hold --stop-file /out/stop --verify
+      --duration 0 --warmup 0 ${LOAD_ARGS:-}
+    volumes:
+      - ./certs:/certs:ro
+      - ${CHAOS_OUT:?set CHAOS_OUT}:/out
