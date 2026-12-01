@@ -336,12 +336,35 @@ class RaftNodeBehaviorLeader extends RaftNodeBehavior {
             c.setLastEntriesSent(Instant.now());
         });
 
-        // A single node has no replicas to sync with: nothing would ever acknowledge the
-        // entries to drive updateCommittedIndex. Its entries are already replicated to the
-        // whole cluster (itself), so commit them directly. Skip the heartbeat timer as well --
-        // with no connections to keep alive the target delay degenerates to an immediate
-        // (busy) reschedule.
-        if (self.activeConnections.isEmpty()) {
+        // A connection with no replica identity (remoteNodeId == null) is NOT a replica:
+        // the B4 wire client's first frame is a cache verb — no Introduction — so its
+        // connection never binds, every send pass above skips it (the null-id guard), it
+        // can never acknowledge, and its lastEntriesSent stays Instant.EPOCH. It must
+        // therefore be excluded from BOTH the commit shortcut and the heartbeat delay
+        // below. Counting it in the raw connection list (the old isEmpty() gate) breaks
+        // any world where the leader's only live connections are clients:
+        // (a) the shortcut never fires, so on a single-node cluster with a client attached
+        //     nothing ever drives updateCommittedIndex and the write hangs until shutdown
+        //     fails it with NOT_LEADER (captured 2026-12-01, REMOTE-CLIENT-D stage-3 run 1:
+        //     put in flight 11 s, failed 1 ms after the node's failUncommitted); and
+        // (b) the delay min below lands on the client's EPOCH lastEntriesSent -> 0 ms
+        //     reschedule -> ~20k/s heartbeat spin on the single node executor (229,258
+        //     "Heartbeat interval fired" lines in 11.3 s in that same run); on a
+        //     multi-node cluster the same EPOCH pins the pacing of the REAL replicas.
+        // updateCommittedIndex() itself is safe with client witnesses in the list: the
+        // leader's own tail is always added and the majority is taken over the TOPOLOGY's
+        // count, so a client's (term 0, index 0) witness can only LOWER, never raise, the
+        // selected minimum — it can never turn a sub-quorum witness set into a commit
+        // (the 2-node variant is pinned by testDisconnectOnlyPeerQuorumUnavailable).
+        final List<NodeConnectionOutbound> replicas = self.activeConnections.stream()
+                .filter(c -> c.getRemoteNodeId() != null)
+                .collect(Collectors.toList());
+        if (replicas.isEmpty()) {
+            // No replicas to sync with: nothing would ever acknowledge the entries to
+            // drive updateCommittedIndex. Its entries are already replicated to the whole
+            // reachable cluster (itself), so commit them directly. Skip the heartbeat timer
+            // as well -- with no replicas to keep alive the target delay degenerates to an
+            // immediate (busy) reschedule.
             updateCommittedIndex();
             return;
         }
@@ -358,8 +381,11 @@ class RaftNodeBehaviorLeader extends RaftNodeBehavior {
         }
 
         // What should the next timeout be anyway? Find the lowest common denominator.
-        // Needs to target the time that is (lastSent + timeout) from now
-        final int targetTimeoutMillis = self.activeConnections.stream()
+        // Needs to target the time that is (lastSent + timeout) from now. Over REPLICA
+        // connections only (replicas is non-empty here): an unbound client connection's
+        // lastEntriesSent is never advanced by the send pass, so including it would pin
+        // the min to Instant.EPOCH and the reschedule to 0 ms.
+        final int targetTimeoutMillis = replicas.stream()
                 .map(NodeCommunicationState::getLastEntriesSent)
                 .min(Instant::compareTo)
                 .map(minTime -> {

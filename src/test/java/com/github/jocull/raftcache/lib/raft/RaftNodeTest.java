@@ -5,7 +5,24 @@ import com.github.jocull.raftcache.lib.communication.KeyDataOutput;
 import com.github.jocull.raftcache.lib.data.PartitionMap;
 import com.github.jocull.raftcache.lib.data.StateMachineBridge;
 import com.github.jocull.raftcache.lib.event.EventBus;
+import com.github.jocull.raftcache.lib.raft.messages.AcknowledgeEntries;
+import com.github.jocull.raftcache.lib.raft.messages.AppendEntries;
+import com.github.jocull.raftcache.lib.raft.messages.AnnounceClusterTopology;
+import com.github.jocull.raftcache.lib.raft.messages.CacheDeleteRequest;
+import com.github.jocull.raftcache.lib.raft.messages.CacheExpireRequest;
+import com.github.jocull.raftcache.lib.raft.messages.CachePutRequest;
+import com.github.jocull.raftcache.lib.raft.messages.CacheReadRequest;
+import com.github.jocull.raftcache.lib.raft.messages.CacheReadResponse;
+import com.github.jocull.raftcache.lib.raft.messages.CacheWriteResponse;
+import com.github.jocull.raftcache.lib.raft.messages.InstallSnapshot;
+import com.github.jocull.raftcache.lib.raft.messages.InstallSnapshotResponse;
+import com.github.jocull.raftcache.lib.raft.messages.Introduction;
+import com.github.jocull.raftcache.lib.raft.messages.PreVoteRequest;
+import com.github.jocull.raftcache.lib.raft.messages.PreVoteResponse;
+import com.github.jocull.raftcache.lib.raft.messages.StateRequest;
 import com.github.jocull.raftcache.lib.raft.messages.StateResponse;
+import com.github.jocull.raftcache.lib.raft.messages.VoteRequest;
+import com.github.jocull.raftcache.lib.raft.messages.VoteResponse;
 import com.github.jocull.raftcache.lib.raft.middleware.PassThruMiddleware;
 import com.github.jocull.raftcache.lib.topology.InMemoryTopologyDiscovery;
 import com.github.jocull.raftcache.lib.topology.NodeAddress;
@@ -20,6 +37,7 @@ import org.slf4j.LoggerFactory;
 
 import java.nio.charset.StandardCharsets;
 import java.time.Duration;
+import java.time.Instant;
 import java.util.*;
 import java.util.concurrent.*;
 import java.util.concurrent.atomic.AtomicBoolean;
@@ -870,6 +888,199 @@ public class RaftNodeTest {
             assertEquals("single-node-key", output.getKey());
             assertEquals("lone", new String(output.getData().get("value"), StandardCharsets.UTF_8), "Applied entry should be the committed write");
             assertEquals(1L, output.getVersion(), "Entry should be applied exactly once");
+        }
+    }
+
+    // Regression pin (REMOTE-CLIENT-D stage 3, 2026-12-01): a B4 wire-client connection
+    // lands in activeConnections UNBOUND — its first frame is a cache verb, never an
+    // Introduction (RemoteCacheClient "first frame may be a client verb") — so its
+    // remoteNodeId stays null, the send pass skips it every tick, it can never
+    // acknowledge, and its lastEntriesSent stays Instant.EPOCH. The old commit-shortcut
+    // gate read the RAW connection list, so with a client attached
+    // (a) a single-node leader's write hung until shutdown failed it with NOT_LEADER —
+    //     nothing else would ever drive updateCommittedIndex; and
+    // (b) the heartbeat delay min landed on the client's EPOCH lastEntriesSent → 0 ms
+    //     reschedule → ~20k/s spin on the single node executor (stage-3 run 1: 229,258
+    //     "Heartbeat interval fired" lines in 11.3 s; on multi-node clusters the same
+    //     EPOCH pins the pacing of the real replicas).
+    // With the fix, unbound (non-replica) connections must be transparent to the commit
+    // path and the pacing: this injects such a stub into the live leader's list and
+    // requires the entry to commit and apply as in the plain single-node test above.
+    @ParameterizedTest
+    @MethodSource("provideIterationsShort")
+    void testSingleNodeCommitWithUnboundClientConnection(int iteration) {
+        final InMemoryTopologyDiscovery inMemoryTopologyDiscovery = new InMemoryTopologyDiscovery();
+        final PartitionMap partitionMap = new PartitionMap(new EventBus(), 4);
+        try (final PassThruMiddleware middleware = new PassThruMiddleware();
+             final RaftManager raftManager = new RaftManager(inMemoryTopologyDiscovery, middleware);
+             final StateMachineBridge bridge = new StateMachineBridge(raftManager.getEventBus(), partitionMap)) {
+            final RaftNode nodeA = raftManager.newNode("nodeA", new NodeAddress("addressA"));
+            inMemoryTopologyDiscovery
+                    .addKnownNode(nodeA.getNodeAddress());
+            middleware.addNode(nodeA);
+
+            // Starting the nodes will begin election timeouts
+            middleware.getAddressRaftNodeMap().values().forEach(raftNode -> raftNode.connectWithTopology().join());
+            middleware.getAddressRaftNodeMap().values().forEach(raftNode -> raftNode.start().join());
+
+            final RaftNode leader = assertResultWithinTimeout("Did not get expected single-node leader", 5, TimeUnit.SECONDS, () -> {
+                final RaftNode result = getRaftLeader(middleware);
+                if (result != null && "nodeA".equals(result.getId())) {
+                    return result;
+                }
+                return null;
+            });
+
+            // Simulate the B4 client connection: an active outbound connection whose
+            // identity never binds, exactly as on the wire (no Introduction is ever sent).
+            final RaftNodeImpl impl = (RaftNodeImpl) leader;
+            synchronized (impl.activeConnections) {
+                impl.activeConnections.add(new UnboundClientConnectionStub());
+            }
+
+            final KeyDataInput firstWrite = new KeyDataInput("client-present-key", Map.of("value", "present".getBytes(StandardCharsets.UTF_8)));
+            final RaftLog<KeyDataInput> logFirstWrite = assertDoesNotThrow(
+                    () -> leader.submit(firstWrite).get(5, TimeUnit.SECONDS),
+                    "Expected the single node to commit its own entry even with an unbound client connection in activeConnections");
+
+            assertTrue(bridge.getLastAppliedIndex() >= logFirstWrite.getTermIndex().getIndex(),
+                    "Bridge applied index " + bridge.getLastAppliedIndex()
+                            + " is below the committed index " + logFirstWrite.getTermIndex().getIndex()
+                            + " -- commit must only be acknowledged after it has been applied");
+
+            final KeyDataOutput output = partitionMap.getData("client-present-key")
+                    .orElseThrow(() -> new AssertionError("Expected client-present-key to be present after the bridge caught up"));
+            assertEquals("client-present-key", output.getKey());
+            assertEquals("present", new String(output.getData().get("value"), StandardCharsets.UTF_8), "Applied entry should be the committed write");
+            assertEquals(1L, output.getVersion(), "Entry should be applied exactly once");
+        }
+    }
+
+    // A test double standing in for the B4 wire-client's node-side connection:
+    // remoteNodeId never binds (the client sends no Introduction), lastEntriesSent
+    // stays Instant.EPOCH (the send pass skips unbound connections), nothing is ever
+    // acknowledged. Exactly the shape RaftNodeBehaviorLeader must treat as non-replica.
+    private static final class UnboundClientConnectionStub implements NodeConnectionOutbound {
+        @Override
+        public String getRemoteNodeId() {
+            return null;
+        }
+
+        @Override
+        public void setRemoteNodeId(String remoteNodeId) {
+            throw new UnsupportedOperationException("test stub");
+        }
+
+        @Override
+        public NodeAddress getRemoteNodeAddress() {
+            return new NodeAddress("unbound-client");
+        }
+
+        @Override
+        public TermIndex getTermIndex() {
+            return new TermIndex(0, 0L);
+        }
+
+        @Override
+        public void setTermIndex(TermIndex termIndex) {
+            throw new UnsupportedOperationException("test stub");
+        }
+
+        @Override
+        public Instant getLastEntriesSent() {
+            return Instant.EPOCH;
+        }
+
+        @Override
+        public void setLastEntriesSent(Instant lastEntriesSent) {
+            throw new UnsupportedOperationException("test stub");
+        }
+
+        @Override
+        public Instant getLastEntriesAcknowledged() {
+            return Instant.EPOCH;
+        }
+
+        @Override
+        public void setLastEntriesAcknowledged(Instant lastEntriesAcknowledged) {
+            throw new UnsupportedOperationException("test stub");
+        }
+
+        @Override
+        public void sendIntroduction(Introduction introduction) {
+        }
+
+        @Override
+        public void sendAnnounceClusterTopology(AnnounceClusterTopology announceClusterTopology) {
+        }
+
+        @Override
+        public CompletableFuture<StateResponse> sendStateRequest(StateRequest stateRequest) {
+            throw new UnsupportedOperationException("test stub");
+        }
+
+        @Override
+        public void sendStateResponse(StateResponse stateResponse) {
+        }
+
+        @Override
+        public void sendVoteRequest(VoteRequest voteRequest) {
+        }
+
+        @Override
+        public void sendVoteResponse(VoteResponse voteResponse) {
+        }
+
+        @Override
+        public void sendPreVoteRequest(PreVoteRequest preVoteRequest) {
+        }
+
+        @Override
+        public void sendPreVoteResponse(PreVoteResponse preVoteResponse) {
+        }
+
+        @Override
+        public void sendAppendEntries(AppendEntries appendEntries) {
+        }
+
+        @Override
+        public void sendAcknowledgeEntries(AcknowledgeEntries acknowledgeEntries) {
+        }
+
+        @Override
+        public void sendInstallSnapshot(InstallSnapshot installSnapshot) {
+        }
+
+        @Override
+        public void sendInstallSnapshotResponse(InstallSnapshotResponse installSnapshotResponse) {
+        }
+
+        @Override
+        public CompletableFuture<CacheWriteResponse> sendCachePut(CachePutRequest request) {
+            throw new UnsupportedOperationException("test stub");
+        }
+
+        @Override
+        public CompletableFuture<CacheWriteResponse> sendCacheDelete(CacheDeleteRequest request) {
+            throw new UnsupportedOperationException("test stub");
+        }
+
+        @Override
+        public CompletableFuture<CacheWriteResponse> sendCacheExpire(CacheExpireRequest request) {
+            throw new UnsupportedOperationException("test stub");
+        }
+
+        @Override
+        public CompletableFuture<CacheReadResponse> sendCacheRead(CacheReadRequest request) {
+            throw new UnsupportedOperationException("test stub");
+        }
+
+        @Override
+        public void sendCacheWriteResponse(CacheWriteResponse response) {
+        }
+
+        @Override
+        public void sendCacheReadResponse(CacheReadResponse response) {
         }
     }
 
