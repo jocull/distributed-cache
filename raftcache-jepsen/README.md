@@ -59,6 +59,16 @@ mvn -Pjepsen verify                             # the same, from Maven
 final `/metrics` (transport drops and rejections, elections, compactions) and `raftcache status`
 are saved under `docker/store/latest/nN/`.
 
+Each register key gets `--rate` requests a second (default 100) across its clients, and the
+lost-writes stream adds `--add-rate` keys a second (default 20). The register rate needs to be
+high: a compare-and-set reads and then puts conditionally, and a bug there only shows when
+another write lands between the two. At 20 a second, a run with `IGNORE_VERSION_CHECK` passed.
+
+Not every reintroduced bug shows up here. `SKIP_UP_TO_DATE_CHECK` needs an out-of-date node to
+win an election, which restarted nodes (empty learners) and pre-vote make rare; the simulator
+catches it. `WALL_CLOCK_STAMPS` fails the `ttl` check, and `IGNORE_VERSION_CHECK` fails
+`registers`.
+
 The client concurrency is fixed by the workloads: two groups of `--per-key-concurrency`
 register clients (5 each), 3 TTL clients and 2 lost-writes clients. Jepsen's `--concurrency`
 option is ignored.

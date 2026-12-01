@@ -750,7 +750,7 @@
 
       lost-writes-threads
       (->> (fn [_ _] {:type :invoke :f :add :value (swap! added inc)})
-           (gen/stagger (/ (:rate opts))))
+           (gen/stagger (/ (:add-rate opts))))
 
       (independent/concurrent-generator
         (:per-key-concurrency opts) (range)
@@ -798,7 +798,11 @@
                          (gen/clients {:type :invoke :f :converge}))}))
 
 (def opt-spec
-  [[nil "--rate HZ" "Requests per second per client" :default 20 :parse-fn parse-double]
+  [[nil "--rate HZ" (str "Register requests per second on each key, across its clients. Races between a "
+                         "compare-and-set's read and its put need contention: at 20, a run with "
+                         "IGNORE_VERSION_CHECK could pass")
+    :default 100 :parse-fn parse-double]
+   [nil "--add-rate HZ" "Keys per second the lost-writes workload adds" :default 20 :parse-fn parse-double]
    [nil "--ops-per-key N" "Operations on each register key before moving on" :default 100 :parse-fn parse-long]
    [nil "--per-key-concurrency N" "Clients working on one register key at a time" :default 5 :parse-fn parse-long]
    [nil "--mutation NAME" (str "Run the servers with a deliberately reintroduced bug (a TestMutation or "
