@@ -8,7 +8,9 @@
 #   docker compose -f docker/compose.yaml --profile extra up -d n4   # a fourth node joins
 #   docker compose -f docker/compose.yaml stop n2      # n2 leaves the cluster, then exits
 #
-# Clients reach n1..n4 on localhost:17001, 27001, 37001, 47001 (metrics and health on x7002).
+# The admin CLI reaches n1..n4 from the host on localhost:17001, 27001, 37001, 47001 (metrics
+# and health on x7002). Cache clients must run on this compose network (docker_default): the
+# nodes advertise n1:7001 etc., which the host can't resolve. Walkthrough: docs/OPERATIONS.md.
 # Every container start is a new incarnation that replaces its old self once promoted. A node
 # whose process dies restarts on its own (`docker compose exec n2 pkill -9 java` to try it;
 # Docker never restarts a container stopped through its API, as `docker kill` does). One

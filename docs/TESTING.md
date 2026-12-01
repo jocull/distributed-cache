@@ -15,6 +15,7 @@ Every way raftcache gets tested, from the unit tests to the chaos game day. Runb
 | **Chaos game day** | `docker/chaos/gameday.sh` | ~5 min | Docker | Ten failure scenarios under load: recovery time, errors, latency, identical replicas, no lost writes |
 | **Soak** | `docker/chaos/soak.sh` | 10 min (`--duration 72h`) | Docker | Steady load and periodic faults with no leaks, drift or slowdown |
 | Load / stress | `LoadGenerator --local 3 --rate 30000` | you choose | JDK | Throughput and latency through the real client, open loop |
+| Trying it by hand | [OPERATIONS.md, Quick start](OPERATIONS.md#quick-start-docker) | minutes | Docker | A three-node Docker cluster, the Java client in a container shell, load, crashes and joins |
 | Client conformance | `mvn -pl raftcache-conformance -am verify -Dconformance.driver=...` | ~25 s | JDK | Any client follows [CLIENT.md](CLIENT.md) |
 
 **Pass criteria everywhere:** no acknowledged write lost, every replica identical, the history linearizable (where checked), and the exit status 0.
@@ -87,7 +88,8 @@ BCP=raftcache-bench/target/classes:$(cat raftcache-bench/bench.cp)
 java -cp $BCP com.github.jocull.raftcache.bench.LoadGenerator --local 3 --rate 30000 --duration 60   # in-process cluster
 java -cp $BCP com.github.jocull.raftcache.bench.LoadGenerator --seeds h1:7001,h2:7001 --tls ca.pem
 
-# from the tools image, against the dev cluster (docker/compose.yaml; its network is docker_default)
+# from the tools image, against the dev cluster (docker/compose.yaml). It must run on the compose
+# network, docker_default: the nodes advertise n1:7001 etc., which the host can't resolve
 docker run --rm --network docker_default -v "$PWD/docker/certs:/certs:ro" raftcache-tools:dev \
   load --seeds n1:7001,n2:7001,n3:7001 --tls /certs/ca.pem --rate 5000 --duration 60
 ```

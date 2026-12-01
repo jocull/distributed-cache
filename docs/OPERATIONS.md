@@ -6,20 +6,71 @@ A cluster is one Raft group: every node holds the whole cache, one node leads, a
 
 ## Quick start (Docker)
 
+A three-node cluster on your machine, then the Java client against it. Everything runs in containers; the host needs only the JDK, Maven and Docker.
+
+**1. Build** (once, and again after changing the code):
+
 ```sh
-docker/dev-ca.sh                                      # a development CA and certificates for n1-n4 and admin
-mvn -q package -DskipTests -pl raftcache-server -am
+docker/dev-ca.sh                                      # only if docker/certs is missing: a development CA, certificates for n1-n4 and admin
+mvn -q package -DskipTests -pl raftcache-server,raftcache-bench -am
 docker build -f docker/Dockerfile -t raftcache:dev raftcache-server/target
-docker compose -f docker/compose.yaml up -d           # n1 bootstraps, n2 and n3 join
-docker compose -f docker/compose.yaml exec n1 raftcache members
-docker compose -f docker/compose.yaml --profile extra up -d n4    # a fourth node joins
 ```
 
-Clients reach the nodes on `localhost:17001`, `27001`, `37001` (and `47001` for n4); metrics and health checks are on port `x7002`. From the host, the CLI needs the admin certificate:
+**2. Start the cluster:**
+
+```sh
+docker compose -f docker/compose.yaml up -d           # n1 bootstraps, n2 and n3 join
+docker compose -f docker/compose.yaml exec n1 raftcache members    # three voters and a leader_id once it's up
+```
+
+**3. Use the client from inside the cluster's network.** The nodes advertise themselves as `n1:7001`, `n2:7001` and `n3:7001`, and a client follows those addresses to find the leader (topology and redirects, [CLIENT.md](CLIENT.md) §3). The host can't resolve those names, so a client on the host fails with `UnknownHostException: n2` even when it's given `localhost:17001`. Run it in a container on the compose network, `docker_default`, instead. An interactive Java shell with the client on its classpath:
+
+```sh
+docker run --rm -it --network docker_default \
+  -v "$PWD/docker/certs:/certs:ro" -v "$PWD/raftcache-bench/target/lib:/jars:ro" \
+  eclipse-temurin:25-jdk jshell -R--sun-misc-unsafe-memory-access=allow --class-path '/jars/*'
+```
+
+```java
+import com.github.jocull.raftcache.client.*;
+import java.nio.file.Path;
+var cache = RaftCacheClient.builder().seeds("n1:7001", "n2:7001", "n3:7001").tls(Path.of("/certs/ca.pem")).build();
+cache.put("greeting", "hello");      // Written[version=...]
+cache.get("greeting");               // Optional[Entry[5 bytes, metadata={}, version=...]]
+cache.close();
+```
+
+`raftcache-bench/target/lib` holds the client and its dependencies (the build in step 1 puts them there). Mount them anywhere but `/lib`, which would hide the container's own system libraries. Your own application works the same way: run it in a container on `docker_default` with the seeds above and `ca.pem`.
+
+**4. Put load on it** with the load generator from the tools image ([TESTING.md](TESTING.md#the-load-generator) has its options):
+
+```sh
+docker build -f docker/tools.Dockerfile -t raftcache-tools:dev raftcache-bench/target
+docker run --rm --network docker_default -v "$PWD/docker/certs:/certs:ro" raftcache-tools:dev \
+  load --seeds n1:7001,n2:7001,n3:7001 --tls /certs/ca.pem --rate 2000 --duration 60 --verify
+```
+
+**5. Break it while the client or the load runs**, and watch it recover:
+
+```sh
+docker compose -f docker/compose.yaml exec n1 pkill -9 java        # crash a node: Docker restarts it and it rejoins as a new incarnation
+docker compose -f docker/compose.yaml --profile extra up -d n4     # a fourth node joins
+docker compose -f docker/compose.yaml stop n2                      # n2 leaves the cluster for good, then exits
+docker compose -f docker/compose.yaml exec n1 raftcache members    # who is in the cluster now
+```
+
+**6. Stop it** (`-v` drops the volumes; state is in memory anyway):
+
+```sh
+docker compose -f docker/compose.yaml --profile extra down -v
+```
+
+The admin CLI does work from the host, because it talks only to the node you name: ports `17001`, `27001`, `37001` (and `47001` for n4) reach the nodes' client and admin API, and `x7002` their metrics and health checks. It needs the admin certificate:
 
 ```sh
 java -jar raftcache-server/target/raftcache-server.jar members --node localhost:17001 \
   --cert docker/certs/admin.pem --key docker/certs/admin-key.pem --ca docker/certs/ca.pem
+curl -s localhost:17002/metrics | grep raftcache_raft_term
 ```
 
 ## Configuration
