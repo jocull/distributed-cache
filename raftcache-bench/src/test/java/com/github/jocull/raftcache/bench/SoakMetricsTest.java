@@ -92,4 +92,11 @@ class SoakMetricsTest {
         }
         return b.toString();
     }
+
+    @Test
+    void startTimesKeepEnoughDigitsToTellProcessesApart() {
+        final String scrape = "process_start_time_seconds{node=\"n1\"} 1.796086061123E9\n";
+        final double v = SoakMetrics.aggregate(scrape, "process_start_time_seconds", null, false);
+        assertEquals("1796086061.123", SoakMetrics.format(v));
+    }
 }

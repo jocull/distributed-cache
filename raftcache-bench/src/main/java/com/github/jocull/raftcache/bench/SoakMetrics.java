@@ -167,9 +167,11 @@ public final class SoakMetrics {
         return found ? total : Double.NaN;
     }
 
-    private static String format(double v) {
+    /** Exact enough to tell processes apart by start time (seconds with milliseconds). */
+    static String format(double v) {
         return Double.isNaN(v) ? "" : v == Math.rint(v) && Math.abs(v) < 1e15 ? Long.toString((long) v)
-                : String.format("%.6g", v);
+                : java.math.BigDecimal.valueOf(v).round(new java.math.MathContext(15)).stripTrailingZeros()
+                        .toPlainString();
     }
 
     /**
