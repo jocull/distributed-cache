@@ -318,7 +318,13 @@ public final class GrpcPeerTransport implements PeerTransport {
         }
 
         private void open() {
-            if (channel == null) {
+            if (channel != null) {
+                // This link's own backoff (at most maxBackoffMs, jittered) decides when to try
+                // again. Without this, a channel that failed to connect waits out gRPC's backoff
+                // too, which grows to two minutes: after a long partition heals, this direction
+                // would stay silent long after the network is back.
+                channel.resetConnectBackoff();
+            } else {
                 final NettyChannelBuilder cb = NettyChannelBuilder.forTarget(address)
                         .maxInboundMessageSize(64 * 1024)
                         .keepAliveTime(config.keepAliveMs(), TimeUnit.MILLISECONDS)

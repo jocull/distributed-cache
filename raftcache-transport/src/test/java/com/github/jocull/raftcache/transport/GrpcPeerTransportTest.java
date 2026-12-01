@@ -212,4 +212,37 @@ class GrpcPeerTransportTest {
                 new com.github.jocull.raftcache.core.Entry.Command(new byte[FRAME + 1]))), 0));
         assertEquals(droppedBefore + 1, n1.stats().dropped());
     }
+
+    /**
+     * After a long outage the link must come back within its own backoff (at most 2 s here,
+     * {@code maxBackoffMs}), not gRPC's channel backoff, which grows to two minutes: a healed
+     * partition otherwise leaves one direction silent long after the network is back.
+     */
+    @Test
+    void aLinkComesBackPromptlyAfterALongOutage() throws Exception {
+        final LinkedBlockingQueue<Message> inbox = new LinkedBlockingQueue<>();
+        final GrpcPeerTransport n1 = start("n1", "c1", 0, null, new LinkedBlockingQueue<>());
+        final GrpcPeerTransport first = start("n2", "c1", 0, null, inbox);
+        final int port = first.port();
+        n1.setPeerAddress("n2", "127.0.0.1:" + port);
+        final Message hb = new Message.Heartbeat("n1", "n2", 1, 0, 0);
+        assertTrue(sendUntilReceived(n1, hb, inbox) != null);
+
+        first.close(); // n2 is down: every reconnect is refused, and gRPC's backoff grows
+        final long downUntil = System.nanoTime() + TimeUnit.SECONDS.toNanos(20);
+        while (System.nanoTime() < downUntil) {
+            n1.send(hb); // Raft keeps sending heartbeats meanwhile
+            Thread.sleep(10);
+        }
+        inbox.clear();
+        start("n2", "c1", port, null, inbox);
+        final long back = System.nanoTime();
+        Message got = null;
+        while (got == null && System.nanoTime() - back < TimeUnit.SECONDS.toNanos(30)) {
+            n1.send(hb);
+            got = inbox.poll(10, TimeUnit.MILLISECONDS);
+        }
+        final double seconds = (System.nanoTime() - back) / 1e9;
+        assertTrue(got != null && seconds < 3, "the link took " + seconds + " s to come back");
+    }
 }
