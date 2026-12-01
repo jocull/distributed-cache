@@ -68,8 +68,9 @@ class FakeRaftNode implements RaftNode {
 
     @Override
     public CompletableFuture<NodeConnectionOutbound> acceptConnection(ChannelMiddleware.ChannelSide incoming) {
-        // N1: installing the receiver completes the server half of the handshake, before the
-        // middleware writes its Acknowledgement. Recording the side lets the test send back.
+        // N1: installing the receiver completes the server half of the handshake (the
+        // middleware writes its Acknowledgement first, then runs this); recording the side
+        // lets the test send back.
         incoming.setReceiver(received::add);
         acceptedSides.add(incoming);
         return CompletableFuture.completedFuture(null);

@@ -48,6 +48,17 @@ public interface RaftNode {
 
     CompletableFuture<NodeConnectionOutbound> connectTo(NodeAddress nodeAddress);
 
+    /**
+     * Completes the server half of the handshake on an incoming channel: installs this node's
+     * receiver sink on {@code incoming}, or completes exceptionally to reject the connection
+     * (the transport then closes the channel). The dialing peer is already unblocked — the
+     * socket middleware writes its handshake ACK before invoking this — so the future may
+     * complete whenever this node's executor gets to it, without wedging the peer.
+     *
+     * @param incoming the accepted channel side, addressed to this node
+     * @return a future completing when the receiver is installed (or exceptionally, to
+     *         reject the link)
+     */
     CompletableFuture<NodeConnectionOutbound> acceptConnection(ChannelMiddleware.ChannelSide incoming);
 
     /**

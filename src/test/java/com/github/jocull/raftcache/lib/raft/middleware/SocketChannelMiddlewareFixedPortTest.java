@@ -40,8 +40,9 @@ class SocketChannelMiddlewareFixedPortTest {
     /*
      * D1-a: the advertised address is the EXACT host:port passed to the constructor (not an
      * ephemeral port), and two fixed-port middlewares interconnect over those exact
-     * addresses — openChannel dials the fixed port, the handshake completes before it
-     * returns (N1), and a real wire frame echoes both ways. A raw java.net.Socket probe
+     * addresses — openChannel dials the fixed port and returns once the peer has ACKed
+     * (N1; the peer's receiver install follows right after, poll-bounded), and a real wire
+     * frame echoes both ways. A raw java.net.Socket probe
      * proves the OS routes an independent dial to the advertised port (no middleware
      * plumbing involved).
      */
@@ -78,12 +79,12 @@ class SocketChannelMiddlewareFixedPortTest {
             mwA.addNode(nodeA);
             mwB.addNode(nodeB);
 
-            // A dials B's fixed address; N1: B's receiver is installed before the dial
-            // returns (same ritual as the ephemeral test — sequential dial order).
+            // A dials B's fixed address; N1: the dial returns once B has ACKed, and B's
+            // receiver install follows right after -- poll for it (same ritual as the
+            // ephemeral test: sequential dial order).
             final ChannelMiddleware.ChannelSide sideAB = mwA.openChannel(nodeA, b);
             assertEquals(b, sideAB.getAddress(), "ChannelSide must report the remote node's address");
-            assertEquals(1, nodeB.getAcceptedSides().size(),
-                    "Peer's receiver should be installed before openChannel returns");
+            awaitAcceptedSides(nodeB, 1, "peer's receiver installed after the ACK");
             sideAB.setReceiver(nodeA::record);
 
             // B dials A's fixed address.
@@ -149,6 +150,20 @@ class SocketChannelMiddlewareFixedPortTest {
             if (System.currentTimeMillis() > deadline) {
                 fail(what + " — expected terms [" + Arrays.toString(expectedTerms) + "] but had "
                         + got.size() + " frame(s) after 10s");
+            }
+            awaitMillis(5);
+        }
+    }
+
+    /* Polls until the node has accepted at least `expected` sides (10 s / 5 ms, like
+     * awaitFrames): under the ACK-first ordering the receiver install lands a moment after
+     * openChannel returns, so an immediate assertion would be a race. */
+    private static void awaitAcceptedSides(FakeRaftNode node, int expected, String what) {
+        final long deadline = System.currentTimeMillis() + 10_000;
+        while (node.getAcceptedSides().size() < expected) {
+            if (System.currentTimeMillis() > deadline) {
+                fail(what + " — expected " + expected + " accepted side(s) but had "
+                        + node.getAcceptedSides().size() + " after 10s");
             }
             awaitMillis(5);
         }

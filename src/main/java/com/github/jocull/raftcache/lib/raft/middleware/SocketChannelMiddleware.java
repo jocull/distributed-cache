@@ -39,10 +39,12 @@ import java.util.function.Consumer;
  *
  * <p>Handshake (N1): {@code openChannel} dials, writes a {@link Handshake} frame
  * (client + target node addresses), and blocks until it reads back an {@link Acknowledgement}.
- * The server handler reads the handshake, resolves the target node from its registry, and joins
- * {@code target.acceptConnection(side)} — installing the peer's receiver — <em>before</em>
- * writing the ACK. When {@code openChannel} returns, both receivers exist, exactly the
- * guarantee {@code PassThruMiddleware.openChannel}'s {@code .join()} gives.
+ * The server handler reads the handshake, resolves the target node from its registry, writes
+ * the ACK <em>first</em>, and only then runs {@code target.acceptConnection(side)} — which
+ * installs the peer's receiver — non-blockingly. A frame the dialer sends before that install
+ * lands is buffered by the channel and flushed in order when the receiver is set, so
+ * per-channel delivery order still holds; and {@code openChannel} no longer waits on the
+ * peer's executor (the old join-before-ACK wedged two simultaneously dialing nodes).
  *
  * <p>Fault injection (N3, PassThru parity): {@link #interrupt(NodeAddress)} seals a logical
  * node: its outbound sides drop {@code send()} at the door, and its inbound sides keep consuming
@@ -56,11 +58,11 @@ import java.util.function.Consumer;
  * {@link #close()} is idempotent and tears down the server socket plus every channel; all
  * threads are daemons so a JVM can always exit.
  *
- * <p><b>Bootstrap discipline (same as PassThru).</b> {@code openChannel} blocks its caller
- * (typically a node's single-threaded executor) until the peer's {@code acceptConnection}
- * completes, so two nodes must not dial each other from their executors <em>simultaneously</em> —
- * the existing test ritual of running each node's {@code connectWithTopology} sequentially is
- * required, exactly as with {@code PassThruMiddleware}.
+ * <p><b>Bootstrap discipline.</b> {@code openChannel} blocks its caller (typically a node's
+ * single-threaded executor) only until the peer's {@link Acknowledgement} arrives; the server
+ * writes that ACK before touching its own executor, so two nodes <em>may</em> dial each other
+ * from their executors simultaneously (the PassThru-era prohibition on simultaneous mutual
+ * dials was an artifact of the old join-before-ACK ordering and no longer applies).
  */
 public class SocketChannelMiddleware implements ChannelMiddleware, AutoCloseable {
     private static final Logger LOGGER = LoggerFactory.getLogger(SocketChannelMiddleware.class);
@@ -236,7 +238,9 @@ public class SocketChannelMiddleware implements ChannelMiddleware, AutoCloseable
      * Open a client-side channel to {@code targetAddress} presenting {@code clientAddress} as
      * the client identity — for callers that are not a registered {@link RaftNode} (e.g. the
      * remote cache client). Identical dial sequence to {@link #openChannel(RaftNode,
-     * NodeAddress)}: handshake, ACK, reader started; when this returns both receivers exist.
+     * NodeAddress)}: handshake, ACK, reader started. When this returns the peer has
+     * acknowledged the handshake and will install its receiver; frames sent in the gap are
+     * buffered and delivered in order.
      *
      * @param clientAddress the address the handshake presents as its client (must not be null)
      * @param targetAddress the peer's bound {@code host:port} (must not be null)
@@ -338,8 +342,8 @@ public class SocketChannelMiddleware implements ChannelMiddleware, AutoCloseable
 
     /**
      * Handoff sequence for one incoming connection: read the handshake, resolve the target
-     * node from the registry, join {@code acceptConnection} (receiver installed), write the
-     * ACK — and then this thread becomes the connection's reader loop.
+     * node from the registry, write the ACK, then run {@code acceptConnection} (receiver
+     * install) non-blockingly — and then this thread becomes the connection's reader loop.
      */
     private void handleIncoming(Socket socket) {
         try {
@@ -371,10 +375,22 @@ public class SocketChannelMiddleware implements ChannelMiddleware, AutoCloseable
             final SocketChannelSide side = new SocketChannelSide(connection);
             LOGGER.debug("Accepted connection: client {} -> node {}",
                     handshake.getClient().getAddress(), target.getId());
-            // N1: the peer's receiver is installed before the ACK is written, so when
-            // openChannel returns on the far side both receiver sinks already exist.
-            target.acceptConnection(side).join();
+            // N1: write the ACK FIRST, so the dialing peer's openChannel unblocks the moment the
+            // handshake round-trips — without waiting on this node's executor. The dialer may send
+            // its Introduction before our receiver is installed; Connection.deliver buffers such
+            // frames and flushes them in order when acceptConnection installs the receiver, so
+            // per-channel delivery order (N1) still holds. (Joining acceptConnection before the ACK
+            // is what wedged both nodes' executors when two nodes dialed each other simultaneously.)
             connection.sendLocked(new Acknowledgement());
+            // Accept non-blockingly: a failed accept would strand a channel nobody reads (its
+            // reader loop would buffer forever), so close it — the peer sees the link die.
+            target.acceptConnection(side).whenComplete((ignored, error) -> {
+                if (error != null) {
+                    LOGGER.debug("acceptConnection failed for client {} -> node {}; closing channel",
+                            handshake.getClient().getAddress(), target.getId(), error);
+                    side.close();
+                }
+            });
         } catch (EOFException e) {
             LOGGER.debug("Client closed the connection during the handshake");
         } catch (Exception e) {

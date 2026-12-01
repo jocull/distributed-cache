@@ -1,5 +1,6 @@
 package com.github.jocull.raftcache.lib.raft.middleware;
 
+import com.github.jocull.raftcache.lib.raft.NodeConnectionOutbound;
 import com.github.jocull.raftcache.lib.raft.RaftNode;
 import com.github.jocull.raftcache.lib.raft.messages.TermIndex;
 import com.github.jocull.raftcache.lib.raft.messages.VoteResponse;
@@ -8,6 +9,11 @@ import org.junit.jupiter.api.Test;
 
 import java.util.Arrays;
 import java.util.List;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
+import java.util.concurrent.TimeUnit;
 import java.util.function.Supplier;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
@@ -20,8 +26,10 @@ import static org.junit.jupiter.api.Assertions.fail;
  * Transport-level tests of SocketChannelMiddleware over real 127.0.0.1 sockets, mirroring the
  * behaviors PassThruMiddleware provides (the parity bar for phase 3, NETWORKING.md 3):
  *
- *   N1  handshake: openChannel returns only after the peer's receiver is installed, so
- *                 both ends can immediately talk; the side reports the REMOTE node's address
+ *   N1  handshake: openChannel returns once the peer has ACKed; the peer's receiver is
+ *                 installed right after (poll-bounded) and pre-receiver frames are buffered
+ *                 in order, so both ends can immediately talk; the side reports the REMOTE
+ *                 node's address
  *   N2  strict per-channel FIFO delivery over the socket
  *   N3  interrupt(node)/restore(node): outbound drops at the door, inbound frames are
  *                 consumed but discarded (the stream never desynchronizes), traffic resumes
@@ -33,10 +41,12 @@ import static org.junit.jupiter.api.Assertions.fail;
 class SocketChannelMiddlewareTest {
 
     /*
-     * N1: the server installs the peer's receiver before it writes the ACK, so the instant
-     * openChannel returns on the client side, nodeB's receiver already exists (asserted
-     * directly) and traffic flows both ways after we install the client side's receiver the
-     * way NodeConnectionOutboundImpl does.
+     * N1: openChannel returns once the peer has ACKed the handshake (the ACK is written
+     * before acceptConnection, so the dial does not wait on the peer's executor); the peer
+     * installs its receiver right after (poll-bounded below), and any frame the dialer sends
+     * in the gap is buffered and delivered in order — so both ends can talk immediately,
+     * both ways, after we install the client side's receiver the way NodeConnectionOutboundImpl
+     * does.
      */
     @Test
     void handshakeCompletesBeforeOpenReturnsThenEchoesBothWays() {
@@ -53,10 +63,9 @@ class SocketChannelMiddlewareTest {
             final ChannelMiddleware.ChannelSide sideAB = mwA.openChannel(nodeA, b);
             assertEquals(b, sideAB.getAddress(), "ChannelSide must report the remote node's address");
 
-            // N1 core: nodeB's receiver (installed in acceptConnection) exists BEFORE this
-            // call returned -- no message sent from here can outrun its sink.
-            assertEquals(1, nodeB.getAcceptedSides().size(),
-                    "Peer's receiver should be installed before openChannel returns");
+            // N1: the ACK (written before acceptConnection) is what unblocked openChannel;
+            // nodeB's receiver install follows on its handler thread -- poll for it.
+            awaitAcceptedSides(nodeB, 1, "peer's receiver installed after the ACK");
 
             sideAB.setReceiver(nodeA::record); // client side: the node installs its own sink
             final ChannelMiddleware.ChannelSide sideBA = mwB.openChannel(nodeB, a);
@@ -71,6 +80,48 @@ class SocketChannelMiddlewareTest {
 
             sideBA.send(frame(2));
             awaitFrames(() -> nodeA.received(), new int[]{2}, "b->a echo");
+        }
+    }
+
+    /*
+     * Simultaneous mutual dials (post-mortem of the stage-4 3-node hang): two nodes that
+     * dial each other at the same time used to wedge both forever — each openChannel blocked
+     * on the other's ACK, each ACK behind the other's acceptConnection, each accept queued
+     * on the node's single-threaded executor behind its own in-flight dial. The ACK-first
+     * ordering breaks the cycle: both dials complete. A plain FakeRaftNode cannot reproduce
+     * the hang (its accept is synchronous), so the fake nodes below gate their accept on the
+     * PEER's dial completing — the exact cross-wait the production executors formed.
+     */
+    @Test
+    void simultaneousMutualDialsComplete() throws Exception {
+        try (final SocketChannelMiddleware mwA = new SocketChannelMiddleware();
+             final SocketChannelMiddleware mwB = new SocketChannelMiddleware()) {
+            final NodeAddress a = mwA.getAddress();
+            final NodeAddress b = mwB.getAddress();
+
+            // nodeB's accept waits for A's dial to complete; nodeA's accept waits for B's.
+            final CompletableFuture<?> aDone = new CompletableFuture<>();
+            final CompletableFuture<?> bDone = new CompletableFuture<>();
+            final GatedAcceptNode nodeA = new GatedAcceptNode("nodeA", a, bDone);
+            final GatedAcceptNode nodeB = new GatedAcceptNode("nodeB", b, aDone);
+            mwA.addNode(nodeA);
+            mwB.addNode(nodeB);
+
+            final ExecutorService pool = Executors.newFixedThreadPool(2);
+            try {
+                final Future<?> fa = pool.submit(() -> {
+                    mwA.openChannel(nodeA, b);
+                    aDone.complete(null);
+                });
+                final Future<?> fb = pool.submit(() -> {
+                    mwB.openChannel(nodeB, a);
+                    bDone.complete(null);
+                });
+                fa.get(15, TimeUnit.SECONDS);
+                fb.get(15, TimeUnit.SECONDS);
+            } finally {
+                pool.shutdownNow();
+            }
         }
     }
 
@@ -258,6 +309,31 @@ class SocketChannelMiddlewareTest {
 
     // -----------------------------------------------------------------------
 
+    /**
+     * A {@link FakeRaftNode} whose {@code acceptConnection} blocks until a gate (the peer's
+     * dial) completes: emulates the production shape where a node's single-threaded executor
+     * is busy running its own in-flight dial when the peer's accept gets queued.
+     */
+    private static final class GatedAcceptNode extends FakeRaftNode {
+        private final CompletableFuture<?> gate;
+
+        private GatedAcceptNode(String id, NodeAddress address, CompletableFuture<?> gate) {
+            super(id, address);
+            this.gate = gate;
+        }
+
+        @Override
+        public CompletableFuture<NodeConnectionOutbound> acceptConnection(
+                ChannelMiddleware.ChannelSide incoming) {
+            try {
+                gate.get(15, TimeUnit.SECONDS);
+            } catch (Exception e) {
+                throw new IllegalStateException("accept gate (the peer's dial) did not complete", e);
+            }
+            return super.acceptConnection(incoming);
+        }
+    }
+
     /* A synthetic wire frame. The codec closes the frame set at the 14 wire types, so
      * transport tests must send a real wire message; VoteResponse's `term` field gives each
      * frame a content-level delivery tag that survives the round-trip (the POJOs carry no
@@ -285,6 +361,20 @@ class SocketChannelMiddlewareTest {
             if (System.currentTimeMillis() > deadline) {
                 fail(what + " — expected terms [" + Arrays.toString(expectedTerms) + "] but had "
                         + got.size() + " frame(s) after 10s");
+            }
+            awaitMillis(5);
+        }
+    }
+
+    /* Polls until the node has accepted at least `expected` sides (10 s / 5 ms, like
+     * awaitFrames): under the ACK-first ordering the receiver install lands a moment after
+     * openChannel returns, so an immediate assertion would be a race. */
+    private static void awaitAcceptedSides(FakeRaftNode node, int expected, String what) {
+        final long deadline = System.currentTimeMillis() + 10_000;
+        while (node.getAcceptedSides().size() < expected) {
+            if (System.currentTimeMillis() > deadline) {
+                fail(what + " — expected " + expected + " accepted side(s) but had "
+                        + node.getAcceptedSides().size() + " after 10s");
             }
             awaitMillis(5);
         }
