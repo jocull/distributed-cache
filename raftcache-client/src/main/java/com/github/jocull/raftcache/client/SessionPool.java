@@ -5,16 +5,21 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.concurrent.CompletableFuture;
 import java.util.function.LongFunction;
+import java.util.function.LongSupplier;
 
 /**
  * Up to {@code max} sessions, each used by one write at a time (docs/CLIENT.md §6). A write takes
- * an idle session, or registers a new one while the pool is below its size, or waits.
+ * an idle session, or registers a new one while the pool is below its size, or waits. A session
+ * left idle longer than the idle limit is dropped rather than reused: the cluster has probably
+ * expired it, and a write that starts on an expired session can end as OUTCOME_UNKNOWN when an
+ * attempt before the expiry was noticed may have applied.
  */
 final class SessionPool {
     /** A registered session. Owned by one operation at a time, which numbers its requests. */
     static final class Session {
         final long id;
         long lastSeq;
+        long idleSinceNanos;
 
         Session(long id) {
             this.id = id;
@@ -23,6 +28,8 @@ final class SessionPool {
 
     private final int max;
     private final long replacementTimeoutNanos;
+    private final long idleLimitNanos;
+    private final LongSupplier clock;
     /** Registers a session for a caller whose deadline is the argument (System.nanoTime). */
     private final LongFunction<CompletableFuture<Long>> register;
     private final ArrayDeque<Session> idle = new ArrayDeque<>();
@@ -31,13 +38,20 @@ final class SessionPool {
     private int registered;
     private boolean closed;
 
-    /** @param replacementTimeoutNanos how long registering a replacement for a waiter may take */
-    SessionPool(int max, long replacementTimeoutNanos, LongFunction<CompletableFuture<Long>> register) {
+    /**
+     * @param replacementTimeoutNanos how long registering a replacement for a waiter may take
+     * @param idleLimitNanos          drop a session idle longer than this instead of reusing it
+     * @param clock                   System::nanoTime, or a test clock
+     */
+    SessionPool(int max, long replacementTimeoutNanos, long idleLimitNanos, LongSupplier clock,
+                LongFunction<CompletableFuture<Long>> register) {
         if (max < 1) {
             throw new IllegalArgumentException("max sessions must be >= 1");
         }
         this.max = max;
         this.replacementTimeoutNanos = replacementTimeoutNanos;
+        this.idleLimitNanos = idleLimitNanos;
+        this.clock = clock;
         this.register = register;
     }
 
@@ -47,8 +61,14 @@ final class SessionPool {
             if (closed) {
                 return CompletableFuture.failedFuture(closedError());
             }
-            if (!idle.isEmpty()) {
-                return CompletableFuture.completedFuture(idle.pop());
+            // The most recently used session is on top; anything under one too old is older still.
+            while (!idle.isEmpty()) {
+                final Session s = idle.pop();
+                if (clock.getAsLong() - s.idleSinceNanos <= idleLimitNanos) {
+                    return CompletableFuture.completedFuture(s);
+                }
+                total -= 1 + idle.size(); // dropped without a word to the cluster: they expire there
+                idle.clear();
             }
             if (total >= max) {
                 final CompletableFuture<Session> waiter = new CompletableFuture<>();
@@ -86,6 +106,7 @@ final class SessionPool {
                 if (closed) {
                     total--;
                 } else {
+                    s.idleSinceNanos = clock.getAsLong();
                     idle.push(s);
                 }
                 return;

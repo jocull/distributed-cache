@@ -41,7 +41,7 @@ final class ClientCore {
     private volatile boolean closed;
 
     ClientCore(List<String> seeds, long attemptTimeoutNanos, long requestTimeoutNanos, Backoff backoff, int maxSessions,
-               SslContext tls, int maxMessageBytes) {
+               long sessionIdleNanos, SslContext tls, int maxMessageBytes) {
         this.attemptTimeoutNanos = attemptTimeoutNanos;
         this.requestTimeoutNanos = requestTimeoutNanos;
         this.backoff = backoff;
@@ -51,7 +51,7 @@ final class ClientCore {
         this.timers.setRemoveOnCancelPolicy(true);
         this.executor = Executors.newCachedThreadPool(daemon("raftcache-client"));
         this.router = new Router(this, seeds);
-        this.sessions = new SessionPool(maxSessions, requestTimeoutNanos,
+        this.sessions = new SessionPool(maxSessions, requestTimeoutNanos, sessionIdleNanos, System::nanoTime,
                 deadline -> new Operations.RegisterSession(this, deadline).start());
     }
 

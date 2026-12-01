@@ -20,6 +20,7 @@ The words MUST, MUST NOT, SHOULD and MAY are used as in RFC 2119.
 | request timeout | 30 s | Everything one operation may take: attempts, backoff, waiting for a session. |
 | backoff | 20 ms doubling to 1 s | Pause between attempts that need one (§5). |
 | max sessions | 32 | Most writes one client instance runs at once (§6). |
+| session idle timeout | 30 s | A pooled session idle longer than this is dropped, not reused (§6). Below the cluster's session timeout. |
 | topology refresh | 30 s | How often a client re-reads the member list while all is well. |
 | TLS | off | Server verification against a trusted CA; optionally a client certificate when the cluster requires mutual TLS. |
 
@@ -64,6 +65,7 @@ A success keeps the guess and resets the redirect count.
 - **Concurrency comes from several sessions.** A client keeps a pool of up to *max sessions*; a write takes a free session (registering a new one if the pool is below its size), and waits, within its deadline, when all are busy. Sessions are not pipelined: the server remembers only the last response per session (Raft thesis §6.3), so a second outstanding request would make the first one's retry unanswerable.
 - **A session stays usable after a failure.** If an operation gave up on sequence *s*, the session's next request uses *s + 1*. Should the abandoned request still arrive, it is either applied before *s + 1* (the application was told its outcome is unknown) or refused as a `StaleRequest` (never applied).
 - **Sessions expire** after a period without requests (60 s by default, a cluster limit), and the least recently used ones expire first once a cluster holds too many (100,000 by default). Every client instance can hold *max sessions*, so size the cluster's limit for clients × max sessions. Expiry is handled in §7.
+- **Don't reuse a session the cluster has probably expired.** A client SHOULD drop a pooled session that has been idle longer than its *session idle timeout* (below the cluster's session timeout; 30 s against the default 60 s) and register a fresh one instead. Expiry is otherwise harmless (§7 retries on a new session), except when a write's first attempt may have applied before the expiry was seen: then the write must end as `OUTCOME_UNKNOWN`. A leader failure while a client grows its pool into long-idle sessions produced exactly that in the Phase 10 soak (71 writes in 10 minutes); the idle timeout removes it.
 
 ## 7. Results
 

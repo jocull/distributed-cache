@@ -172,6 +172,7 @@ public final class RaftCacheClient implements AutoCloseable {
         private Duration backoffCap = Duration.ofSeconds(1);
         private Duration topologyRefresh = Duration.ofSeconds(30);
         private int maxSessions = 32;
+        private Duration sessionIdleTimeout = Duration.ofSeconds(30);
         private int maxMessageBytes = 16 * 1024 * 1024 + 1024;
         private SslContext tls;
 
@@ -227,6 +228,16 @@ public final class RaftCacheClient implements AutoCloseable {
             return this;
         }
 
+        /**
+         * How long a pooled session may sit idle before it is dropped instead of reused. Keep it
+         * below the cluster's session timeout ({@code cache.session-timeout-ms}, 60 s by
+         * default). Default 30 s.
+         */
+        public Builder sessionIdleTimeout(Duration d) {
+            sessionIdleTimeout = positive(d);
+            return this;
+        }
+
         /** The largest response accepted. Default 16 MiB plus headroom. */
         public Builder maxMessageBytes(int n) {
             if (n < 1024) {
@@ -278,7 +289,8 @@ public final class RaftCacheClient implements AutoCloseable {
                 throw new IllegalArgumentException("the backoff cap must be >= its base");
             }
             final ClientCore core = new ClientCore(seeds, attemptTimeout.toNanos(), requestTimeout.toNanos(),
-                    new Backoff(backoffBase.toNanos(), backoffCap.toNanos()), maxSessions, tls, maxMessageBytes);
+                    new Backoff(backoffBase.toNanos(), backoffCap.toNanos()), maxSessions,
+                    sessionIdleTimeout.toNanos(), tls, maxMessageBytes);
             core.scheduleRefresh(topologyRefresh.toNanos());
             return new RaftCacheClient(core);
         }
