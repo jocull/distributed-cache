@@ -393,7 +393,7 @@ final class Commands {
         final long deadline = System.nanoTime() + c.timeout.toNanos();
         Topology t = c.client.topology();
         while (t.leader().isEmpty() && System.nanoTime() < deadline) {
-            RaftCacheCli.sleep(Duration.ofMillis(200));
+            c.pause(Duration.ofMillis(200));
             t = c.client.topology();
         }
         final Output o = c.out;
@@ -581,7 +581,7 @@ final class Commands {
             if (why == null || System.nanoTime() >= deadline) {
                 break;
             }
-            RaftCacheCli.sleep(Duration.ofMillis(250));
+            c.pause(Duration.ofMillis(250));
         }
         final Output o = c.out;
         final Duration took = Duration.ofNanos(System.nanoTime() - start);
@@ -611,7 +611,7 @@ final class Commands {
                 if (!verdict.startsWith("applied indexes differ") || System.nanoTime() >= digestDeadline) {
                     break;
                 }
-                RaftCacheCli.sleep(Duration.ofMillis(100));
+                c.pause(Duration.ofMillis(100));
             }
             j.put("replicas", verdict);
             if (!o.json()) {
@@ -887,6 +887,9 @@ final class Commands {
                 }, "raftcache-cli-loop-summary");
                 Runtime.getRuntime().addShutdownHook(hook);
             }
+            // Ctrl-C at the prompt: stop after the operation in flight; if that one is stuck, the
+            // prompt comes back without it, and the summary is printed now.
+            c.onAbandon(this::summary);
             final Output o = c.out;
             if (o.terminal()) {
                 o.line(String.format(Locale.ROOT, "%-12s  %-4s  %-18s  %8s  %s", "time", "op", "result", "ms", "leader"));
@@ -903,7 +906,7 @@ final class Commands {
                 acked = 0;
             }
             long next = acked + 1;
-            for (long n = 0; !stop && (count < 0 || n < count); n++) {
+            for (long n = 0; !stopping() && (count < 0 || n < count); n++) {
                 // A write of the next value.
                 final long value = next++;
                 final Outcome wrote = op("put", () -> {
@@ -916,10 +919,9 @@ final class Commands {
                 } else if (wrote == Outcome.UNKNOWN) {
                     maybe.add(value);
                 }
-                if (stop) {
+                if (stopping() || !RaftCacheCli.sleep(every)) {
                     break;
                 }
-                RaftCacheCli.sleep(every);
                 // A read: must see the acknowledged value, or a later one whose write's outcome was unknown.
                 final long expect = acked;
                 final long[] seen = {-1};
@@ -938,8 +940,8 @@ final class Commands {
                                 + " was acknowledged");
                     }
                 }
-                if (!stop) {
-                    RaftCacheCli.sleep(every);
+                if (!stopping() && !RaftCacheCli.sleep(every)) {
+                    break;
                 }
             }
             summary();
@@ -952,6 +954,11 @@ final class Commands {
                 }
             }
             return lost.get() > 0 ? NO : unavailable.get() + unknown.get() > 0 && ok.get() == 0 ? UNAVAILABLE : OK;
+        }
+
+        /** Ctrl-C: the shutdown hook (one-shot) or an interrupt at the prompt. */
+        private boolean stopping() {
+            return stop || c.cancelled();
         }
 
         private static long parse(Entry e) {

@@ -102,7 +102,7 @@ Editing works as in a shell:
 | ↑ ↓ | earlier and later commands, including those from past sessions |
 | Ctrl-R | search the history as you type; Enter runs the match |
 | Tab | complete a command, an option (`status --d` → `--digest`), a member's name (`transfer-leadership`, `remove`) or address (after `--node`) |
-| Ctrl-C | drop the line being typed; while a command runs, stop the CLI |
+| Ctrl-C | while a command runs, stop it and return to the prompt; at the prompt, quit |
 | Ctrl-D, `quit` | leave (Ctrl-D on an empty line) |
 
 History is kept in `~/.raftcache_cli_history` (readable only by you), 1,000 lines. Commands can carry values, so start a line with a space to keep it out of the history, or set `RAFTCACHE_CLI_HISTFILE` to another file, or to an empty value to keep none.
@@ -239,7 +239,7 @@ Data commands get their retry rules from CLIENT.md. Admin calls need their own, 
 
 **The prompt** keeps one client and its sessions. It shows `CLUSTER/LEADER>` and updates as leadership moves (`dev/?>` while there is no leader). A failed command prints its error and the prompt carries on. `help` lists the commands and `help COMMAND` shows one. Line editing, history and Tab completion come from JLine (keys in the quick reference above). Member names and addresses for completion come from the last topology the CLI saw; pressing Tab never waits on the network, and refreshes them in the background when they are more than a few seconds old.
 
-While a line is being typed, the terminal's signal keys are off and Ctrl-C reaches the editor as a key, which drops the line. Between lines, while a command runs, they are back on: Ctrl-C stops the CLI as it would any program, after shutdown hooks such as `loop`'s summary, with exit code 130.
+While a line is being typed, the terminal's signal keys are off and Ctrl-C reaches the editor as a key, which ends the prompt (exit code 0, as Ctrl-D). Each command typed at the prompt runs on a thread of its own, and while it runs the signal keys are back on: Ctrl-C interrupts it. Commands that wait (`check --wait`, `leader`, the replica comparison, `loop`) stop at once; `loop` stops after the operation in flight and prints its summary. A command still stuck in a call after 1 s is left to finish unseen (its output is dropped; `loop`'s summary is printed then, without that operation), and the prompt comes back with `(interrupted)`. In one-shot mode Ctrl-C stops the CLI as it would any program, after shutdown hooks such as `loop`'s summary, with exit code 130.
 
 **`loop`** shows the client riding through failures, for demos, runbooks and game days, like `redis-cli --latency` with writes. It writes a counter to a key and reads it back, over and over, one line per operation. Here the leader was killed with `pkill -9 java` during the 16th read:
 
@@ -292,7 +292,7 @@ The CLI itself (argument parsing, formatting, the prompt, `loop`, `check`) lives
 
 ## 9. Tests
 
-- **Unit tests** (raftcache-client): prompt tokenizing, durations, sizes, address maps, command options and `-x` bytes (`ArgsTest`); value quoting, hex, JSON and human numbers (`OutputTest`); help, usage errors and an unreachable cluster with their exit codes (`RaftCacheCliTest`); the address mapper and listener against a fake node (`AddressMapperTest`); Tab completion of commands, options, member names and addresses, and the history file setting (`LineEditorTest`). The editing itself was checked by hand on a terminal (arrows, history across sessions, Ctrl-R, Ctrl-C at the prompt and during a command, Ctrl-D).
+- **Unit tests** (raftcache-client): prompt tokenizing, durations, sizes, address maps, command options and `-x` bytes (`ArgsTest`); value quoting, hex, JSON and human numbers (`OutputTest`); help, usage errors and an unreachable cluster with their exit codes, and Ctrl-C stopping a `loop` at the prompt, which keeps going (`RaftCacheCliTest`); the address mapper and listener against a fake node (`AddressMapperTest`); Tab completion of commands, options, member names and addresses, and the history file setting (`LineEditorTest`). The editing itself was checked by hand on a terminal (arrows, history across sessions, Ctrl-R, Ctrl-C at the prompt and during a command, Ctrl-D); Ctrl-C was rechecked on a pseudo-terminal: `check --wait` interrupted 8 times out of 8 and the prompt kept going, `loop` stopped with its summary, Ctrl-C at the prompt quit, and a one-shot `loop` still exits 130 after its summary.
 - **End to end** (`CliTest` in raftcache-conformance: three real nodes in one JVM behind fault-injecting proxies, which also record admin calls):
   - data commands with their terminal, raw and JSON output and exit codes; usage errors;
   - binary values through `-x`, raw output byte for byte, hex and base64;

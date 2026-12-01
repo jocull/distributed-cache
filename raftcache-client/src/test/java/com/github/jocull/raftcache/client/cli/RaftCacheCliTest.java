@@ -66,4 +66,39 @@ class RaftCacheCliTest {
         final Run json = run("--plaintext", "-s", "localhost:1", "-t", "1s", "--json", "get", "k");
         assertTrue(json.out().startsWith("{\"command\":\"get\",\"error\":\"unavailable\""), json.out());
     }
+
+    @Test
+    void ctrlCAtThePromptStopsTheRunningCommandAndKeepsThePrompt() throws Exception {
+        final java.io.PipedOutputStream typed = new java.io.PipedOutputStream();
+        final java.io.PipedInputStream in = new java.io.PipedInputStream(typed);
+        final ByteArrayOutputStream out = new ByteArrayOutputStream();
+        final ByteArrayOutputStream err = new ByteArrayOutputStream();
+        final RaftCacheCli cli = new RaftCacheCli(Map.of(), in, new PrintStream(out, true, StandardCharsets.UTF_8),
+                new PrintStream(err, true, StandardCharsets.UTF_8), true, false, false);
+        final java.util.concurrent.CompletableFuture<Integer> code = java.util.concurrent.CompletableFuture.supplyAsync(
+                () -> cli.run(new String[] {"--plaintext", "-s", "127.0.0.1:1", "-t", "1s"}));
+        // Runs until stopped, counting every failed operation against a cluster that isn't there.
+        typed.write("loop\n".getBytes(StandardCharsets.UTF_8));
+        typed.flush();
+        final long deadline = System.nanoTime() + java.util.concurrent.TimeUnit.SECONDS.toNanos(10);
+        while (!cli.runningCommand()) {
+            assertTrue(System.nanoTime() < deadline, "the command never started");
+            Thread.sleep(20);
+        }
+        Thread.sleep(300);
+        final long interrupted = System.nanoTime();
+        cli.interruptCommand();
+        while (cli.runningCommand()) {
+            Thread.sleep(20);
+        }
+        final double took = (System.nanoTime() - interrupted) / 1e9;
+        assertTrue(took < 2.5, "the prompt came back after " + took + " s");
+        assertTrue(err.toString(StandardCharsets.UTF_8).contains("(interrupted)"), err.toString(StandardCharsets.UTF_8));
+        assertTrue(out.toString(StandardCharsets.UTF_8).contains("ops in"), "loop's summary: " + out);
+
+        // Still at the prompt: it takes the next command.
+        typed.write("quit\n".getBytes(StandardCharsets.UTF_8));
+        typed.flush();
+        assertEquals(0, code.get(10, java.util.concurrent.TimeUnit.SECONDS));
+    }
 }

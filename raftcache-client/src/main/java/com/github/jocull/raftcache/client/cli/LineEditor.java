@@ -23,6 +23,7 @@ import java.nio.file.attribute.PosixFilePermissions;
 import java.util.List;
 import java.util.Locale;
 import java.util.Set;
+import java.util.function.BooleanSupplier;
 import java.util.function.Supplier;
 
 /**
@@ -46,27 +47,33 @@ final class LineEditor implements AutoCloseable {
     /**
      * A line editor on this process's terminal, with history in {@code history} (none if null),
      * or null if there's no usable terminal. {@code members} gives the members last seen, for
-     * completing ids and addresses; it must not block.
+     * completing ids and addresses; it must not block. {@code onCtrlC} runs on Ctrl-C between
+     * lines, while a command runs; if it returns false (nothing to stop), the process exits 130.
      */
-    static LineEditor open(Path history, Supplier<List<Member>> members) {
+    static LineEditor open(Path history, Supplier<List<Member>> members, BooleanSupplier onCtrlC) {
         try {
-            return create(history, members);
+            return create(history, members, onCtrlC);
         } catch (LinkageError | IOException | RuntimeException e) {
             return null;
         }
     }
 
-    private static LineEditor create(Path history, Supplier<List<Member>> members) throws IOException {
+    private static LineEditor create(Path history, Supplier<List<Member>> members, BooleanSupplier onCtrlC)
+            throws IOException {
         // "exec" drives the terminal with stty and needs no native library (so no JVM warnings).
         final Terminal terminal = TerminalBuilder.builder().system(true).provider("exec").dumb(false).build();
         if (Terminal.TYPE_DUMB.equals(terminal.getType()) || Terminal.TYPE_DUMB_COLOR.equals(terminal.getType())) {
             terminal.close();
             return null;
         }
-        // Ctrl-C between lines, while a command runs, must stop the CLI the way the JVM would:
-        // shutdown hooks (`loop`'s summary), then exit 130. JLine restores this handler after each
-        // line; left at its default, JLine restores the OS default, which kills the process outright.
-        terminal.handle(Terminal.Signal.INT, signal -> System.exit(130));
+        // Ctrl-C between lines, while a command runs, interrupts the command. JLine restores this
+        // handler after each line; left at its default, JLine restores the OS default, which kills
+        // the process outright (no shutdown hooks).
+        terminal.handle(Terminal.Signal.INT, signal -> {
+            if (!onCtrlC.getAsBoolean()) {
+                System.exit(130);
+            }
+        });
         final DefaultParser parser = new DefaultParser();
         parser.setEscapeChars(new char[0]); // Args.tokenize reads the line, backslashes and all
         final LineReaderBuilder b = LineReaderBuilder.builder()
@@ -85,7 +92,7 @@ final class LineEditor implements AutoCloseable {
             b.variable(LineReader.HISTORY_FILE, history);
         }
         final LineReader reader = b.build();
-        // Ctrl-C while typing is a key, not a signal (see read): it drops the line.
+        // Ctrl-C while typing is a key, not a signal (see read): it ends the prompt.
         reader.getWidgets().put(INTERRUPT, () -> {
             throw new UserInterruptException(reader.getBuffer().toString());
         });
@@ -111,16 +118,11 @@ final class LineEditor implements AutoCloseable {
         }
     }
 
-    /**
-     * The next line, or null at end of input (Ctrl-D on an empty line). Ctrl-C drops the line
-     * being typed and returns an empty one, as a shell does.
-     */
+    /** The next line, or null to end the prompt: Ctrl-D on an empty line, or Ctrl-C. */
     String readLine(String prompt) {
         try {
             return read(prompt);
-        } catch (UserInterruptException e) {
-            return "";
-        } catch (EndOfFileException e) {
+        } catch (UserInterruptException | EndOfFileException e) {
             return null;
         }
     }
@@ -128,9 +130,8 @@ final class LineEditor implements AutoCloseable {
     /**
      * Reads a line with the terminal's signal keys off, so Ctrl-C reaches the editor as a key.
      * As a signal it raced the editor: arriving while JLine was talking to the terminal, it could
-     * make the input read as ended, and the prompt exited as if Ctrl-D had been pressed. Between
-     * lines, while a command runs, the signal keys are back on: Ctrl-C stops the CLI, and `loop`
-     * prints its summary.
+     * make the input read as ended at the wrong moment. Between lines, while a command runs, the
+     * signal keys are back on: Ctrl-C is a SIGINT, which interrupts the command.
      */
     private String read(String prompt) {
         final Attributes before = terminal.getAttributes();

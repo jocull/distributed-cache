@@ -41,6 +41,16 @@ public final class RaftCacheCli {
     static final int UNAVAILABLE = 3;
     static final int OUTCOME_UNKNOWN = 4;
     static final int REFUSED = 5;
+    /** Ctrl-C: a one-shot command stopped by SIGINT, or a command interrupted at the prompt. */
+    static final int INTERRUPTED = 130;
+    /** How long an interrupted command at the prompt gets to finish before the prompt comes back. */
+    private static final Duration INTERRUPT_GRACE = Duration.ofSeconds(1);
+
+    /**
+     * Threads whose output is dropped: a command abandoned at the prompt (stuck in a call when
+     * Ctrl-C came) must not print over what's typed next. Only {@link #main}'s streams look.
+     */
+    private static final java.util.Set<Thread> SILENCED = java.util.concurrent.ConcurrentHashMap.newKeySet();
 
     /**
      * Kept so their levels stick: gRPC and Netty log transport noise the CLI reports itself, and
@@ -89,6 +99,11 @@ public final class RaftCacheCli {
     private volatile List<Member> members = List.of();
     private volatile long membersAtNanos;
     private final java.util.concurrent.atomic.AtomicBoolean refreshingMembers = new java.util.concurrent.atomic.AtomicBoolean();
+    /** The command running at the prompt, if any: Ctrl-C interrupts it. */
+    private volatile Thread command;
+    private volatile boolean cancelled;
+    /** What to do if the running command is abandoned: `loop` prints its summary. */
+    private volatile Runnable onAbandon;
     final AtomicInteger redirects = new AtomicInteger();
     final AtomicInteger backoffs = new AtomicInteger();
 
@@ -110,7 +125,10 @@ public final class RaftCacheCli {
         final boolean console = System.console() != null && isTerminal();
         final boolean ttyIn = flag(env, "RAFTCACHE_CLI_TTY_IN", console);
         final boolean ttyOut = flag(env, "RAFTCACHE_CLI_TTY_OUT", console);
-        final int code = new RaftCacheCli(env, System.in, System.out, System.err, ttyIn, ttyOut, true).run(args);
+        final PrintStream out = gated(System.out, "stdout");
+        final PrintStream err = gated(System.err, "stderr");
+        final int code = new RaftCacheCli(env, System.in, out, err, ttyIn, ttyOut, true).run(args);
+        out.flush();
         System.out.flush();
         System.exit(code);
     }
@@ -122,6 +140,37 @@ public final class RaftCacheCli {
     public static int run(String[] args, Map<String, String> env, InputStream in, PrintStream out, PrintStream err,
                           boolean ttyIn, boolean ttyOut) {
         return new RaftCacheCli(env, in, out, err, ttyIn, ttyOut, false).run(args);
+    }
+
+    /** {@code to}, except that threads in {@link #SILENCED} print nothing; in {@code to}'s encoding. */
+    private static PrintStream gated(PrintStream to, String stream) {
+        final String encoding = System.getProperty(stream + ".encoding", System.getProperty("sun." + stream + ".encoding"));
+        java.nio.charset.Charset charset;
+        try {
+            charset = encoding == null ? java.nio.charset.Charset.defaultCharset() : java.nio.charset.Charset.forName(encoding);
+        } catch (IllegalArgumentException e) {
+            charset = java.nio.charset.Charset.defaultCharset();
+        }
+        return new PrintStream(new java.io.OutputStream() {
+            @Override
+            public void write(int b) {
+                if (!SILENCED.contains(Thread.currentThread())) {
+                    to.write(b);
+                }
+            }
+
+            @Override
+            public void write(byte[] b, int off, int len) {
+                if (!SILENCED.contains(Thread.currentThread())) {
+                    to.write(b, off, len);
+                }
+            }
+
+            @Override
+            public void flush() {
+                to.flush();
+            }
+        }, true, charset);
     }
 
     /** On JDK 22+, {@code System.console()} exists even when redirected; {@code isTerminal()} tells. */
@@ -363,7 +412,7 @@ public final class RaftCacheCli {
             failure(e);
         }
         if (installHooks) {
-            editor = LineEditor.open(historyFile(), this::knownMembers);
+            editor = LineEditor.open(historyFile(), this::knownMembers, this::interruptCommand);
         }
         try {
             while (true) {
@@ -392,7 +441,7 @@ public final class RaftCacheCli {
                     Commands.help(this, words.size() > 1 ? words.get(1) : null, false);
                     continue;
                 }
-                execute(words, null);
+                runAtPrompt(words);
             }
         } catch (IOException e) {
             throw new UncheckedIOException(e);
@@ -401,6 +450,108 @@ public final class RaftCacheCli {
                 editor.close();
                 editor = null;
             }
+        }
+    }
+
+    /**
+     * Runs a command typed at the prompt on a thread of its own, so Ctrl-C can stop it and bring
+     * the prompt back ({@link #interruptCommand}). An interrupted command gets a moment to wind up
+     * (`loop` prints its summary); one still stuck in a call after that is left to finish unseen.
+     */
+    int runAtPrompt(List<String> words) {
+        cancelled = false;
+        onAbandon = null;
+        final java.util.concurrent.CompletableFuture<Integer> done = new java.util.concurrent.CompletableFuture<>();
+        final Thread t = new Thread(() -> {
+            try {
+                done.complete(execute(words, null));
+            } catch (Throwable e) {
+                done.completeExceptionally(e);
+            }
+        }, "raftcache-cli-command");
+        t.setDaemon(true);
+        command = t;
+        t.start();
+        try {
+            Integer code = null;
+            while (code == null && !cancelled) {
+                try {
+                    code = done.get(50, java.util.concurrent.TimeUnit.MILLISECONDS);
+                } catch (java.util.concurrent.TimeoutException e) {
+                    // still running
+                }
+            }
+            if (!cancelled) {
+                return code;
+            }
+            if (code == null) {
+                try {
+                    done.get(INTERRUPT_GRACE.toMillis(), java.util.concurrent.TimeUnit.MILLISECONDS);
+                } catch (java.util.concurrent.TimeoutException e) {
+                    SILENCED.add(t);
+                    final Runnable last = onAbandon;
+                    if (last != null) {
+                        last.run();
+                    }
+                }
+            }
+            err.println("(interrupted)");
+            return INTERRUPTED;
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            return INTERRUPTED;
+        } catch (java.util.concurrent.ExecutionException e) {
+            if (e.getCause() instanceof RuntimeException r) {
+                throw r;
+            }
+            throw new IllegalStateException(e.getCause());
+        } finally {
+            command = null;
+        }
+    }
+
+    /**
+     * Ctrl-C while the prompt runs a command (the terminal's SIGINT): stops the command. Returns
+     * false if none is running, and the CLI then exits, as it would without a prompt.
+     */
+    boolean interruptCommand() {
+        final Thread t = command;
+        if (t == null) {
+            return false;
+        }
+        cancelled = true;
+        t.interrupt();
+        return true;
+    }
+
+    /** Whether the prompt is running a command now. */
+    boolean runningCommand() {
+        return command != null;
+    }
+
+    /** True once Ctrl-C has interrupted the running command; commands that wait check it. */
+    boolean cancelled() {
+        return cancelled;
+    }
+
+    /** What to do if the running command doesn't stop in time after Ctrl-C. */
+    void onAbandon(Runnable r) {
+        onAbandon = r;
+    }
+
+    /** Waits {@code d}, or throws {@link Interrupted} if Ctrl-C interrupts the command first. */
+    void pause(Duration d) {
+        if (cancelled || !sleep(d) || cancelled) {
+            throw new Interrupted();
+        }
+    }
+
+    /** Thrown out of a command that Ctrl-C interrupted at the prompt. */
+    static final class Interrupted extends RuntimeException {
+        private static final long serialVersionUID = 1L;
+
+        Interrupted() {
+            super("interrupted", null, false, false);
         }
     }
 
@@ -463,6 +614,8 @@ public final class RaftCacheCli {
         } catch (UncheckedIOException e) {
             error(name, "usage", e.getCause().getMessage());
             return USAGE;
+        } catch (Interrupted e) {
+            return INTERRUPTED;
         }
     }
 
