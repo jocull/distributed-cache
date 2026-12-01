@@ -12,7 +12,7 @@ into the cluster and verifies 100% convergence over all three live slots; any ba
 funnels through one dump + `AssertionError` so `target/chaos-dump-<scenario>.txt` always
 lands — the forensics path was exercised on a deliberately-failing local run and cleaned
 up, full suite 509 tests / 0 failed / 1 skip, wall 04:24), **stage 3 LANDED 2026-11-30**
-(commits `b044a33` → `6f6db4d` → `7e38f56`: the seal family — **S3** seals a non-leader at
+(commits `d4a7c74` → `8df0174` → `83fdf0b`: the seal family — **S3** seals a non-leader at
 0.60/0.70 (quorum intact ⇒ commit continues; the sealed node falls behind and catches up on
 restore); **S4** seals the leader (old leader a quorum-less LEADER zombie at the old term, a
 new leader commits through the whole window — pinned by an in-window canary write — and steps
@@ -23,7 +23,7 @@ and are counted (abandons expected, reported, never a bar), cluster re-live on r
 the S1-style durability pass over the window boundary (the verifier's sound per-key
 invariant); at-most-one-leader-per-term
 holds after every restore — full suite **512 tests / 0 failed / 1 skip** (the skip is
-pre-existing), wall 05:58), **stage 4 LANDED 2026-11-30** (the commit adding
+pre-existing), wall 05:58), **stage 4 LANDED 2026-11-30** (commit `d258afd` adds
 `StressScenarioS6Test` + the fixes below: **S6** churn soak — R = 3 kill/restart rounds
 on the seeded phase-fraction schedule, each round ending exactly one leader / ≤ 1 leader
 per term with zero impossible values, and the post-soak sound per-key invariant green on
@@ -66,9 +66,13 @@ in-memory; the durable-store work is user-deferred).
 **What is live today (stages 1–4):** scenarios **S0–S6** — the *healthy cluster* baseline (S0),
 the kill family (S1 leader, S2 non-leader), the seal family (S3 non-leader, S4 leader,
 S5 quorum lost), and the S6 churn soak (§6). S0 in words: a 30 s mixed load, then verify.
-The hard bars (§5) all fail the test if violated:
+The hard bars (§5) — each fails its test on a violation (bar 1 spells out where the gating
+differs by scenario):
 
-1. **zero abandoned writes** (the soundness premise of the per-key invariant);
+1. **abandoned writes** — zero on S0–S4 (the soundness premise of the per-key invariant);
+   expected inside S5's sealed window (a minority must fail verbs); reported, not gated, on
+   S6 (a write racing a kill may exhaust its retry budget); the per-key invariant (§5 bar 3)
+   is gated per-key on the key having no abandoned op;
 2. **zero impossible values** — every readback/GET only ever returned a value this run put;
 3. **at-most-one-leader-per-term** — the split-brain net;
 4. **convergence** — every node applied to the leader's applied index;
@@ -96,31 +100,41 @@ constructor's own validation surfaces on the bad values), and `DriverOptionsTest
 flag grammar (red before, green after).
 
 **S1–S6** (leader kill, non-leader kill under burst, seals incl. the split-brain headline,
-quorum-loss, churn soak) are specced in §6 and land in stages 2–4. **S7** (slow leader) is
-deferred by the user.
+quorum-loss, churn soak) are specced in §6 and **landed in stages 2–4** — all seven scenario
+tests (S0–S6) run in the default suite. **S7** (slow leader) is deferred by the user.
 
 **How to run it today** (Java 17+, dependencies already in the local repo):
 
 ```
+mvn -o -B test -Dtest='com.github.jocull.raftcache.lib.cache.StressScenarioS*'
+    # the whole harness, S0–S6 — scenario clocks ~4:00 (S0–S5 ~30 s each, S6 60 s soak),
+    # plus per-scenario bring-up, quiesce and verification
+
 mvn -o -B test -Dtest=com.github.jocull.raftcache.lib.cache.StressScenarioS0Test
     # S0 alone — wall ~45 s (31 s is the test: 30 s workload + bring-up/quiesce/verification)
 
 mvn -o -B test
-    # full suite — ~3 min 25 s. This is the gate for any landing; S0 runs inside it.
+    # full suite — 513 tests / 0 failed / 1 skip (pre-existing), wall ~7:00 (6:57 in the
+    # last green run). This is the gate for any landing; S0–S6 run inside it.
 ```
 
-**Knobs today:** none — the S0 test runs on `DriverOptions.defaults()` (30 s duration,
-300 ops/s steady, mix 6:2:1:1, 4096 keys, 4 writer threads, 3 write attempts, no burst,
-2 s per-request timeout). The future knobs already have their grammar in
-`DriverOptions.fromFlags` (`--duration` required, `--rate`, `--mix put:get:delete:expire`,
-`--seed`, `--keyspace`, `--threads`, `--attempts`, `--burst <percent>`, `--timeout`) — the one
-parser shared with the upcoming `ClientMain bench`; suite-side switches such as `-Dstress.repeat`
-for S6's churn round count land with stages 2–4 (R = 3, or R = 1 on slower runners).
+**Knobs today:** the scenarios run on fixed `DriverOptions` profiles — S0/S1/S3/S4/S5 on
+`defaults()` (30 s duration, 300 ops/s steady, mix 6:2:1:1, 4096 keys, 4 writer threads,
+3 write attempts, no burst, 2 s per-request timeout), S2 on the same profile plus
+`--burst 10` (final 10% of the run at 2× rate), and S6 on the soak profile —
+`--duration 60s --burst 10`, so its last churn kill lands under the elevated rate.
+One suite-side switch is live: `-Dstress.repeat` sets S6's churn round count R
+(default 3; R = 1 is the runner-pressure escape valve, §7). The full flag grammar already
+exists in `DriverOptions.fromFlags` (`--duration` required, `--rate`,
+`--mix put:get:delete:expire`, `--seed`, `--keyspace`, `--threads`, `--attempts`,
+`--burst <percent>`, `--timeout`) — the one parser shared with the upcoming
+`ClientMain bench` (D-track).
 
 **When it fails:** the assertion names the bar and shows samples, and the harness writes
-`target/chaos-dump-<scenario>.txt` (today: `chaos-dump-S0.txt`) with the per-node
-term/index/role tail, the violating key's full ledger tail, the op histogram by outcome, and the
-node-view diff. A flake that cannot be read in 30 seconds is a harness bug, not a flake.
+`target/chaos-dump-<scenario>.txt` (one per scenario — `chaos-dump-S0.txt` through
+`chaos-dump-S6.txt`) with the per-node term/index/role tail, the violating key's full
+ledger tail, the op histogram by outcome, and the node-view diff. A flake that cannot be
+read in 30 seconds is a harness bug, not a flake.
 
 **What it does not do:** no throughput benchmarking (modest load on purpose — this is
 correctness-under-chaos), no SLO gating, no disk-durability claims, and no free-running random
@@ -314,10 +328,10 @@ winner at scenario start. Pass = all applicable §5 assertions + SLO within budg
 
 | Stage | Deliverable | Acceptance bar |
 |---|---|---|
-| 1 | `StressCluster` (generalized kit), `WorkloadDriver`, `DurabilityLedger` + verifier; **S0** | S0 green: 30 s mixed workload, all ops resolved, 100% byte-exact fold check, convergence; suite wall increase ≤ 1 min |
-| 2 | `ChaosDirector` wired to `hardStop`/`restart`; **S1 + S2** | leader-kill + non-leader-kill-under-burst pass all §5 assertions within SLOs; dump file produced on a deliberately-failing local run (forensics path exercised) |
-| 3 | seal family **S3 / S4 / S5** | all three green, incl. S4 no-torn-value and S5 zero-spurious-ACK; at-most-one-leader-per-term holds after every restore |
-| 4 | **S6** churn soak (`-Dstress.repeat`), SLO report printout, final suite hygiene | S6 green at R = 3 (R = 1 allowed under runner pressure); total harness ≤ 3–4 min; full suite green |
+| 1 ✅ LANDED | `StressCluster` (generalized kit), `WorkloadDriver`, `DurabilityLedger` + verifier; **S0** | S0 green: 30 s mixed workload, all ops resolved, 100% byte-exact fold check, convergence; suite wall increase ≤ 1 min |
+| 2 ✅ LANDED | `ChaosDirector` wired to `hardStop`/`restart`; **S1 + S2** | leader-kill + non-leader-kill-under-burst pass all §5 assertions within SLOs; dump file produced on a deliberately-failing local run (forensics path exercised) |
+| 3 ✅ LANDED | seal family **S3 / S4 / S5** | all three green, incl. S4 no-torn-value and S5 zero-spurious-ACK; at-most-one-leader-per-term holds after every restore |
+| 4 ✅ LANDED | **S6** churn soak (`-Dstress.repeat`), SLO report printout, final suite hygiene | S6 green at R = 3 (R = 1 allowed under runner pressure); total harness ≤ 3–4 min; full suite green |
 | 5 | *(deferred, 2026-11-29)* S7 slow-leader over sockets (needs the deferred main-scope knob) | S7 green; existing flaky tests unchanged |
 | H1 | *(horizon)* unclean death of 1 of 3 + rejoin from the live quorum, over the OS-process boundary | re-replication (log/snapshot) rebuilds the victim; fold survives. Needs D-track (real processes) — **not** the durable store |
 | H2 | *(horizon)* total-loss recovery (all nodes dead → restart) | disk durability — blocked on Follow-up #2 |
