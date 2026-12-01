@@ -29,6 +29,10 @@ final class Router {
     private final List<String> seeds;
     private final AtomicReference<String> leader = new AtomicReference<>();
     private volatile List<Member> members = List.of();
+    private volatile Topology topology;
+    private volatile long topologyAtNanos;
+    /** How many addresses answered the latest round. */
+    private volatile int lastAnswered = -1;
     private CompletableFuture<Void> discovery; // guarded by this
 
     Router(ClientCore core, List<String> seeds) {
@@ -45,6 +49,16 @@ final class Router {
         return members;
     }
 
+    /** The answer the latest round believed, or null if no round has had an answer yet. */
+    Topology topology() {
+        return topology;
+    }
+
+    /** When {@link #topology()} was last set ({@link System#nanoTime()}). */
+    long topologyAtNanos() {
+        return topologyAtNanos;
+    }
+
     /** A NOT_LEADER answer named the leader. */
     void redirect(String leaderId, String address) {
         leader.set(address);
@@ -54,8 +68,10 @@ final class Router {
     }
 
     /** {@code target} failed in a way that says it may not lead: forget it, unless the guess moved on already. */
-    void lost(String target) {
-        leader.compareAndSet(target, null);
+    void lost(String target, String reason) {
+        if (leader.compareAndSet(target, null)) {
+            core.emit(new ClientEvent.LeaderLost(target, reason));
+        }
     }
 
     /** One rediscovery at a time; callers waiting for a leader share it. */
@@ -106,11 +122,13 @@ final class Router {
         final CompletableFuture<Void> done = new CompletableFuture<>();
         private final List<TopologyResponse> answers = new ArrayList<>();
         private final boolean takeLeader;
+        private final int asked;
         private int pending;
         private boolean stragglerTimerSet;
 
         Round(int pending, boolean takeLeader) {
             this.pending = pending;
+            this.asked = pending;
             this.takeLeader = takeLeader;
         }
 
@@ -140,13 +158,19 @@ final class Router {
                     return;
                 }
                 copy = new ArrayList<>(answers);
-                choose(copy, takeLeader);
+                choose(copy, takeLeader, asked);
                 done.complete(null);
             }
         }
     }
 
-    private void choose(List<TopologyResponse> answers, boolean takeLeader) {
+    /** How many addresses answered the latest round of topology queries; -1 before the first. */
+    int lastAnswered() {
+        return lastAnswered;
+    }
+
+    private void choose(List<TopologyResponse> answers, boolean takeLeader, int asked) {
+        lastAnswered = answers.size();
         TopologyResponse best = null;
         TopologyResponse freshest = null;
         for (TopologyResponse r : answers) {
@@ -159,6 +183,7 @@ final class Router {
         }
         final TopologyResponse source = best != null ? best : freshest;
         if (source == null) {
+            core.emit(new ClientEvent.Discovered("", "", "", 0, 0, answers.size(), asked, !takeLeader));
             return;
         }
         final List<Member> learned = new ArrayList<>();
@@ -168,6 +193,12 @@ final class Router {
             }
         }
         members = List.copyOf(learned);
+        topology = new Topology(source.getClusterId(), best != null ? best.getLeaderId() : "", source.getTerm(),
+                learned);
+        topologyAtNanos = System.nanoTime();
+        core.emit(new ClientEvent.Discovered(source.getClusterId(), best != null ? best.getLeaderId() : "",
+                best != null ? leaderAddress(best).orElse("") : "", source.getTerm(), learned.size(), answers.size(),
+                asked, !takeLeader));
         if (best != null) {
             final String address = leaderAddress(best).orElseThrow();
             if (takeLeader) {

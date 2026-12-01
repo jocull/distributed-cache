@@ -11,7 +11,9 @@ Each runbook names the game-day step that rehearses it. Every testing tool, with
 
 ## Looking at the cluster
 
-Run these from any node (inside a container, the node's own certificate is used), or from a host with an admin certificate (`--cert`, `--key`, `--ca`, `--node HOST:7001`).
+[`raftcache-cli`](CLI.md) asks the whole cluster at once and works from any host with an admin certificate: `raftcache-cli status` (every member's role, indexes and lag in one table), `status --digest` (do the replicas agree?), `check --wait 60s` (exit 0 once there is one agreed leader and every voter is caught up), `members`, and `loop` (watch a client ride through a failure). Every maintenance step below has a `raftcache-cli` form too: `remove`, `transfer-leadership`, `leave --node`, `snapshot`, `set-limits`.
+
+The server's own admin commands run on a node (inside a container, the node's own certificate is used), or from a host with an admin certificate (`--cert`, `--key`, `--ca`, `--node HOST:7001`); they ask one node at a time.
 
 | Question | Command or signal |
 |---|---|

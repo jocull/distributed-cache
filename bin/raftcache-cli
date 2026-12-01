@@ -1,0 +1,18 @@
+#!/bin/sh
+# raftcache-cli, the reference client (docs/CLI.md), from the jar the raftcache-client module
+# builds: mvn -q package -DskipTests -pl raftcache-client -am
+jar="$(cd "$(dirname "$0")/.." && pwd)/raftcache-client/target/raftcache-cli.jar"
+if [ ! -f "$jar" ]; then
+  echo "raftcache-cli isn't built: mvn -q package -DskipTests -pl raftcache-client -am" >&2
+  exit 2
+fi
+# Java can't tell whether stdin and stdout are terminals separately; the shell can.
+if [ -t 0 ]; then RAFTCACHE_CLI_TTY_IN=1; else RAFTCACHE_CLI_TTY_IN=0; fi
+if [ -t 1 ]; then RAFTCACHE_CLI_TTY_OUT=1; else RAFTCACHE_CLI_TTY_OUT=0; fi
+export RAFTCACHE_CLI_TTY_IN RAFTCACHE_CLI_TTY_OUT
+# Netty and Guava use sun.misc.Unsafe; JDK 23 and later warn about it unless allowed.
+unsafe=
+if java --sun-misc-unsafe-memory-access=allow -version >/dev/null 2>&1; then
+  unsafe=--sun-misc-unsafe-memory-access=allow
+fi
+exec java $unsafe ${JAVA_OPTS} -jar "$jar" "$@"

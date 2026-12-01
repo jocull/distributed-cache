@@ -24,6 +24,8 @@ The words MUST, MUST NOT, SHOULD and MAY are used as in RFC 2119.
 | topology refresh | 30 s | How often a client re-reads the member list while all is well. |
 | TLS | off | Server verification against a trusted CA; optionally a client certificate when the cluster requires mutual TLS. |
 
+A client MAY also let the user map the addresses members advertise to ones it can reach (port forwarding, container networks); a mapped address is used only for dialing, and members stay identified by id. The Java client's `addressMapper` does this, and its `listener` reports discovery, attempts, redirects and backoffs for tracing.
+
 Clients MAY name these differently but MUST offer the attempt and request timeouts and TLS. A client SHOULD accept values from 16 MiB down for the largest message, since a value may be up to 8 MiB (`maxProposalBytes`).
 
 ## 3. Discovery

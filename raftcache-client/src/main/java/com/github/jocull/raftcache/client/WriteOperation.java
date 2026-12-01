@@ -84,6 +84,7 @@ abstract class WriteOperation<R, T> extends Operation<R, T> {
     void sessionExpired() {
         final SessionPool.Session s = session.getAndSet(null);
         if (s != null) {
+            core.emit(new ClientEvent.SessionDropped(s.id, "the cluster expired it"));
             core.sessions().discard(s);
         }
         if (maybeApplied) {
@@ -98,6 +99,7 @@ abstract class WriteOperation<R, T> extends Operation<R, T> {
     void unknownOutcome(String why) {
         final SessionPool.Session s = session.getAndSet(null);
         if (s != null) {
+            core.emit(new ClientEvent.SessionDropped(s.id, why));
             core.sessions().discard(s);
         }
         fail(RaftCacheException.Kind.OUTCOME_UNKNOWN, why);

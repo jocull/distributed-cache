@@ -23,7 +23,16 @@ docker compose -f docker/compose.yaml up -d           # n1 bootstraps, n2 and n3
 docker compose -f docker/compose.yaml exec n1 raftcache members    # three voters and a leader_id once it's up
 ```
 
-**3. Use the client from inside the cluster's network.** (Planned: `raftcache-cli`, a `redis-cli`-style command-line client that also works from the host; see [CLI.md](CLI.md).) The nodes advertise themselves as `n1:7001`, `n2:7001` and `n3:7001`, and a client follows those addresses to find the leader (topology and redirects, [CLIENT.md](CLIENT.md) §3). The host can't resolve those names, so a client on the host fails with `UnknownHostException: n2` even when it's given `localhost:17001`. Run it in a container on the compose network, `docker_default`, instead. An interactive Java shell with the client on its classpath:
+**3. Use it with [`raftcache-cli`](CLI.md)**, the `redis-cli`-style client (the build in step 1 made `raftcache-client/target/raftcache-cli.jar`). The nodes advertise themselves as `n1:7001`, `n2:7001` and `n3:7001`, and a client follows those addresses to find the leader (topology and redirects, [CLIENT.md](CLIENT.md) §3). The host can't resolve those names, so `docker/cli.env` maps them to the published ports and names the dev certificates:
+
+```sh
+set -a; . docker/cli.env; set +a
+bin/raftcache-cli                                    # a prompt: put greeting hello, get greeting, status, help
+bin/raftcache-cli check --wait 60s                   # or one command at a time
+bin/raftcache-cli loop                               # one line per write and read; leave it running for step 5
+```
+
+Without the address map, a client on the host fails with `UnknownHostException: n2` even when it's given `localhost:17001`. Your own application has the same choice: the Java client's `addressMapper` does what `--address-map` does, or run the application in a container on the compose network, `docker_default`, where the names resolve. For example, an interactive Java shell with the client on its classpath:
 
 ```sh
 docker run --rm -it --network docker_default \
@@ -40,7 +49,7 @@ cache.get("greeting");               // Optional[Entry[5 bytes, metadata={}, ver
 cache.close();
 ```
 
-`raftcache-bench/target/lib` holds the client and its dependencies (the build in step 1 puts them there). Mount them anywhere but `/lib`, which would hide the container's own system libraries. Your own application works the same way: run it in a container on `docker_default` with the seeds above and `ca.pem`.
+`raftcache-bench/target/lib` holds the client and its dependencies (the build in step 1 puts them there). Mount them anywhere but `/lib`, which would hide the container's own system libraries.
 
 **4. Put load on it** with the load generator from the tools image ([TESTING.md](TESTING.md#the-load-generator) has its options):
 
@@ -50,7 +59,7 @@ docker run --rm --network docker_default -v "$PWD/docker/certs:/certs:ro" raftca
   load --seeds n1:7001,n2:7001,n3:7001 --tls /certs/ca.pem --rate 2000 --duration 60 --verify
 ```
 
-**5. Break it while the client or the load runs**, and watch it recover:
+**5. Break it while `loop` or the load runs**, and watch it recover (`bin/raftcache-cli -r -1 -i 1 status` in another terminal shows the cluster every second):
 
 ```sh
 docker compose -f docker/compose.yaml exec n1 pkill -9 java        # crash a node: Docker restarts it and it rejoins as a new incarnation

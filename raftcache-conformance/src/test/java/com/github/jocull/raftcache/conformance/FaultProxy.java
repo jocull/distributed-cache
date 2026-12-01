@@ -47,6 +47,8 @@ final class FaultProxy implements AutoCloseable {
     static final Metadata.Key<ErrorDetail> ERROR_DETAIL =
             Metadata.Key.of("raftcache-error-bin", ProtoUtils.metadataMarshaller(ErrorDetail.getDefaultInstance()));
     private static final String CACHE = "raftcache.client.v1.Cache/";
+    /** Admin calls are recorded and matched as {@code Admin/Status}, {@code Admin/Remove} and so on. */
+    private static final String ADMIN = "raftcache.admin.v1.Admin/";
     private static final MethodDescriptor.Marshaller<byte[]> BYTES = new MethodDescriptor.Marshaller<>() {
         @Override
         public InputStream stream(byte[] value) {
@@ -197,6 +199,9 @@ final class FaultProxy implements AutoCloseable {
         final String full = method.getFullMethodName();
         if (full.startsWith(CACHE)) {
             final Call call = record(full.substring(CACHE.length()), request);
+            action = match(call);
+        } else if (full.startsWith(ADMIN)) {
+            final Call call = record("Admin/" + full.substring(ADMIN.length()), request);
             action = match(call);
         } else {
             action = null;

@@ -18,6 +18,7 @@ import java.util.Objects;
 import java.util.Optional;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionException;
+import java.util.function.UnaryOperator;
 
 /**
  * The RaftCache client: linearizable reads, and writes that apply at most once however often
@@ -130,6 +131,22 @@ public final class RaftCacheClient implements AutoCloseable {
         return core.router().members();
     }
 
+    /**
+     * The cluster's topology, freshly asked of every known address (docs/CLIENT.md §3): its id,
+     * term, leader and members. Retries within the request timeout until some member answers.
+     */
+    public Topology topology() {
+        return admin().topology();
+    }
+
+    /**
+     * The admin API over this client's connections and settings. Calls other than
+     * {@link RaftCacheAdmin#topology()} need a client certificate ({@link Builder#tls(Path, Path, Path)}).
+     */
+    public RaftCacheAdmin admin() {
+        return new RaftCacheAdmin(core);
+    }
+
     /** Sessions this client holds (for monitoring). */
     public int sessions() {
         return core.sessions().size();
@@ -175,6 +192,8 @@ public final class RaftCacheClient implements AutoCloseable {
         private Duration sessionIdleTimeout = Duration.ofSeconds(30);
         private int maxMessageBytes = 16 * 1024 * 1024 + 1024;
         private SslContext tls;
+        private UnaryOperator<String> addressMapper = UnaryOperator.identity();
+        private ClientListener listener;
 
         private Builder() {
         }
@@ -247,6 +266,24 @@ public final class RaftCacheClient implements AutoCloseable {
             return this;
         }
 
+        /**
+         * Translates every address before the client dials it: seeds, topology answers and
+         * redirects. For port forwarding and container networks, where the addresses members
+         * advertise aren't reachable as they are. Members are still identified by id; a mapped
+         * address is used only for dialing, so with TLS it must still match the node's
+         * certificate. Default: unchanged.
+         */
+        public Builder addressMapper(UnaryOperator<String> mapper) {
+            addressMapper = Objects.requireNonNull(mapper);
+            return this;
+        }
+
+        /** Observes discovery, attempts, redirects, backoffs and sessions. Default: none. */
+        public Builder listener(ClientListener l) {
+            listener = Objects.requireNonNull(l);
+            return this;
+        }
+
         /** TLS, verifying servers against these CA certificates (PEM). */
         public Builder tls(Path trustedCertificates) {
             tls = build(GrpcSslContexts.forClient().trustManager(trustedCertificates.toFile()));
@@ -290,7 +327,7 @@ public final class RaftCacheClient implements AutoCloseable {
             }
             final ClientCore core = new ClientCore(seeds, attemptTimeout.toNanos(), requestTimeout.toNanos(),
                     new Backoff(backoffBase.toNanos(), backoffCap.toNanos()), maxSessions,
-                    sessionIdleTimeout.toNanos(), tls, maxMessageBytes);
+                    sessionIdleTimeout.toNanos(), tls, maxMessageBytes, addressMapper, listener);
             core.scheduleRefresh(topologyRefresh.toNanos());
             return new RaftCacheClient(core);
         }

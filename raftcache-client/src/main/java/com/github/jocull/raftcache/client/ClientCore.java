@@ -2,6 +2,7 @@ package com.github.jocull.raftcache.client;
 
 import com.github.jocull.raftcache.proto.client.v1.CacheGrpc;
 import com.github.jocull.raftcache.proto.client.v1.ErrorDetail;
+import io.grpc.Channel;
 import io.grpc.ManagedChannel;
 import io.grpc.Metadata;
 import io.grpc.netty.NettyChannelBuilder;
@@ -21,6 +22,7 @@ import java.util.concurrent.ScheduledThreadPoolExecutor;
 import java.util.concurrent.ThreadFactory;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.function.UnaryOperator;
 
 /** What the operations share: settings, channels, the router, the session pool, timers. */
 final class ClientCore {
@@ -32,6 +34,8 @@ final class ClientCore {
     private final Backoff backoff;
     private final SslContext tls;
     private final int maxMessageBytes;
+    private final UnaryOperator<String> addressMapper;
+    private final ClientListener listener;
     private final Router router;
     private final SessionPool sessions;
     private final Map<String, ManagedChannel> channels = new ConcurrentHashMap<>();
@@ -41,18 +45,24 @@ final class ClientCore {
     private volatile boolean closed;
 
     ClientCore(List<String> seeds, long attemptTimeoutNanos, long requestTimeoutNanos, Backoff backoff, int maxSessions,
-               long sessionIdleNanos, SslContext tls, int maxMessageBytes) {
+               long sessionIdleNanos, SslContext tls, int maxMessageBytes, UnaryOperator<String> addressMapper,
+               ClientListener listener) {
         this.attemptTimeoutNanos = attemptTimeoutNanos;
         this.requestTimeoutNanos = requestTimeoutNanos;
         this.backoff = backoff;
         this.tls = tls;
         this.maxMessageBytes = maxMessageBytes;
+        this.addressMapper = addressMapper;
+        this.listener = listener;
         this.timers = new ScheduledThreadPoolExecutor(1, daemon("raftcache-client-timer"));
         this.timers.setRemoveOnCancelPolicy(true);
         this.executor = Executors.newCachedThreadPool(daemon("raftcache-client"));
         this.router = new Router(this, seeds);
         this.sessions = new SessionPool(maxSessions, requestTimeoutNanos, sessionIdleNanos, System::nanoTime,
-                deadline -> new Operations.RegisterSession(this, deadline).start());
+                deadline -> new Operations.RegisterSession(this, deadline).start().thenApply(id -> {
+                    emit(new ClientEvent.SessionOpened(id));
+                    return id;
+                }));
     }
 
     private static ThreadFactory daemon(String prefix) {
@@ -89,14 +99,31 @@ final class ClientCore {
     }
 
     CacheGrpc.CacheFutureStub stub(String address) {
+        return CacheGrpc.newFutureStub(channel(address));
+    }
+
+    /** The channel to {@code address} (as advertised; the address mapper decides what is dialed). */
+    Channel channel(String address) {
         if (closed) {
             throw new RaftCacheException(RaftCacheException.Kind.CLOSED, "the client is closed", null);
         }
-        return CacheGrpc.newFutureStub(channels.computeIfAbsent(address, this::open));
+        return channels.computeIfAbsent(address, this::open);
+    }
+
+    /** Tells the listener, if any; a listener's failure never reaches the client. */
+    void emit(ClientEvent event) {
+        if (listener != null) {
+            try {
+                listener.onEvent(event);
+            } catch (RuntimeException ignored) {
+                // a listener only observes
+            }
+        }
     }
 
     private ManagedChannel open(String address) {
-        final NettyChannelBuilder b = NettyChannelBuilder.forTarget(address)
+        final String dialed = addressMapper.apply(address);
+        final NettyChannelBuilder b = NettyChannelBuilder.forTarget(dialed == null || dialed.isBlank() ? address : dialed)
                 .executor(executor)
                 .maxInboundMessageSize(maxMessageBytes);
         if (tls == null) {

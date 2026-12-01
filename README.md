@@ -58,7 +58,7 @@ The plan to finish the project, with an evaluation of the original code, lives i
 | `raftcache-cache` | The cache state machine every replica applies: versioned values with metadata, compare-and-set, TTL on a replicated clock that wall-clock jumps can't move, memory-bounded eviction, limits set through the log, client sessions for exactly-once retries, snapshots |
 | `raftcache-proto` | The wire protocols as versioned protobuf schemas (peer, client, admin, and the conformance driver), with golden byte vectors; rules in [docs/PROTOCOL.md](docs/PROTOCOL.md) |
 | `raftcache-transport` | The gRPC peer transport (mutual TLS, certificates that must name their node, frame limits, drop-on-backpressure, reconnects with jitter), validation of every decoded message, and the client and admin API services |
-| `raftcache-client` | The Java reference client: discovery from seeds, leader routing, retries under sessions so a write applies at most once, timeouts and error kinds, as [docs/CLIENT.md](docs/CLIENT.md) specifies |
+| `raftcache-client` | The Java reference client: discovery from seeds, leader routing, retries under sessions so a write applies at most once, timeouts and error kinds, as [docs/CLIENT.md](docs/CLIENT.md) specifies; the admin API; and `raftcache-cli`, a `redis-cli`-style command-line client ([docs/CLI.md](docs/CLI.md)) |
 | `raftcache-server` | The server process and the `raftcache` CLI: `CacheNode` (one Raft group and its cache on a single thread), joining through seeds, leaving, restarts as new incarnations, configuration, metrics, health checks, tracing, JSON logs |
 | `raftcache-sim` | A deterministic simulator that runs whole clusters, each node running the real cache, in virtual time with injected faults, and checks safety, linearizability and liveness |
 | `raftcache-it` | Real nodes over real sockets with network faults from Toxiproxy (needs Docker; skipped without it), checking client histories for linearizability |
@@ -81,7 +81,13 @@ docker compose -f docker/compose.yaml up -d            # three nodes: one bootst
 docker compose -f docker/compose.yaml exec n1 raftcache members
 ```
 
-[OPERATIONS.md, Quick start](docs/OPERATIONS.md#quick-start-docker) walks through the rest: the Java client in a container shell against this cluster (a client on the host can't resolve the nodes' advertised names), load, crashes, joins and teardown. A `redis-cli`-style command-line client, `raftcache-cli`, is specified in [docs/CLI.md](docs/CLI.md) (planned, not built yet).
+[OPERATIONS.md, Quick start](docs/OPERATIONS.md#quick-start-docker) walks through the rest: the command-line client against this cluster, load, crashes, joins and teardown. To try it straight away:
+
+```sh
+mvn -q package -DskipTests -pl raftcache-client -am
+set -a; . docker/cli.env; set +a                       # seeds, certificates, and a map from n1:7001 to localhost:17001
+bin/raftcache-cli                                      # a redis-cli-style prompt: put, get, status, loop, ... (docs/CLI.md)
+```
 
 Using the Java client:
 

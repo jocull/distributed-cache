@@ -51,6 +51,13 @@
             <version>${project.version}</version>
             <scope>test</scope>
         </dependency>
+        <!-- Built first so CliContainerTest can run raftcache-cli.jar from its target directory. -->
+        <dependency>
+            <groupId>com.github.jocull</groupId>
+            <artifactId>raftcache-client</artifactId>
+            <version>${project.version}</version>
+            <scope>test</scope>
+        </dependency>
         <dependency>
             <groupId>com.github.jocull</groupId>
             <artifactId>raftcache-it</artifactId>

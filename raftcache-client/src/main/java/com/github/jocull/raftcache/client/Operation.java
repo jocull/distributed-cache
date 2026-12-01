@@ -41,6 +41,8 @@ abstract class Operation<R, T> {
     volatile boolean maybeApplied;
     private volatile String lastFailure = "no attempt completed";
     private volatile Throwable lastCause;
+    /** The address that answered the latest successful attempt. */
+    volatile String lastTarget;
 
     Operation(ClientCore core, boolean write, long deadlineNanos) {
         this.core = core;
@@ -59,7 +61,37 @@ abstract class Operation<R, T> {
     }
 
     /** Sends the request through {@code stub}. */
-    abstract ListenableFuture<R> send(CacheGrpc.CacheFutureStub stub);
+    ListenableFuture<R> send(CacheGrpc.CacheFutureStub stub) {
+        throw new UnsupportedOperationException("override send or sendTo");
+    }
+
+    /** Sends one attempt to {@code target}; by default through the cache service. */
+    ListenableFuture<R> sendTo(String target, long timeoutNanos) {
+        return send(core.stub(target).withDeadlineAfter(timeoutNanos, TimeUnit.NANOSECONDS));
+    }
+
+    /** Where the next attempt goes: the leader guess, or null to discover one first. */
+    String target() {
+        return core.router().leader();
+    }
+
+    /** False for a call aimed at one named node: it never redirects or rediscovers. */
+    boolean followsLeader() {
+        return true;
+    }
+
+    /**
+     * True for a call no session protects that isn't safe to repeat: once an attempt may have
+     * applied, it ends as OUTCOME_UNKNOWN instead of retrying.
+     */
+    boolean stopWhenMaybeApplied() {
+        return false;
+    }
+
+    /** The operation's name in {@link ClientEvent}s. */
+    String name() {
+        return getClass().getSimpleName();
+    }
 
     /** Interprets a response: calls {@link #succeed}, {@link #fail} or {@link #attempt}. */
     abstract void handle(R response);
@@ -88,30 +120,32 @@ abstract class Operation<R, T> {
         if (!prepare(left)) {
             return;
         }
-        final String target = core.router().leader();
+        final String target = target();
         if (target == null) {
             awaitDiscovery(left);
             return;
         }
         attempts.incrementAndGet();
+        final long started = System.nanoTime();
         final ListenableFuture<R> call;
         try {
-            call = send(core.stub(target).withDeadlineAfter(Math.min(core.attemptTimeoutNanos(), left),
-                    TimeUnit.NANOSECONDS));
+            call = sendTo(target, Math.min(core.attemptTimeoutNanos(), left));
         } catch (RuntimeException e) {
-            failed(target, e);
+            failed(target, e, started);
             return;
         }
         Futures.addCallback(call, new FutureCallback<>() {
             @Override
             public void onSuccess(R response) {
+                core.emit(new ClientEvent.Attempt(name(), target, "ok", (System.nanoTime() - started) / 1_000));
                 redirects.set(0);
+                lastTarget = target;
                 handle(response);
             }
 
             @Override
             public void onFailure(Throwable t) {
-                failed(target, t);
+                failed(target, t, started);
             }
         }, MoreExecutors.directExecutor());
     }
@@ -130,7 +164,8 @@ abstract class Operation<R, T> {
             if (core.router().leader() != null) {
                 attempt();
             } else {
-                lastFailure = "no member named a leader";
+                lastFailure = core.router().lastAnswered() == 0 ? "no seed or member answered a topology query"
+                        : "no member named a leader";
                 backOff();
             }
         };
@@ -139,7 +174,7 @@ abstract class Operation<R, T> {
     }
 
     /** Classifies a failed attempt (§4, §7) and retries, or ends the operation. */
-    private void failed(String target, Throwable t) {
+    private void failed(String target, Throwable t, long startedNanos) {
         final Status status = Status.fromThrowable(t);
         final Metadata trailers = Status.trailersFromThrowable(t);
         final ErrorDetail detail = trailers == null ? null : trailers.get(ClientCore.ERROR_DETAIL);
@@ -147,6 +182,8 @@ abstract class Operation<R, T> {
         lastFailure = target + ": " + status.getCode() + (code == null ? "" : " " + code)
                 + (status.getDescription() == null ? "" : " (" + status.getDescription() + ")");
         lastCause = t;
+        core.emit(new ClientEvent.Attempt(name(), target, lastFailure.substring(target.length() + 2),
+                (System.nanoTime() - startedNanos) / 1_000));
         switch (status.getCode()) {
             case INVALID_ARGUMENT, UNAUTHENTICATED, PERMISSION_DENIED, UNIMPLEMENTED -> {
                 fail(write && maybeApplied ? RaftCacheException.Kind.OUTCOME_UNKNOWN : RaftCacheException.Kind.INVALID_REQUEST,
@@ -160,8 +197,18 @@ abstract class Operation<R, T> {
                 || code == ErrorDetail.Code.OVERLOADED || code == ErrorDetail.Code.SHUTTING_DOWN || neverSent(t);
         if (!definitelyNotApplied) {
             maybeApplied = true;
+            if (stopWhenMaybeApplied()) {
+                fail(RaftCacheException.Kind.OUTCOME_UNKNOWN, "an attempt may have applied, and repeating this "
+                        + "call isn't safe; last: " + lastFailure);
+                return;
+            }
+        }
+        if (!followsLeader()) {
+            backOff();
+            return;
         }
         if (code == ErrorDetail.Code.NOT_LEADER && !detail.getLeaderAddress().isEmpty()) {
+            core.emit(new ClientEvent.Redirected(name(), target, detail.getLeaderId(), detail.getLeaderAddress()));
             core.router().redirect(detail.getLeaderId(), detail.getLeaderAddress());
             if (redirects.incrementAndGet() <= FREE_REDIRECTS) {
                 attempt();
@@ -172,15 +219,15 @@ abstract class Operation<R, T> {
         }
         redirects.set(0);
         if (code != ErrorDetail.Code.OVERLOADED) {
-            core.router().lost(target);
+            core.router().lost(target, lastFailure);
         }
         backOff();
     }
 
-    /** True only when the transport failed before the request left: a refused connection. */
+    /** True only when the transport failed before the request left: a refused connection, an unknown host. */
     private static boolean neverSent(Throwable t) {
         for (Throwable c = t; c != null; c = c.getCause()) {
-            if (c instanceof ConnectException) {
+            if (c instanceof ConnectException || c instanceof java.net.UnknownHostException) {
                 return true;
             }
         }
@@ -189,7 +236,9 @@ abstract class Operation<R, T> {
 
     void backOff() {
         final long left = deadlineNanos - System.nanoTime();
-        core.schedule(this::attempt, Math.max(0, Math.min(core.backoff().delayNanos(backoffs.incrementAndGet()), left)));
+        final long delay = Math.max(0, Math.min(core.backoff().delayNanos(backoffs.incrementAndGet()), left));
+        core.emit(new ClientEvent.BackingOff(name(), TimeUnit.NANOSECONDS.toMillis(delay), lastFailure));
+        core.schedule(this::attempt, delay);
     }
 
     /** The deadline passed or the client closed (§8). */
