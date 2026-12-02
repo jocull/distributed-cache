@@ -73,15 +73,17 @@ raftcache-jepsen/run.sh --db-nodes 7 --time-limit 600    # 7 nodes (--db-nodes m
 raftcache-jepsen/run.sh --max-faults 1                   # one fault at a time
 raftcache-jepsen/run.sh --faults ring,bridge,leader-deaf,leader-mute,packet
 raftcache-jepsen/run.sh --mutation IGNORE_VERSION_CHECK  # a reintroduced bug: must FAIL
+raftcache-jepsen/run.sh --db-nodes 7 --time-limit 28800 --hammer-threads 16 --node-heap 384m --add-rate 5   # 8 hours under load
 mvn -Pjepsen verify -Djepsen.args="--time-limit 300"
 ```
 
-Five (or seven) DB nodes and a control node, all in Docker. Four checks run over one history:
+Five (or seven) DB nodes and a control node, all in Docker. Four checks run over one history, plus a fifth with `--hammer-threads`:
 
 - **registers:** Knossos checks a register per key with reads, writes, deletes, compare-and-set (including put-if-absent) and conditional deletes.
 - **ttl:** no key expires before its TTL.
 - **lost-writes:** after every fault is healed, every acknowledged write of a stream of unique keys is still there.
 - **convergence:** at rest, all replicas have the same state digest at the same applied index.
+- **hammer:** clients send bursts of reads, puts, compare-and-set puts and conditional deletes on keys of their own, as fast as the cluster answers (about 8,000 requests a second on 7 nodes), and every read must return exactly the client's own last write. This is the load test: one history op per burst, so it adds load without adding to what Knossos must check.
 
 The nemesis overlaps up to `--max-faults` faults of different kinds:
 
@@ -91,7 +93,7 @@ The nemesis overlaps up to `--max-faults` faults of different kinds:
 - wall-clock jumps;
 - crashes (`kill -9` or leaving) of up to a minority.
 
-Results go to `raftcache-jepsen/docker/store/latest/`: `results.edn` (`:valid? true` is a pass, with one entry per check), `history.txt`, latency plots, and per node in `nN/` the log, final `/metrics` and `raftcache status`. **Don't rebuild `raftcache-server` while a run is going**: the nodes run its jar straight from `target/`. Details, including each fault: [raftcache-jepsen/README.md](../raftcache-jepsen/README.md).
+Results go to `raftcache-jepsen/docker/store/latest/`: `results.edn` (`:valid? true` is a pass, with one entry per check), `history.txt`, latency plots, and per node in `nN/` the log, final `/metrics` and `raftcache status`. **Don't rebuild `raftcache-server` while a run is going**: the nodes run its jar straight from `target/`. Memory is what limits long runs on an 8 GB Docker VM: the README explains the sizing (`--node-heap`, `JEPSEN_HEAP`, `CONTROL_MEM`) and how to check a stored run again. Details, including each fault: [raftcache-jepsen/README.md](../raftcache-jepsen/README.md).
 
 ## The load generator
 
