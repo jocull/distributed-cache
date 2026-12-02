@@ -25,7 +25,6 @@ import org.slf4j.LoggerFactory;
 import java.time.Duration;
 import java.util.ArrayList;
 import java.util.Collection;
-import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
@@ -37,6 +36,7 @@ import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionException;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
 
 /**
  * The REMOTE client for the distributed cache (client B, {@code REMOTE-CLIENT-B-CLIENT-RPC.md}):
@@ -112,6 +112,8 @@ public final class RemoteCacheClient implements AutoCloseable {
     private final Set<NodeAddress> knownNodes;
     /** One dialed side per target address (handshake done, receiver installed). */
     private final Map<NodeAddress, ChannelMiddleware.ChannelSide> channels = new ConcurrentHashMap<>();
+    /** Per-address dial single-flight locks (see {@link #dialLock}). */
+    private final Map<NodeAddress, Object> dialLocks = new ConcurrentHashMap<>();
     /**
      * Every in-flight request, keyed by its wire {@code requestId}; the reply frame (which the
      * server echoes by id) removes and completes it — the correlation book-keeping every sender
@@ -235,8 +237,14 @@ public final class RemoteCacheClient implements AutoCloseable {
 
     /**
      * A confirmed leader, or a fresh discovery (B §4.2): probe the bootstrap list, UNION the
-     * reported cluster views, probe the union, pick the LEADER by highest term. Runs off the
-     * caller thread (the fan-out dials and waits, bounded by {@code requestTimeout} per peer).
+     * reported cluster views, probe the union, pick the LEADER by highest term.
+     *
+     * <p>Composed, not parked: the probes are SENT from the caller thread and complete the
+     * round on whatever thread their replies land on (a reader thread, or the pool task that
+     * timed a silent peer out). No thread on this path ever PARKS on a probe, so the pool
+     * that carries the timeout relays stays free to run them — the old
+     * {@code runAsync + join} chain parked every pool worker inside one another's
+     * compensation chain and starved the very task that was supposed to bound the probes.
      *
      * @throws NoLeaderException (in the returned future) when no probed node reports LEADER
      */
@@ -246,16 +254,105 @@ public final class RemoteCacheClient implements AutoCloseable {
         if (cached != null) {
             return CompletableFuture.completedFuture(cached);
         }
-        return CompletableFuture.supplyAsync(this::discoverLeaderOrFail);
+        return discoverLeader();
     }
 
-    private NodeAddress discoverLeaderOrFail() {
-        final Map<NodeAddress, StateResponse> replies = new HashMap<>();
-        probe(bootstrap, replies);
-        final Set<NodeAddress> union = new java.util.LinkedHashSet<>(replies.keySet());
-        replies.values().forEach(reply -> union.addAll(reply.getCluster()));
-        probe(union, replies);
+    private CompletableFuture<NodeAddress> discoverLeader() {
+        final Map<NodeAddress, StateResponse> replies = new ConcurrentHashMap<>();
+        // Phase 1 — the bootstrap list, with early leader completion: the moment any probe
+        // reports a LEADER, discovery commits from the replies-so-far (see fanOut). In the
+        // common case (leader in bootstrap and reachable) this skips the union round entirely.
+        return fanOut(bootstrap, replies)
+                .thenCompose(ignored -> {
+                    if (leaderOf(replies) != null) {
+                        return CompletableFuture.completedFuture(commitDiscovery(replies, bootstrap));
+                    }
+                    // Phase 2 — no leader seen yet: widen the view (UNION of the reported
+                    // clusters) and probe the union, waiting for the full fan-out before
+                    // giving up.
+                    final Set<NodeAddress> union = new java.util.LinkedHashSet<>(replies.keySet());
+                    replies.values().forEach(reply -> union.addAll(reply.getCluster()));
+                    return fanOut(union, replies)
+                            .thenApply(leaderSeen -> commitDiscovery(replies, union));
+                });
+    }
 
+    /**
+     * One discovery round (B §4.2): SENDS a {@code StateRequest} probe at every not-yet-
+     * answered target (dialing if needed — single-flighted and handshake-bounded; each probe
+     * is further bounded by the per-request budget), and returns the round's verdict future:
+     *
+     * <ul>
+     *   <li>{@code TRUE} as soon as ANY probe reports a LEADER — the early-completion case;
+     *       the remaining in-flight probes are simply ABANDONED: they settle in the background,
+     *       their per-probe failures are swallowed (debug log), their late replies land
+     *       harmlessly in the shared map, and neither outcome can evict another waiter (the
+     *       waiter eviction is identity-checked in {@link #sendTo});</li>
+     *   <li>{@code FALSE} once EVERY probe has settled without one (the reaper) — the
+     *       wait-for-all case, and the automatic verdict of an empty round (nothing to
+     *       wait for).</li>
+     * </ul>
+     *
+     * <p>Nothing on this path PARKS: the probes are sent from the caller thread, their replies
+     * complete the round on the reader threads, and the timeout relay that bounds a silent
+     * peer runs on a pool no probe has ever parked (see {@link #ensureLeader}).
+     */
+    private CompletableFuture<Boolean> fanOut(Collection<? extends NodeAddress> targets,
+                                              Map<NodeAddress, StateResponse> replies) {
+        final CompletableFuture<Boolean> leaderSeen = new CompletableFuture<>();
+        final List<CompletableFuture<?>> probes = new ArrayList<>();
+        for (final NodeAddress target : targets) {
+            if (replies.containsKey(target)) {
+                continue;
+            }
+            probes.add(probeOne(target, replies, leaderSeen));
+        }
+        // Reaper: once every probe has settled, complete the round false — a no-op when a
+        // probe already reported a LEADER, and an immediate fire for an empty round.
+        CompletableFuture.allOf(probes.toArray(new CompletableFuture<?>[0]))
+                .whenComplete((ignored, failure) -> leaderSeen.complete(Boolean.FALSE));
+        return leaderSeen;
+    }
+
+    /**
+     * One probe of the fan-out, SENT (never parked) from the caller thread: dial the target
+     * if needed and send the {@code StateRequest}. A target that fails its dial is SKIPPED —
+     * discovery keeps probing the rest rather than aborting. The reply is harvested on the
+     * reader thread that delivers it: recorded in the round's map, used to widen
+     * {@code knownNodes}, and completing the round TRUE when this node claims LEADER. A probe
+     * that dies (timeout, transport) is swallowed at debug — only the reaper's all-settled
+     * verdict carries the round on.
+     *
+     * <p>What the reaper's {@code allOf} waits on is the harvest stage, NOT the raw probe
+     * reply: a round must never commit (or give up) while a reply's recording is still in
+     * flight, so the stage returned here completes only after the harvest has run.
+     */
+    private CompletableFuture<Void> probeOne(NodeAddress target, Map<NodeAddress, StateResponse> replies,
+                                             CompletableFuture<Boolean> leaderSeen) {
+        final CompletableFuture<Response> probe;
+        try {
+            probe = sendTo(target, new StateRequest());
+        } catch (RuntimeException dialFailure) {
+            LOGGER.debug("Discovery probe to {} failed: {}", target.getAddress(), dialFailure.toString());
+            return CompletableFuture.<Void>completedFuture(null);
+        }
+        final CompletableFuture<Void> settled = probe.thenAccept(response -> {
+            final StateResponse reply = (StateResponse) response;
+            replies.put(target, reply);
+            knownNodes.addAll(reply.getCluster());
+            if (reply.getState() == NodeStates.LEADER) {
+                leaderSeen.complete(Boolean.TRUE);
+            }
+        });
+        settled.exceptionally(failure -> {
+            LOGGER.debug("Discovery probe to {} failed: {}", target.getAddress(), failure.toString());
+            return null;
+        });
+        return settled;
+    }
+
+    /** The LEADER reported by the replies (tie-break: highest term), or {@code null}. */
+    private static NodeAddress leaderOf(Map<NodeAddress, StateResponse> replies) {
         NodeAddress leader = null;
         int bestTerm = Integer.MIN_VALUE;
         for (final StateResponse reply : replies.values()) {
@@ -264,33 +361,19 @@ public final class RemoteCacheClient implements AutoCloseable {
                 leader = reply.getIdentifier().getNodeAddress();
             }
         }
+        return leader;
+    }
+
+    private NodeAddress commitDiscovery(Map<NodeAddress, StateResponse> replies,
+                                        Collection<? extends NodeAddress> universe) {
+        final NodeAddress leader = leaderOf(replies);
         if (leader == null) {
-            throw new NoLeaderException("No node in " + union + " reported LEADER (replies from "
+            throw new NoLeaderException("No node in " + universe + " reported LEADER (replies from "
                     + replies.keySet() + "); a leader may be electing — retry");
         }
         knownNodes.addAll(replies.keySet());
         currentLeader.set(leader);
         return leader;
-    }
-
-    /**
-     * Fan {@code StateRequest}s out over {@code targets}, harvesting the replies into {@code
-     * replies} (already-answered targets are skipped). A target that fails its per-request
-     * timeout or refuses the dial is skipped — discovery keeps probing rather than aborting.
-     */
-    private void probe(Collection<? extends NodeAddress> targets, Map<NodeAddress, StateResponse> replies) {
-        for (final NodeAddress target : targets) {
-            if (replies.containsKey(target)) {
-                continue;
-            }
-            try {
-                final StateResponse reply = (StateResponse) sendTo(target, new StateRequest()).join();
-                replies.put(target, reply);
-                knownNodes.addAll(reply.getCluster());
-            } catch (RuntimeException skip) {
-                LOGGER.debug("Discovery probe to {} failed: {}", target.getAddress(), skip.toString());
-            }
-        }
     }
 
     /**
@@ -344,6 +427,14 @@ public final class RemoteCacheClient implements AutoCloseable {
             });
         }).exceptionally(failure -> {
             abandonLeaderIf(target);
+            if (terminalCause(failure) instanceof TimeoutException) {
+                // The request went out and never came back within the budget: the wire — or
+                // the peer behind it — is suspect. Drop the cached side so the NEXT attempt
+                // dials a fresh connection instead of re-using one that is wedged behind an
+                // unresponsive peer (2026-12-02 OOP S4: the leader's send path parked behind
+                // a SIGSTOP'd follower, and every retry re-sent down the same clogged channel).
+                dropSide(target);
+            }
             throw unwrap(failure);
         });
     }
@@ -381,20 +472,37 @@ public final class RemoteCacheClient implements AutoCloseable {
     /**
      * The dialed side to {@code target}, dialing once per address (handshake then receiver
      * install — {@code openChannel} returns only after the peer's receiver exists, framing-
-     * safe both ways).
+     * safe both ways). Dials are single-flighted <em>per address</em> (a second concurrent
+     * dial to the same address reuses the first's result), while dials to DIFFERENT addresses
+     * run in parallel — a hung dial to one peer can no longer serialize, or park, dials to
+     * its siblings.
      */
     private ChannelMiddleware.ChannelSide sideTo(NodeAddress target) {
         Objects.requireNonNull(target, "target must not be null");
-        synchronized (channels) {
-            final ChannelMiddleware.ChannelSide side = channels.get(target);
-            if (side == null) {
-                final ChannelMiddleware.ChannelSide dialed = channelFactory.openChannel(clientAddress, target);
-                dialed.setReceiver(this::onInbound);
-                channels.put(target, dialed);
-                return dialed;
-            }
-            return side;
+        final ChannelMiddleware.ChannelSide existing = channels.get(target);
+        if (existing != null) {
+            return existing;
         }
+        synchronized (dialLock(target)) {
+            final ChannelMiddleware.ChannelSide current = channels.get(target);
+            if (current != null) {
+                return current;
+            }
+            final ChannelMiddleware.ChannelSide dialed = channelFactory.openChannel(clientAddress, target);
+            dialed.setReceiver(this::onInbound);
+            channels.put(target, dialed);
+            return dialed;
+        }
+    }
+
+    /**
+     * One lock object per target address ever dialed (single-flight coordination for
+     * {@link #sideTo}): the address set is the cluster size, so the map stays tiny and is
+     * never cleaned — a stale entry only re-serializes a hypothetical re-dial to the same
+     * address, which is the safe direction.
+     */
+    private Object dialLock(NodeAddress target) {
+        return dialLocks.computeIfAbsent(target, address -> new Object());
     }
 
     /** Reply routing (shared by every dialed side): any response POJO completes its waiter. */
@@ -418,6 +526,22 @@ public final class RemoteCacheClient implements AutoCloseable {
         }
     }
 
+    /**
+     * Removes and closes the dialed side to {@code target} (if any), so the next
+     * {@link #sideTo} dials a fresh connection. Best-effort: a throwing close is logged and
+     * dropped — the removal already stands.
+     */
+    private void dropSide(NodeAddress target) {
+        final ChannelMiddleware.ChannelSide side = channels.remove(target);
+        if (side != null) {
+            try {
+                side.close();
+            } catch (RuntimeException closeFailure) {
+                LOGGER.debug("Close of the dropped side to {} failed (removal stands)", target, closeFailure);
+            }
+        }
+    }
+
     private void checkOpen() {
         if (closed) {
             throw new IllegalStateException("client is closed");
@@ -425,18 +549,27 @@ public final class RemoteCacheClient implements AutoCloseable {
     }
 
     /**
+     * The failure's terminal cause: walk the {@link CompletionException} wrappers to the
+     * bottom of the chain — the typed error the reader actually cares about.
+     */
+    private static Throwable terminalCause(Throwable failure) {
+        Throwable cause = failure;
+        while (cause instanceof CompletionException && cause.getCause() != null) {
+            cause = cause.getCause();
+        }
+        return cause;
+    }
+
+    /**
      * Unwrap the transport wrapping so the typed cause travels with the failure: an unchecked
      * cause ({@link NoLeaderException}, a dial {@link IllegalStateException}, …) is rethrown
-     * as-is; a checked cause — the {@code orTimeout}'s {@link java.util.concurrent.TimeoutException} —
+     * as-is; a checked cause — the {@code orTimeout}'s {@link TimeoutException} —
      * cannot be thrown from the completion lambdas, so it is carried as the <em>terminal</em>
      * cause of an unchecked wrapper instead. Callers walk {@code getCause()} to the terminal
      * and find the typed error either way.
      */
     private static RuntimeException unwrap(Throwable failure) {
-        Throwable cause = failure;
-        while (cause instanceof CompletionException && cause.getCause() != null) {
-            cause = cause.getCause();
-        }
+        final Throwable cause = terminalCause(failure);
         if (cause instanceof RuntimeException re) {
             return re;
         }

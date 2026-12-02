@@ -301,4 +301,9 @@ class NodeConnectionOutboundImpl implements NodeConnectionOutbound {
     public void sendCacheReadResponse(CacheReadResponse response) {
         send(response);
     }
+
+    @Override
+    public boolean isDead() {
+        return channel.isDead();
+    }
 }

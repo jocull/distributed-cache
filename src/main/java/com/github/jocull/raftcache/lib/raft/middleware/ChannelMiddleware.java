@@ -24,5 +24,19 @@ public interface ChannelMiddleware {
          * delivering. Idempotent.
          */
         void close();
+
+        /**
+         * True once this side's transport is dead: the peer has closed the connection (reader
+         * EOF), the socket is closed, or a writer failure has marked the connection down.
+         * Sends after this point are dropped silently by the implementation, so callers that
+         * would otherwise keep retrying through this side (e.g. a raft leader's per-tick send
+         * loop) can detect the condition and route their traffic to a live connection or
+         * evict this one, instead of wedging behind a channel that can never deliver.
+         * Default false: in-memory channels (PassThru) and test stubs have no transport to
+         * die, so they always report live.
+         */
+        default boolean isDead() {
+            return false;
+        }
     }
 }

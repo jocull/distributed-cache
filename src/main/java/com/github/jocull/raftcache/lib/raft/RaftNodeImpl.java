@@ -226,7 +226,15 @@ class RaftNodeImpl implements RaftNode {
     // region Connection handling
 
     private boolean hasNodeConnection(NodeAddress remoteAddress) {
-        return activeConnections.stream().anyMatch(c -> c.getRemoteNodeAddress().equals(remoteAddress));
+        // A DEAD connection to that address does not count: its channel can never deliver
+        // (the peer closed it or a writer failed it), so it must not block a re-dial --
+        // counting it would keep newConnection throwing "Node ... already has a connection"
+        // (S6: the leader could never re-dial 9301 after its boot dial went dead) and
+        // newTopologyConnections would skip the node forever. Dead entries are evicted by
+        // the leader's send pass (RaftNodeBehaviorLeader#appendEntries); this check just
+        // makes the window until that eviction harmless.
+        return activeConnections.stream().anyMatch(c -> !c.isDead()
+                && c.getRemoteNodeAddress().equals(remoteAddress));
     }
 
     private List<NodeConnectionOutbound> newTopologyConnections() {

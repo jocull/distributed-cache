@@ -4,8 +4,10 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 import java.io.File;
+import java.io.FileInputStream;
 import java.io.IOException;
 import java.io.InputStream;
+import java.io.RandomAccessFile;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -347,6 +349,35 @@ public final class ProcessCluster implements AutoCloseable {
         requireLive(port).process.destroyForcibly();
     }
 
+    /**
+     * Seal evidence (S3–S5): is the node's OS process in the <em>stopped</em> state
+     * (Linux state {@code T} in {@code /proc/<pid>/stat})? This is the harness's
+     * "the seal action fired" witness — the kernel state bit, not the node's log.
+     * The state char is parsed after the <em>last</em> {@code )} of the comm field,
+     * so a parenthesized comm can't break the parse.
+     *
+     * @return {@code true} only when the live process entry exists and its state is
+     *         {@code T}; false for a dead, unknown, or readable-but-runnable process
+     */
+    public boolean isStopped(int port) {
+        final NodeProc n = live.get(port);
+        if (n == null || !n.process.isAlive()) {
+            return false;
+        }
+        try {
+            final String stat = new String(
+                    Files.readAllBytes(Path.of("/proc", String.valueOf(n.pid), "stat")),
+                    StandardCharsets.UTF_8);
+            final int closeParen = stat.lastIndexOf(')');
+            if (closeParen < 0 || closeParen + 2 >= stat.length()) {
+                return false;
+            }
+            return stat.charAt(closeParen + 2) == 'T';
+        } catch (IOException e) {
+            return false;
+        }
+    }
+
     /** Seal: {@code SIGSTOP} (S3–S5) — the whole JVM freezes mid-syscall, sockets stay open. */
     public void stop(int port) {
         signal(port, "-STOP");
@@ -546,6 +577,15 @@ public final class ProcessCluster implements AutoCloseable {
         return startClientAt(servers, tag, args).join(hardCapSeconds);
     }
 
+    /**
+     * Same as {@link #runClient(String, String...)} with an explicit hard cap — the in-window
+     * bars derive their cap from the chaos anchor. The cap must outlive the client's own
+     * 3×2 s retry budget, so a miss is a clean {@code rc≠0}, not a hard-killed {@code rc=-1}.
+     */
+    public ClientInvocation runClient(int hardCapSeconds, String tag, String... args) {
+        return runClient(serversCsv, hardCapSeconds, tag, args);
+    }
+
     /** {@code put <key> <value>} — must exit 0 (a resolved write, quorum-committed). */
     public void put(String tag, String key, String value) {
         final ClientInvocation inv = runClient(tag, "put", key, value);
@@ -681,6 +721,18 @@ public final class ProcessCluster implements AutoCloseable {
     // Leadership forensics — the at-most-one-leader-per-term bar and the ≤ 5 s election bar
     // -----------------------------------------------------------------------
 
+    // Incremental leadership mining: per-log byte offsets, so each call only reads the
+    // bytes APPENDED since the previous scan. The old full Files.readAllLines per poll
+    // was fine while node logs were small, but a DEBUG-level log can grow to GB scale
+    // (STRESS-CHAOS.md §9 S6, 2026-12-02: 2.7 GB in 5 min) — awaitLeader's 500 ms
+    // polls then spent 44 s to 4+ min per read on a 2.7 GB file and burned the JUnit
+    // budget while the cluster itself was healthy. The first scan of a file still
+    // reads it whole (unavoidable: it must mine history); subsequent polls are O(append).
+    private final Object leaderScanLock = new Object();
+    private final Map<Path, Long> leaderScanOffsets = new LinkedHashMap<>();
+    private final Map<Path, String> leaderScanRemainders = new LinkedHashMap<>();
+    private final List<LeaderEvent> leaderEventCache = new ArrayList<>();
+
     /**
      * Every leadership acquisition across every node instance's log, in log time:
      * each {@code Became leader of term T} win plus each {@code node up: … state=LEADER}
@@ -691,37 +743,90 @@ public final class ProcessCluster implements AutoCloseable {
      * scenarios' budgets.
      */
     public List<LeaderEvent> leaderEvents() {
-        final Map<String, LeaderEvent> dedup = new LinkedHashMap<>();
-        final List<LeaderEvent> all = new ArrayList<>();
-        for (NodeProc n : instances) {
-            final List<String> lines;
-            try {
-                lines = Files.readAllLines(n.log, StandardCharsets.UTF_8);
-            } catch (IOException e) {
-                continue; // log missing/unreadable — nothing to mine
-            }
-            for (String line : lines) {
-                final long ts = timestampOf(line);
-                LeaderEvent ev = null;
-                final Matcher became = BECAME_LEADER.matcher(line);
-                if (became.find()) {
-                    ev = new LeaderEvent(ts, n.port, became.group(1), Integer.parseInt(became.group(2)), line.trim());
-                } else {
-                    final Matcher up = NODE_UP_LEADER.matcher(line);
-                    if (up.find()) {
-                        ev = new LeaderEvent(ts, n.port, up.group(1), Integer.parseInt(up.group(2)), line.trim());
+        synchronized (leaderScanLock) {
+            for (NodeProc n : instances) {
+                final FileInputStream in;
+                try {
+                    in = new FileInputStream(n.log.toFile());
+                } catch (IOException e) {
+                    continue; // log missing/unreadable — nothing to mine
+                }
+                try {
+                    final long size = in.getChannel().size();
+                    long offset = leaderScanOffsets.getOrDefault(n.log, 0L);
+                    if (size < offset) {
+                        // File replaced (truncated/rotated): rescan from the top.
+                        offset = 0;
+                        leaderScanRemainders.put(n.log, "");
+                    }
+                    if (size == offset) {
+                        continue; // nothing appended since the last scan
+                    }
+                    long skipped = 0;
+                    while (skipped < offset) {
+                        skipped += in.skip(offset - skipped);
+                    }
+                    final StringBuilder appended = new StringBuilder();
+                    final String prior = leaderScanRemainders.get(n.log);
+                    if (prior != null) {
+                        appended.append(prior);
+                    }
+                    final byte[] chunk = new byte[64 * 1024];
+                    while (true) {
+                        final int r = in.read(chunk);
+                        if (r < 0) {
+                            break;
+                        }
+                        appended.append(new String(chunk, 0, r, StandardCharsets.UTF_8));
+                    }
+                    leaderScanOffsets.put(n.log, in.getChannel().position());
+
+                    // Split into complete lines; a trailing partial line (a log write
+                    // torn mid-line) waits in the remainder until the next poll completes
+                    // it.
+                    final String buffer = appended.toString();
+                    final int lastNewline = buffer.lastIndexOf('\n');
+                    final String complete = lastNewline >= 0 ? buffer.substring(0, lastNewline) : "";
+                    leaderScanRemainders.put(n.log, lastNewline >= 0 ? buffer.substring(lastNewline + 1) : buffer);
+                    if (complete.isEmpty()) {
+                        continue;
+                    }
+                    for (String line : complete.split("\n")) {
+                        final long ts = timestampOf(line);
+                        LeaderEvent ev = null;
+                        final Matcher became = BECAME_LEADER.matcher(line);
+                        if (became.find()) {
+                            ev = new LeaderEvent(ts, n.port, became.group(1), Integer.parseInt(became.group(2)), line.trim());
+                        } else {
+                            final Matcher up = NODE_UP_LEADER.matcher(line);
+                            if (up.find()) {
+                                ev = new LeaderEvent(ts, n.port, up.group(1), Integer.parseInt(up.group(2)), line.trim());
+                            }
+                        }
+                        if (ev != null) {
+                            leaderEventCache.add(ev);
+                        }
+                    }
+                } catch (IOException e) {
+                    continue; // torn/unreadable append since the last scan — rescan next poll
+                } finally {
+                    try {
+                        in.close();
+                    } catch (IOException ignored) {
+                        // best-effort close on the scan path
                     }
                 }
-                if (ev != null) {
-                    all.add(ev);
-                    dedup.putIfAbsent(ev.nodeId() + "@" + ev.term(), ev);
-                }
             }
+
+            final Map<String, LeaderEvent> dedup = new LinkedHashMap<>();
+            for (LeaderEvent ev : leaderEventCache) {
+                dedup.putIfAbsent(ev.nodeId() + "@" + ev.term(), ev);
+            }
+            final List<LeaderEvent> sorted = new ArrayList<>(dedup.values());
+            sorted.sort(Comparator.comparingLong(LeaderEvent::tsMs).thenComparingInt(LeaderEvent::term)
+                    .thenComparing(LeaderEvent::nodeId));
+            return List.copyOf(sorted);
         }
-        final List<LeaderEvent> sorted = new ArrayList<>(dedup.values());
-        sorted.sort(Comparator.comparingLong(LeaderEvent::tsMs).thenComparingInt(LeaderEvent::term)
-                .thenComparing(LeaderEvent::nodeId));
-        return List.copyOf(sorted);
     }
 
     /**
@@ -811,22 +916,63 @@ public final class ProcessCluster implements AutoCloseable {
         return n.log;
     }
 
-    /** Bounded node-log tails for failure messages. */
+    /** Bounded node-log tails for failure messages (random-access tail — never a full read). */
     public String nodeLogTails(int lines) {
         final StringBuilder sb = new StringBuilder();
         for (NodeProc n : instances) {
             sb.append("--- node-").append(n.port).append(" (").append(n.log).append(") ---\n");
             try {
-                final List<String> all = Files.readAllLines(n.log, StandardCharsets.UTF_8);
-                final int from = Math.max(0, all.size() - lines);
-                for (int i = from; i < all.size(); i++) {
-                    sb.append(all.get(i)).append('\n');
+                for (String line : tailLines(n.log, lines)) {
+                    sb.append(line).append('\n');
                 }
             } catch (IOException e) {
                 sb.append("(unreadable: ").append(e).append(")\n");
             }
         }
         return sb.toString();
+    }
+
+    /**
+     * The last {@code maxLines} lines of a file, read BACKWARDS in 64 KiB chunks:
+     * {@link Files#readAllLines} on a GB-scale node log (the S6 storm produced 2.7 GB)
+     * took minutes and would allocate the whole file as strings to throw most of it
+     * away. Returns fewer lines than requested only when the file is shorter, or when
+     * the top of the window sits inside a line longer than the whole read window
+     * (that head fragment is dropped).
+     */
+    private static List<String> tailLines(Path file, int maxLines) throws IOException {
+        final List<String> lines = new ArrayList<>();
+        final byte[] buf = new byte[64 * 1024];
+        String carry = "";
+        try (RandomAccessFile raf = new RandomAccessFile(file.toFile(), "r")) {
+            final long len = raf.length();
+            long pos = len;
+            while (pos > 0 && lines.size() < maxLines) {
+                final int size = (int) Math.min(buf.length, pos);
+                pos -= size;
+                raf.seek(pos);
+                raf.readFully(buf, 0, size);
+                carry = new String(buf, 0, size, StandardCharsets.UTF_8) + carry;
+                final int firstNewline = carry.indexOf('\n');
+                if (firstNewline < 0) {
+                    // Every line so far is still partial (continues into the earlier
+                    // chunk) — keep accumulating backwards.
+                    continue;
+                }
+                // Everything after the first newline is one or more COMPLETE lines
+                // (the head fragment before it continues into an earlier chunk and is
+                // dropped; split's default limit also drops a trailing empty cell left
+                // by a file-final newline).
+                for (String line : carry.substring(firstNewline + 1).split("\n")) {
+                    lines.add(line);
+                }
+                carry = "";
+            }
+        }
+        while (lines.size() > maxLines) {
+            lines.remove(0);
+        }
+        return lines;
     }
 
     // -----------------------------------------------------------------------
@@ -857,10 +1003,24 @@ public final class ProcessCluster implements AutoCloseable {
         return t;
     }
 
+    /**
+     * Keeps BOTH ends of a (possibly huge) stream: the very first timestamped line is the
+     * chaos anchor, and the FINAL line of a bench run is its {@code BenchReport} — a head-only
+     * cap drops the report exactly when the run is long enough to outgrow it (the S4 red run:
+     * 30 s @ 100 ops/s of DEBUG-to-stdout lost the last line). The middle is where the
+     * diagnostic value is lowest.
+     */
     private static String cap(StringBuilder sb, int max) {
         synchronized (sb) {
             final String s = sb.toString();
-            return s.length() <= max ? s : s.substring(0, max) + "\n…[truncated]";
+            if (s.length() <= max) {
+                return s;
+            }
+            final int head = max / 2;
+            final int tail = max - head;
+            return s.substring(0, head)
+                    + "\n…[" + (s.length() - max) + " chars truncated mid-stream]…\n"
+                    + s.substring(s.length() - tail);
         }
     }
 

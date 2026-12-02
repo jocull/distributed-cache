@@ -21,7 +21,10 @@ import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
+import java.util.concurrent.BlockingQueue;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.LinkedBlockingQueue;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.Consumer;
 
@@ -38,7 +41,11 @@ import java.util.function.Consumer;
  * {@link #getAddress()}; a remote node dials this address through {@link #openChannel}.
  *
  * <p>Handshake (N1): {@code openChannel} dials, writes a {@link Handshake} frame
- * (client + target node addresses), and blocks until it reads back an {@link Acknowledgement}.
+ * (client + target node addresses), and blocks until it reads back an {@link Acknowledgement}
+ * — bounded by a handshake timeout ({@link #HANDSHAKE_TIMEOUT_MS}), so a peer that completes
+ * the TCP handshake but never ACKs (frozen accept loop, dying rebind race) fails the dial
+ * instead of parking the dialer. The timeout is cleared again before the persistent reader
+ * starts, so a live-but-idle channel never times out.
  * The server handler reads the handshake, resolves the target node from its registry, writes
  * the ACK <em>first</em>, and only then runs {@code target.acceptConnection(side)} — which
  * installs the peer's receiver — non-blockingly. A frame the dialer sends before that install
@@ -58,6 +65,20 @@ import java.util.function.Consumer;
  * {@link #close()} is idempotent and tears down the server socket plus every channel; all
  * threads are daemons so a JVM can always exit.
  *
+ * <p><b>Bounded sends.</b> A side's {@code send()} never blocks on the peer's ability to
+ * drain: the frame is encoded and offered onto the connection's bounded outbound queue
+ * ({@link #MAX_PENDING_FRAMES}), and a per-connection writer thread performs the actual
+ * (blocking) socket write. A peer that cannot read (e.g. a SIGSTOPped OS process — the
+ * kernel receive buffer fills and stays full) parks only its own writer thread and costs
+ * the caller at most {@link #SEND_OFFER_TIMEOUT_MS} per overflowed frame; the channel
+ * stays open and framed, and the moment the peer drains again the writer resumes in
+ * order. This is what keeps a single stalled peer from wedging a node's single executor
+ * thread: a synchronous blocking write on the sender thread, to a buffer that can never
+ * drain, is exactly the clog captured on 2026-12-02 (OOP S4 — an 8.5 s leader freeze
+ * until CONT). Dropped frames are safe to lose: raft traffic is ack-gated and
+ * retransmitted by term/index/offset guards, and client requests are retried by the
+ * client.
+ *
  * <p><b>Bootstrap discipline.</b> {@code openChannel} blocks its caller (typically a node's
  * single-threaded executor) only until the peer's {@link Acknowledgement} arrives; the server
  * writes that ACK before touching its own executor, so two nodes <em>may</em> dial each other
@@ -67,6 +88,42 @@ import java.util.function.Consumer;
 public class SocketChannelMiddleware implements ChannelMiddleware, AutoCloseable {
     private static final Logger LOGGER = LoggerFactory.getLogger(SocketChannelMiddleware.class);
     private static final AtomicInteger THREAD_COUNTER = new AtomicInteger();
+    /**
+     * How long the handshake (write + wait for the peer's {@link Acknowledgement}) may block
+     * before the dial is failed. A healthy peer answers in single-digit milliseconds; a peer
+     * whose accept loop is frozen (e.g. a SIGSTOPped OS process — the kernel backlog still
+     * completes the TCP handshake, but no handler ever runs to ACK) would otherwise block the
+     * handshake read forever.
+     */
+    static final int HANDSHAKE_TIMEOUT_MS = 3_000;
+
+    /**
+     * How many encoded frames may wait in a connection's outbound queue. It bounds memory
+     * for a channel whose peer cannot drain (a stopped process parks the writer on the
+     * first unsendable frame and the queue absorbs the rest); once full, {@code send()}
+     * waits briefly ({@link #SEND_OFFER_TIMEOUT_MS}) and then drops the newest frame.
+     * The size is generous enough that a HEALTHY peer — which drains within a millisecond
+     * or two on loopback — never sees a drop, and a burst (1000 small frames in the
+     * FIFO test) drains while the producer is still filling.
+     */
+    static final int MAX_PENDING_FRAMES = 128;
+
+    /**
+     * How long {@code send()} blocks waiting for queue space before dropping the newest
+     * frame. Bounded backpressure, not the old unbounded blocking write: a healthy peer
+     * never makes the caller wait at all (the queue never fills), while a peer that cannot
+     * drain (a SIGSTOPped process) costs the caller at most this many milliseconds PER
+     * OVERFLOW FRAME — the raft executor can never wedge for seconds on one stalled peer,
+     * which is exactly the 8.5 s leader freeze captured in the OOP S4 post-mortem
+     * (2026-12-02).
+     */
+    static final long SEND_OFFER_TIMEOUT_MS = 10;
+
+    /**
+     * How long the writer thread blocks waiting for the next frame before re-checking the
+     * dead flag, so {@code close()} (or a failed write) always terminates it.
+     */
+    static final long WRITER_POLL_TIMEOUT_MS = 100;
 
     private final ServerSocket serverSocket;
     /** The bound host:port — this middleware's (its node's) wire address. */
@@ -271,6 +328,11 @@ public class SocketChannelMiddleware implements ChannelMiddleware, AutoCloseable
         try {
             socket = new Socket(host, port);
             socket.setTcpNoDelay(true);
+            // BOUND the handshake below: a peer whose accept loop is frozen (SIGSTOPped process)
+            // still kernel-completes the TCP connect but never ACKs — without a SoTimeout the
+            // handshake read would block the dialer forever. A SocketTimeoutException IS an
+            // IOException, so it takes the same failure path as any other handshake fault.
+            socket.setSoTimeout(HANDSHAKE_TIMEOUT_MS);
         } catch (IOException e) {
             throw new IllegalStateException("Could not connect to " + targetAddress, e);
         }
@@ -289,7 +351,21 @@ public class SocketChannelMiddleware implements ChannelMiddleware, AutoCloseable
             connection.closeQuietly();
             throw new IllegalStateException("Handshake with " + targetAddress + " failed", e);
         }
+        // The persistent reader loop (startReader) must read with NO timeout: an idle-but-alive
+        // channel is legitimate, and readFrame is shared between the handshake and the reader —
+        // a lingering SoTimeout would kill healthy channels on idle (runReaderLoop's generic
+        // Throwable arm would dead-mark them). Clear it before the reader thread starts.
+        try {
+            socket.setSoTimeout(0);
+        } catch (SocketException e) {
+            // A socket that cannot shed its handshake timeout cannot serve the reader loop —
+            // fail the dial exactly like any other handshake fault.
+            connections.remove(connection);
+            connection.closeQuietly();
+            throw new IllegalStateException("Handshake with " + targetAddress + " failed", e);
+        }
         connection.startReader();
+        connection.startWriter(); // the handshake is done; from here on, sends are queued and written by the writer
         LOGGER.debug("Channel open {} <-> {} (client side)", clientAddress.getAddress(),
                 targetAddress.getAddress());
         return new SocketChannelSide(connection);
@@ -397,6 +473,9 @@ public class SocketChannelMiddleware implements ChannelMiddleware, AutoCloseable
             LOGGER.debug("Handshake handling failed", e);
         }
         if (connection != null) {
+            // The handshake (ACK) is written; from here on, sends are queued and written by
+            // the dedicated writer thread — the same bounded discipline as the client side.
+            connection.startWriter();
             // This handler thread is now the connection's reader.
             connection.runReaderLoop();
         } else {
@@ -425,20 +504,26 @@ public class SocketChannelMiddleware implements ChannelMiddleware, AutoCloseable
     // ---------------------------------------------------------------------------
 
     /**
-     * One socket endpoint: the streams, the (single) reader, the send lock, and the
+     * One socket endpoint: the streams, the (single) reader, the (single) writer, and the
      * receiver-buffering state shared with the {@link SocketChannelSide} this middleware
      * exposes for it.
      *
-     * <p>Threading: exactly one reader (this thread or the handler thread); sends serialized
-     * under {@link #sendLock}; receiver state under {@link #receiverLock}. Delivery is strictly
-     * FIFO per channel — stronger than PassThru's reordered hops, and order-tolerant above
-     * (Raft's term/index guards already handle late arrivals).
+     * <p>Threading: exactly one reader (this thread or the handler thread) and one writer
+     * (a dedicated daemon, started once the handshake is done — the handshake itself writes
+     * synchronously on the caller thread, before the writer exists); receiver state under
+     * {@link #receiverLock}. The writer is the ONLY thread that writes frames after the
+     * handshake, so per-channel order is the queue's order: strictly FIFO — stronger than
+     * PassThru's reordered hops, and order-tolerant above (Raft's term/index guards already
+     * handle late arrivals). {@link #sendLock} remains as the writer's write section, so no
+     * frame bytes can interleave even if another write path ever reappears.
      */
     private final class Connection {
         private final Socket socket;
         private final DataInputStream in;
         private final DataOutputStream out;
         private final Object sendLock = new Object();
+        /** Bounded outbound queue: {@code send()} offers here, the writer thread drains. */
+        private final BlockingQueue<byte[]> outbound = new LinkedBlockingQueue<>(MAX_PENDING_FRAMES);
         /** The logical node whose side this is (sealing key — matches PassThru's per-node isolation). */
         private final NodeAddress ownAddress;
         /** The peer's address — what {@link ChannelSide#getAddress()} reports (the must-not-change contract). */
@@ -513,16 +598,31 @@ public class SocketChannelMiddleware implements ChannelMiddleware, AutoCloseable
                 }
                 return;
             }
-            synchronized (sendLock) {
-                if (dead) {
-                    return;
+            final byte[] frame;
+            try {
+                frame = serialize(message);
+            } catch (IOException e) {
+                // A message the codec cannot encode cannot ride this wire — fail the channel,
+                // exactly as a failed write did before the writer thread took the write path.
+                LOGGER.debug("Encode of {} to {} failed — channel is dead",
+                        message.getClass().getSimpleName(), remoteAddress, e);
+                closeQuietly();
+                return;
+            }
+            try {
+                final boolean accepted = outbound.offer(frame, SEND_OFFER_TIMEOUT_MS, TimeUnit.MILLISECONDS);
+                if (!accepted) {
+                    // The writer is parked behind a peer that cannot drain (or the channel is
+                    // dying). Drop NEWEST — the oldest queued frames are the ones an ack-gated
+                    // protocol is still waiting on, and they leave in order the moment the
+                    // peer drains again.
+                    LOGGER.warn("Outbound queue to {} full ({} frames) — dropping {} (peer is not draining)",
+                            remoteAddress, MAX_PENDING_FRAMES, message.getClass().getSimpleName());
                 }
-                try {
-                    writeFrame(out, message);
-                } catch (IOException e) {
-                    LOGGER.debug("Send to {} failed — channel is dead", remoteAddress, e);
-                    dead = true;
-                }
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+                LOGGER.debug("Interrupted while offering a {} frame to {} — dropping it",
+                        message.getClass().getSimpleName(), remoteAddress);
             }
         }
 
@@ -568,6 +668,46 @@ public class SocketChannelMiddleware implements ChannelMiddleware, AutoCloseable
             }
         }
 
+        private void startWriter() {
+            final Thread writer = new Thread(this::runWriterLoop,
+                    "socket-mw-writer-" + THREAD_COUNTER.getAndIncrement());
+            writer.setDaemon(true);
+            writer.start();
+        }
+
+        /**
+         * The writer loop: the single (blocking) write path for this connection after the
+         * handshake. A peer that cannot drain parks THIS thread on the first unsendable
+         * frame — never the raft executor that called {@code send()}. Frames leave in
+         * strictly queue order; the socket's close (from {@link #closeQuietly()}, the peer's
+         * EOF, or a write failure) unblocks a parked write with an IOException and the loop
+         * exits. Poll-bounded so {@code close()} always terminates it (it is a daemon anyway).
+         */
+        private void runWriterLoop() {
+            try {
+                while (!dead) {
+                    final byte[] frame = outbound.poll(WRITER_POLL_TIMEOUT_MS, TimeUnit.MILLISECONDS);
+                    if (frame == null) {
+                        continue;
+                    }
+                    try {
+                        synchronized (sendLock) {
+                            out.writeInt(frame.length);
+                            out.write(frame);
+                            out.flush();
+                        }
+                    } catch (IOException e) {
+                        LOGGER.debug("Write of a {}-byte frame to {} failed — channel is dead",
+                                frame.length, remoteAddress, e);
+                        dead = true;
+                        return;
+                    }
+                }
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+            }
+        }
+
         private void closeQuietly() {
             dead = true;
             try {
@@ -598,6 +738,18 @@ public class SocketChannelMiddleware implements ChannelMiddleware, AutoCloseable
         @Override
         public void setReceiver(Consumer<Object> receiver) {
             connection.setReceiver(receiver);
+        }
+
+        /**
+         * True once the peer closed the connection (reader EOF -> {@code closeQuietly()}),
+         * a writer failure marked the connection down, or {@link #close()} ran. After that,
+         * {@link #send(Object)} calls are dropped silently by {@code Connection.send} -- so
+         * this is the exact condition the raft layer needs to stop spending its send budget
+         * on this channel and route or re-dial through a live one instead.
+         */
+        @Override
+        public boolean isDead() {
+            return connection.dead;
         }
 
         /**

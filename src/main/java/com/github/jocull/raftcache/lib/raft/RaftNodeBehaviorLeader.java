@@ -26,6 +26,7 @@ import java.io.ObjectOutputStream;
 import java.time.Duration;
 import java.time.Instant;
 import java.time.temporal.ChronoUnit;
+import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Comparator;
 import java.util.HashMap;
@@ -65,6 +66,18 @@ class RaftNodeBehaviorLeader extends RaftNodeBehavior {
     static volatile long SNAPSHOT_CHUNK_BYTES = 64 * 1024L;
 
     /**
+     * Minimum spacing between re-sends of the SAME in-flight snapshot chunk to a laggard
+     * that has not replied yet. {@code sentOffset} only ever moves on a follower reply,
+     * so a chunk re-sent without a reply since is byte-for-byte what the wire already
+     * holds: re-sending it at every pacing tick (the 2026-12-02 OOP S4 capture — ~10 full
+     * 64 KB re-sends/sec into a SIGSTOPped peer's full kernel buffer) burns bandwidth and
+     * fills the outbound queue for nothing. A NEW chunk (sentOffset advanced by a reply)
+     * and the first send of a transfer are never paced. Generous on purpose: the follower
+     * only needs ONE copy of a chunk to land, and its offset reply re-anchors the cursor.
+     */
+    static volatile long SNAPSHOT_RESEND_PACE_MS = 500;
+
+    /**
      * In-flight snapshot transfer per laggard, keyed by remote node id. The capture is
      * pinned to a single {@code snapshotSupplier} acquisition at pin time (see the send
      * path): re-running the supplier on every laggard pass would let a changing
@@ -92,6 +105,10 @@ class RaftNodeBehaviorLeader extends RaftNodeBehavior {
         final int boundaryTerm;
         long sentOffset;
         long inFlightEnd;
+        /** Offset the most recently handed-to-wire chunk STARTed at (-1 before the first send). */
+        long lastChunkOffset = -1;
+        /** When that chunk was handed to the wire (null before the first send). */
+        Instant lastChunkSentAt;
 
         SnapshotTransfer(byte[] data, long boundaryIndex, int boundaryTerm) {
             this.data = data;
@@ -212,6 +229,18 @@ class RaftNodeBehaviorLeader extends RaftNodeBehavior {
             if (c.getRemoteNodeId() == null) {
                 return;
             }
+            // A DEAD connection (peer closed it, or a writer failure marked it down) never
+            // delivers: its sends are dropped silently by the channel implementation, yet it
+            // still passes every gate below (they only look at lastSent/lastAck) and it still
+            // holds the shared per-nodeId snapshot transfer and its pace budget. This is the
+            // S6 wedge: the leader's boot dial to 9301 went EOF at 16 s, but its position in
+            // the list kept winning every 500 ms pace slot -- each "Sending snapshot chunk"
+            // logged, each chunk silently dropped into the dead channel -- starving the live
+            // accepted re-dials until the run's end and leaving the reborn 9301 with no
+            // snapshot at all. Skip it this pass; the eviction after the forEach removes it.
+            if (c.isDead()) {
+                return;
+            }
             if (!c.shouldSendNextEntries(heartbeatTimeoutMillis)) {
                 LOGGER.debug("{} Still waiting for ack before send entries to {} - last send {}, receive {}", self.id, c.getRemoteNodeId(), c.getLastEntriesSent(), c.getLastEntriesAcknowledged());
                 return;
@@ -293,22 +322,41 @@ class RaftNodeBehaviorLeader extends RaftNodeBehavior {
                     }
                 }
                 if (transfer != null) {
-                    final long end = Math.min(transfer.sentOffset + SNAPSHOT_CHUNK_BYTES, transfer.data.length);
+                    final long chunkStart = transfer.sentOffset;
+                    // PACE CAP on re-sends of the SAME in-flight chunk (SNAPSHOT_RESEND_PACE_MS):
+                    // sentOffset only moves on a follower reply, so if the chunk we would send
+                    // is the one we already handed to the wire less than the pace ago, the wire
+                    // already holds it — skip. The follower's reply re-anchors the cursor, and
+                    // the next pass (this connection's lastEntriesSent was NOT advanced, so the
+                    // reschedule still lands ~heartbeatTimeoutMillis out) re-tries. A new chunk
+                    // or the first send of a transfer is never held.
+                    final boolean sameChunkPaced = chunkStart == transfer.lastChunkOffset
+                            && transfer.lastChunkSentAt != null
+                            && Duration.between(transfer.lastChunkSentAt, Instant.now()).toMillis()
+                                    < SNAPSHOT_RESEND_PACE_MS;
+                    if (sameChunkPaced) {
+                        LOGGER.debug("{} Holding re-send of snapshot chunk [{}..{}) to {} (within {} ms pace)",
+                                self.id, chunkStart, transfer.inFlightEnd, nodeId, SNAPSHOT_RESEND_PACE_MS);
+                        return; // inside the forEach lambda: same "continue" as the chunk send below
+                    }
+                    final long end = Math.min(chunkStart + SNAPSHOT_CHUNK_BYTES, transfer.data.length);
                     final boolean done = end >= transfer.data.length;
                     final byte[] chunk = transfer.data.length == 0
                             ? transfer.data
-                            : Arrays.copyOfRange(transfer.data, (int) transfer.sentOffset, (int) end);
+                            : Arrays.copyOfRange(transfer.data, (int) chunkStart, (int) end);
                     LOGGER.debug("{} Sending snapshot chunk [{}..{}) of {} bytes to {} (done={})",
-                            self.id, transfer.sentOffset, end, transfer.data.length, nodeId, done);
+                            self.id, chunkStart, end, transfer.data.length, nodeId, done);
                     c.sendInstallSnapshot(new InstallSnapshot(
                             term,
                             self.getId(),
                             transfer.boundaryIndex,
                             transfer.boundaryTerm,
-                            transfer.sentOffset,
+                            chunkStart,
                             chunk,
                             done));
                     transfer.inFlightEnd = end;
+                    transfer.lastChunkOffset = chunkStart;
+                    transfer.lastChunkSentAt = Instant.now();
                     c.setLastEntriesSent(Instant.now());
                     return; // inside the forEach lambda: this is the "continue" for this connection
                 }
@@ -335,6 +383,41 @@ class RaftNodeBehaviorLeader extends RaftNodeBehavior {
                     entries));
             c.setLastEntriesSent(Instant.now());
         });
+
+        // Evict the connections the skip above found dead: they must leave the list, not just
+        // lose this pass.
+        //   (a) hasNodeConnection is address-based, so a lingering dead entry keeps its node
+        //       "already connected" forever and newConnection throws "Node ... already has a
+        //       connection" the moment the node re-dials (S6: the leader could never re-dial
+        //       9301 once its boot dial went dead); and
+        //   (b) a dead entry's stale (term, index) view poisons a NEW snapshot transfer
+        //       captured while the laggard gate still sees it (S6: transfer B was captured
+        //       with the zombie's index=0 view and advertised a 1332-entry gap to the live
+        //       re-dial that never got a chunk of it).
+        // Removal mirrors disconnectFromInternal: drop under the list monitor, close outside
+        // it, same instanceof guard so channel-less test stubs (isDead() defaults to false,
+        // so they are never selected here) are handled exactly as there.
+        final List<NodeConnectionOutbound> deadConnections = new ArrayList<>();
+        synchronized (self.activeConnections) {
+            self.activeConnections.removeIf(c -> {
+                final boolean dead = c.isDead();
+                if (dead) {
+                    deadConnections.add(c);
+                }
+                return dead;
+            });
+        }
+        for (final NodeConnectionOutbound c : deadConnections) {
+            LOGGER.info("{} Evicting dead connection to {} (it could never deliver; the peer must re-dial)",
+                    self.id, c.getRemoteNodeAddress().getAddress());
+            if (c instanceof NodeConnectionOutboundImpl impl) {
+                try {
+                    impl.close();
+                } catch (Throwable t) {
+                    LOGGER.warn("{} Tearing down the dead channel to {} failed", self.id, c.getRemoteNodeAddress().getAddress(), t);
+                }
+            }
+        }
 
         // A connection with no replica identity (remoteNodeId == null) is NOT a replica:
         // the B4 wire client's first frame is a cache verb — no Introduction — so its
@@ -385,12 +468,29 @@ class RaftNodeBehaviorLeader extends RaftNodeBehavior {
         // connections only (replicas is non-empty here): an unbound client connection's
         // lastEntriesSent is never advanced by the send pass, so including it would pin
         // the min to Instant.EPOCH and the reschedule to 0 ms.
+        //
+        // Only replicas whose retry is still PENDING (lastSent + timeout in the future)
+        // may set the target. A bound-but-dead or wedged replica (SIGKILLed but still
+        // sitting in activeConnections, lastEntriesSent frozen far in the past) must not
+        // pin the min and collapse the reschedule to 0 ms: with a 0 ms delay the single
+        // node executor then runs onHeartbeatTimeout -> appendEntries back-to-back,
+        // ~100k iterations/s, each logging the wait/pace lines and re-scheduling at 0 ms
+        // again. Captured 2026-12-02 (STRESS-CHAOS.md §9 S6, node-9302-1.log):
+        // 14,487,608 lines / 2.7 GB in 5 min — enough to starve disk I/O and stall the
+        // harness' own log scans (a 15 s election deadline took 4+ min to poll). This
+        // floor costs nothing: the pass above ALREADY retried every stale replica this
+        // cycle (or held it behind the 500 ms snapshot-pace cap), and the next pass —
+        // one full heartbeat period later — retries it again, exactly the heartbeat
+        // cadence the 50 ms timeout was chosen for. A healthy acking replica always has
+        // a future retry target, so prompt sub-50 ms rescheduling for live replicas is
+        // unchanged.
+        final Instant now = Instant.now();
         final int targetTimeoutMillis = replicas.stream()
                 .map(NodeCommunicationState::getLastEntriesSent)
+                .filter(sent -> sent.plus(heartbeatTimeoutMillis, ChronoUnit.MILLIS).isAfter(now))
                 .min(Instant::compareTo)
                 .map(minTime -> {
-                    final Instant targetTime = minTime.plus(heartbeatTimeoutMillis, ChronoUnit.MILLIS);
-                    final long targetMillis = Duration.between(Instant.now(), targetTime).toMillis();
+                    final long targetMillis = Duration.between(now, minTime.plus(heartbeatTimeoutMillis, ChronoUnit.MILLIS)).toMillis();
                     if (targetMillis < 0) {
                         return 0;
                     }
@@ -399,7 +499,7 @@ class RaftNodeBehaviorLeader extends RaftNodeBehavior {
                     }
                     return (int) targetMillis;
                 })
-                .orElse(0);
+                .orElse(heartbeatTimeoutMillis); // every replica stale: one full heartbeat period, never 0
 
         final Executor delayedExecutor = CompletableFuture.delayedExecutor(targetTimeoutMillis, TimeUnit.MILLISECONDS, this.self.nodeExecutor);
         heartbeatTimeout = CompletableFuture.runAsync(this::onHeartbeatTimeout, delayedExecutor);
@@ -761,6 +861,11 @@ class RaftNodeBehaviorLeader extends RaftNodeBehavior {
         LOGGER.debug("{} Follower {} reported snapshot cursor {} (in-flight end {}) - resuming transfer from byte {}",
                 self.getId(), nodeId, responseOffset, transfer.inFlightEnd, responseOffset);
         transfer.sentOffset = responseOffset;
+        // A reply re-anchors the cursor: clear the re-send pace so that even a "start over"
+        // reply (cursor back to the very chunk we already handed to the wire) retransmits
+        // immediately — the pace only throttles re-sends with NO reply since (the SIGSTOP
+        // wedge of 2026-12-02), never a re-send the follower explicitly asked for.
+        transfer.lastChunkSentAt = null;
 
         // A reply is proof the follower is live and responsive: open the pacing gate
         // so the next chunk (re)send need not wait out the heartbeat window.
