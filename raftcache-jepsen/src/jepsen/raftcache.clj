@@ -89,7 +89,7 @@
                  "FAKETIME_DONT_FAKE_MONOTONIC" "1"}
             env-str (str/join " " (map (fn [[k v]] (str k "=" v)) env))]
         (c/exec :sh :-c (str "cd /tmp && setsid env " env-str
-                             " /opt/java/openjdk/bin/java --sun-misc-unsafe-memory-access=allow -Xmx512m"
+                             " /opt/java/openjdk/bin/java --sun-misc-unsafe-memory-access=allow -Xmx" (:node-heap test)
                              " -jar " jar " server >> " logfile " 2>&1 < /dev/null &"))))
     [:started node]))
 
@@ -315,7 +315,7 @@
   (let [req (cond-> (-> (PutRequest/newBuilder)
                         (.setSession (write-session client))
                         (.setKey key)
-                        (.setValue (ByteString/copyFromUtf8 (str value))))
+                        (.setValue (if (instance? ByteString value) value (ByteString/copyFromUtf8 (str value)))))
               if-version (.setIfVersion if-version)
               ttl-ms (.setTtlMs ttl-ms))]
     (expired! client (call client #(.put % (.build req))))))
@@ -387,10 +387,119 @@
 
             :else (do (Thread/sleep 250) (recur (inc i)))))))
 
+;; The hammer workload: load far beyond what Knossos could check, each client on keys only it
+;; touches, so it knows what every key must hold and checks each answer on the spot. A history
+;; op is one burst of many requests, and records only counts and any mismatches.
+
+(def hammer-slots
+  "Keys each hammer client cycles through."
+  200)
+
+(def hammer-ttl-ms
+  "Every hammer write expires after this, so keys a client gives up on don't pile up."
+  600000)
+
+(def hammer-ids (atom 0))
+
+(defn hammer-key [id slot generation]
+  (str "h" id "." slot "." generation))
+
+(defn hammer-value
+  "Random bytes, 1 to max-bytes of them: a corrupted value can't match by chance."
+  [max-bytes]
+  (let [b (byte-array (inc (rand-int max-bytes)))]
+    (.nextBytes (java.util.concurrent.ThreadLocalRandom/current) b)
+    (ByteString/copyFrom b)))
+
+(defn hammer-burst
+  "Sends requests back to back for burst-ms: reads, puts, compare-and-set puts on the version
+  last written, and deletes conditional on it, each on one of this client's keys. Every answer
+  must match what this client last wrote there: the same bytes at the same version, or absent.
+  A write whose outcome is unknown retires its key (a new generation takes the slot), since it
+  may still apply later; so does a key old enough that its TTL may be running out."
+  [client {:keys [burst-ms max-bytes]}]
+  (let [st (:hammer client)
+        id (:id @st)
+        until (+ (System/nanoTime) (* burst-ms 1000000))
+        stats (atom {:reads 0 :puts 0 :cas 0 :deletes 0 :failed 0 :retired 0 :mismatches []})
+        bump! (fn [k] (swap! stats update k inc))
+        mismatch! (fn [m] (swap! stats update :mismatches #(if (< (count %) 20) (conj % m) %)))]
+    (loop []
+      (when (< (System/nanoTime) until)
+        (let [slot (rand-int hammer-slots)
+              s (get-in @st [:slots slot] {:gen 0 :value nil :version 0})
+              k (hammer-key id slot (:gen s))
+              now (System/nanoTime)
+              save! (fn [s'] (swap! st assoc-in [:slots slot] (merge s s')))
+              retire! (fn [] (bump! :retired) (save! {:gen (inc (:gen s)) :value nil :version 0 :at nil}))
+              written! (fn [v r] (save! {:value v :version (.getVersion (.getWritten r)) :at now}))
+              p (rand)]
+          (if (and (:at s) (> (- now (:at s)) (* 1000000 (- hammer-ttl-ms 30000))))
+            (retire!)
+            (try
+              (cond
+                (< p 0.4)
+                (let [r (get-key client k)
+                      got (when (.getFound r) (.getValue r))
+                      got-version (if got (.getVersion r) 0)]
+                  (bump! :reads)
+                  (when-not (and (= got (:value s)) (= got-version (:version s)))
+                    (mismatch! {:op :read :key k
+                                :expected-version (:version s) :got-version got-version
+                                :expected-bytes (some-> ^ByteString (:value s) .size)
+                                :got-bytes (some-> ^ByteString got .size)
+                                :same-bytes? (= got (:value s))})))
+
+                (< p 0.7)
+                (let [v (hammer-value max-bytes)
+                      r (put! client k v {:ttl-ms hammer-ttl-ms})]
+                  (bump! :puts)
+                  (if (.hasWritten r) (written! v r) (retire!)))
+
+                (< p 0.9)
+                (let [v (hammer-value max-bytes)
+                      r (put! client k v {:ttl-ms hammer-ttl-ms :if-version (:version s)})]
+                  (bump! :cas)
+                  (cond (.hasWritten r) (written! v r)
+                        (.hasConditionFailed r)
+                        (do (mismatch! {:op :cas :key k :expected-version (:version s)
+                                        :current-version (.getCurrentVersion (.getConditionFailed r))})
+                            (retire!))
+                        :else (retire!)))
+
+                :else
+                (let [r (delete! client k (when (:value s) (:version s)))]
+                  (bump! :deletes)
+                  (cond (.hasDeleted r)
+                        (do (when (not= (.getExisted (.getDeleted r)) (some? (:value s)))
+                              (mismatch! {:op :delete :key k :expected-version (:version s)
+                                          :existed (.getExisted (.getDeleted r))}))
+                            (save! {:value nil :version 0 :at nil}))
+                        (.hasConditionFailed r)
+                        (do (mismatch! {:op :delete :key k :expected-version (:version s)
+                                        :current-version (.getCurrentVersion (.getConditionFailed r))})
+                            (retire!))
+                        :else (retire!))))
+              (catch StatusRuntimeException e
+                (bump! :failed)
+                (swap! stats update-in [:failures (str (.getCode (.getStatus e))
+                                                       (some->> (error-detail e) (.getCode) (str "/")))]
+                       (fnil inc 0))
+                ;; A node that's down refuses at once: don't spin on it.
+                (Thread/sleep 20)
+                ;; A failed read changes nothing. A write that may have applied retires the key.
+                (when (and (>= p 0.4)
+                           (not (contains? definitely-not-applied (some-> (error-detail e) (.getCode))))
+                           (not (never-sent? e)))
+                  (retire!))))))
+        (recur)))
+    @stats))
+
 (defrecord Client [node channels session seq]
   client/Client
   (open! [this test node]
-    (assoc this :node node :channels (atom {}) :session (atom 0) :seq (atom 0)))
+    (assoc this :node node :channels (atom {}) :session (atom 0) :seq (atom 0)
+                :hammer (atom {:id (swap! hammer-ids inc) :slots {}})))
 
   (setup! [this test])
 
@@ -431,7 +540,10 @@
 
           :read-all (assoc op :type :ok :value (read-all this))
 
-          :converge (assoc op :type :ok :value (converge test)))
+          :converge (assoc op :type :ok :value (converge test))
+
+          :hammer (assoc op :type :ok :value (hammer-burst this {:burst-ms  (:hammer-burst-ms test)
+                                                                 :max-bytes (:hammer-max-bytes test)})))
         (catch StatusRuntimeException e
           (let [code (.getCode (.getStatus e))
                 d (some-> (error-detail e) (.getCode))
@@ -713,6 +825,27 @@
          :by-f   (frequencies (map :f crashed))
          :first  (some-> (first crashed) (select-keys [:process :f :value :error]))}))))
 
+;; Sums the hammer bursts. Any mismatch fails: a read that didn't return the client's own last
+;; write (bytes and version), or a conditional write or delete refused at the version it last
+;; wrote.
+(defn hammer-checker
+  [threads]
+  (reify checker/Checker
+    (check [_ test history opts]
+      (let [bursts (map :value (h/oks (h/filter-f :hammer history)))
+            totals (reduce (fn [acc b] (merge-with (fn [x y] (if (map? x) (merge-with + x y) (+ x y)))
+                                                   acc (dissoc b :mismatches)))
+                           {:reads 0 :puts 0 :cas 0 :deletes 0 :failed 0 :retired 0 :failures {}}
+                           bursts)
+            mismatches (mapcat :mismatches bursts)
+            requests (+ (:reads totals) (:puts totals) (:cas totals) (:deletes totals))]
+        (merge totals
+               {:valid?           (if (zero? threads) true (and (empty? mismatches) (pos? requests)))
+                :bursts           (count bursts)
+                :requests         requests
+                :mismatch-count   (count mismatches)
+                :mismatches       (vec (take 50 mismatches))})))))
+
 (defn convergence-checker
   "At rest, the replicas' state digests at one applied index are identical."
   []
@@ -738,28 +871,26 @@
 (def lost-writes-threads 2)
 
 (defn workloads
-  "The client generator: ttl-threads on the TTL workload, lost-writes-threads adding keys, and
-  the rest on registers."
+  "The client generator: --hammer-threads on hammer bursts, ttl-threads on the TTL workload,
+  lost-writes-threads adding keys, and the rest on registers."
   [opts]
-  (let [ttl-ms (:ttl-ms opts)]
-    (gen/reserve
-      ttl-threads
-      (independent/concurrent-generator
-        1 (range)
-        (fn [_] [{:type :invoke :f :ttl-write :value ttl-ms}
-                 (->> (repeat {:type :invoke :f :ttl-read})
-                      (gen/stagger 0.2)
-                      (gen/time-limit (/ (+ ttl-ms 3000) 1000.0)))]))
-
-      lost-writes-threads
-      (->> (fn [_ _] {:type :invoke :f :add :value (swap! added inc)})
-           (gen/stagger (/ (:add-rate opts))))
-
-      (independent/concurrent-generator
-        (:per-key-concurrency opts) (range)
-        (fn [_] (->> (gen/mix [r r w w d cas cas cas-d])
-                     (gen/stagger (/ (:rate opts)))
-                     (gen/limit (:ops-per-key opts))))))))
+  (let [ttl-ms (:ttl-ms opts)
+        hammer (when (pos? (:hammer-threads opts))
+                 [(:hammer-threads opts) (repeat {:type :invoke :f :hammer})])
+        ttl (independent/concurrent-generator
+              1 (range)
+              (fn [_] [{:type :invoke :f :ttl-write :value ttl-ms}
+                       (->> (repeat {:type :invoke :f :ttl-read})
+                            (gen/stagger 0.2)
+                            (gen/time-limit (/ (+ ttl-ms 3000) 1000.0)))]))
+        adds (->> (fn [_ _] {:type :invoke :f :add :value (swap! added inc)})
+                  (gen/stagger (/ (:add-rate opts))))
+        registers (independent/concurrent-generator
+                    (:per-key-concurrency opts) (range)
+                    (fn [_] (->> (gen/mix [r r w w d cas cas cas-d])
+                                 (gen/stagger (/ (:rate opts)))
+                                 (gen/limit (:ops-per-key opts)))))]
+    (apply gen/reserve (concat hammer [ttl-threads ttl lost-writes-threads adds registers]))))
 
 (defn raftcache-test [opts]
   (reset! added -1)
@@ -772,7 +903,8 @@
           :client      (map->Client {})
           :nemesis     (raftcache-nemesis)
           ;; Two groups of register clients, plus the other workloads' threads.
-          :concurrency (+ (* 2 (:per-key-concurrency opts)) ttl-threads lost-writes-threads)
+          :concurrency (+ (* 2 (:per-key-concurrency opts)) ttl-threads lost-writes-threads
+                          (:hammer-threads opts))
           :checker     (checker/compose
                          {:perf        (checker/perf)
                           :exceptions  (checker/unhandled-exceptions)
@@ -785,6 +917,7 @@
                                                   :timeline (timeline/html)})))
                           :ttl         (only #{:ttl-write :ttl-read} (ttl-checker (:ttl-ms opts) 1000))
                           :lost-writes (lost-writes-checker)
+                          :hammer      (hammer-checker (:hammer-threads opts))
                           :convergence (convergence-checker)})
           :generator   (gen/phases
                          (->> (workloads opts)
@@ -807,6 +940,15 @@
                          "IGNORE_VERSION_CHECK could pass")
     :default 100 :parse-fn parse-double]
    [nil "--add-rate HZ" "Keys per second the lost-writes workload adds" :default 20 :parse-fn parse-double]
+   [nil "--hammer-threads N" (str "Clients sending unrecorded bursts of requests to keys of their own, each "
+                                  "answer checked on the spot: load beyond what Knossos can check")
+    :default 0 :parse-fn parse-long :validate [#(>= % 0) "must not be negative"]]
+   [nil "--hammer-burst-ms MS" "How long each hammer burst runs (one history op)" :default 1000
+    :parse-fn parse-long :validate [pos? "must be positive"]]
+   [nil "--hammer-max-bytes N" "Largest hammer value; sizes are random from 1 byte up" :default 4096
+    :parse-fn parse-long :validate [pos? "must be positive"]]
+   [nil "--node-heap SIZE" "Each server's -Xmx" :default "512m"
+    :validate [#(re-matches #"[0-9]+[mg]" %) "like 512m or 1g"]]
    [nil "--ops-per-key N" "Operations on each register key before moving on" :default 100 :parse-fn parse-long]
    [nil "--per-key-concurrency N" "Clients working on one register key at a time" :default 5 :parse-fn parse-long]
    [nil "--mutation NAME" (str "Run the servers with a deliberately reintroduced bug (a TestMutation or "

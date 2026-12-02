@@ -11,4 +11,4 @@
                  [com.google.protobuf/protobuf-java "3.25.5"]]
   :resource-paths ["/raftcache/proto-classes"]
   :main jepsen.raftcache
-  :jvm-opts ["-Xmx3g" "-Djava.awt.headless=true"])
+  :jvm-opts ["-Xmx4g" "-Djava.awt.headless=true"])
