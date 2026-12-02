@@ -33,6 +33,7 @@ services:
     volumes:
       - ../project.clj:/jepsen/project.clj:ro
       - ../src:/jepsen/src:ro
+      - ../test:/jepsen/test:ro
       - ./store:/jepsen/store
       - ./secret:/secret:ro
       - ../../raftcache-proto/target/classes:/raftcache/proto-classes:ro

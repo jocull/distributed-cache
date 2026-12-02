@@ -57,6 +57,10 @@ raftcache-jepsen/run.sh --db-nodes 7 --time-limit 28800 --hammer-threads 16 \
 mvn -Pjepsen verify                             # the same, from Maven
 ```
 
+`run.sh` first runs the checkers' unit tests (`test/`), which give each checker small
+hand-written histories it must pass or fail. `raftcache-jepsen/test.sh` runs only those, in
+about a minute, with no DB nodes.
+
 `results.edn` in `docker/store/latest/` has one entry per check (`:registers`, `:ttl`,
 `:lost-writes`, `:hammer`, `:convergence`), and `:valid? true` overall means a pass. Each node's log, its
 final `/metrics` (transport drops and rejections, elections, compactions) and `raftcache status`

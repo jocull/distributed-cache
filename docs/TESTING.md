@@ -11,6 +11,7 @@ Every way raftcache gets tested, from the unit tests to the chaos game day. Runb
 | Fuzzing | `JAZZER_FUZZ=1 mvn -pl raftcache-fuzz test ...` | as long as you like | JDK | Decoders reject bad bytes instead of crashing |
 | Container suite | `mvn -Pcontainers verify` | minutes | Docker | The real image: clusters, faults, membership changes, linearizable histories |
 | **Jepsen** | `raftcache-jepsen/run.sh [--db-nodes 7]` | ~7 min | Docker | Independent checks (linearizable registers with deletes, TTLs never early, no lost acknowledged write, identical replicas) under up to three overlapping faults: partitions of every shape, packet loss, corruption and delay, kills, pauses, leaves, clock jumps |
+| Jepsen checkers' unit tests | `raftcache-jepsen/test.sh` | ~1 min | Docker | Each checker (hammer, batched registers, in-turn) passes and fails hand-written histories; also run first by `run.sh` |
 | Jepsen, compaction under faults | `raftcache-jepsen/run.sh --compact-every 20` | ~7 min | Docker | The same, snapshotting every half second |
 | **Chaos game day** | `docker/chaos/gameday.sh` | ~5 min | Docker | Ten failure scenarios under load: recovery time, errors, latency, identical replicas, no lost writes |
 | **Soak** | `docker/chaos/soak.sh` | 10 min (`--duration 72h`) | Docker | Steady load and periodic faults with no leaks, drift or slowdown |

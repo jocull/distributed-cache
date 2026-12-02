@@ -36,6 +36,8 @@ fi
 compose() { docker compose -f "$here/docker/compose.yaml" -p raftcache-jepsen $profile "$@"; }
 compose up -d --build --quiet-pull
 trap 'compose down -t 1 >/dev/null 2>&1' EXIT
+# The checkers' unit tests first: a broken checker would make the run's verdict meaningless.
+compose exec -T control lein test
 status=0
 compose exec -T control lein run test --nodes $nodes --username root \
   --ssh-private-key /secret/id_rsa --time-limit 180 "$@" || status=$?
