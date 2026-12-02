@@ -48,7 +48,8 @@ import java.util.concurrent.TimeUnit;
  * <p>On any bar failure — whether inside {@link #verify} or reported from a scenario via
  * {@link #fail(String, DriverOptions, WorkloadDriver.RunReport, DurabilityLedger, List)}
  * (bars that are measured mid-run, like S1's ≤ 5 s re-election, which cannot be re-checked
- * after the run ends) — a structured dump lands in
+ * after the run ends), or {@link #fail(String, List)} (bars a scenario measured with no
+ * driver at all, like P1's cross-client read-your-writes) — a structured dump lands in
  * {@code target/chaos-dump-&lt;scenario&gt;.txt} (scenario, options/report, ledger counters +
  * bounded samples of abandons and impossible values, the failure lines), a WARN is logged,
  * and an {@link AssertionError} carries the first few failure lines so the JUnit output is
@@ -200,7 +201,26 @@ public final class StressVerifier {
      */
     public void fail(String scenario, DriverOptions options, WorkloadDriver.RunReport report,
                      DurabilityLedger ledger, List<String> failures) {
-        final String dump = dump(scenario, options, report, ledger, failures);
+        failWithDump(scenario, dump(scenario, options, report, ledger, failures), failures,
+                "abandoned=" + ledger.abandoned() + ", rawViolations=" + ledger.rawViolations());
+    }
+
+    /**
+     * {@link #fail(String, DriverOptions, WorkloadDriver.RunReport, DurabilityLedger, List)}
+     * for bars the scenario measured itself and which carry no workload driver at all — the
+     * cross-client read-your-writes bars (P1): same dump file, WARN, and AssertionError,
+     * without the options/report/ledger sections those bars have nothing to report.
+     *
+     * @param scenario the scenario name (the dump file is {@code chaos-dump-<scenario>.txt})
+     * @param failures the bar failures, in the order they were found (first 5 shown later)
+     * @throws AssertionError always, after the dump has been written
+     */
+    public void fail(String scenario, List<String> failures) {
+        failWithDump(scenario, dump(scenario, failures), failures,
+                "(cross-client bars — no driver report)");
+    }
+
+    private void failWithDump(String scenario, String dump, List<String> failures, String context) {
         try {
             Files.createDirectories(dumpDir);
         } catch (IOException e) {
@@ -213,10 +233,8 @@ public final class StressVerifier {
             LOGGER.warn("{}: could not write failure dump {}: {}", scenario, dumpPath, e);
             dumpPath = Path.of("(write failed: " + e.getMessage() + ")");
         }
-        LOGGER.warn("{} FAILED the bars — {} failure(s), first {} shown; "
-                        + "abandoned={}, rawViolations={}; dump: {}",
-                scenario, failures.size(), Math.min(failures.size(), FAILURE_CAP),
-                ledger.abandoned(), ledger.rawViolations(), dumpPath);
+        LOGGER.warn("{} FAILED the bars — {} failure(s), first {} shown; {}; dump: {}",
+                scenario, failures.size(), Math.min(failures.size(), FAILURE_CAP), context, dumpPath);
         final String head = String.join("\n", failures.subList(0, Math.min(5, failures.size())));
         throw new AssertionError(scenario + " failed the bars (" + failures.size()
                 + " failure(s); first 5:\n" + head + "\nfull dump: " + dumpPath);
@@ -247,6 +265,17 @@ public final class StressVerifier {
             ledger.abandonedSamples().forEach(s -> sb.append("  ").append(s).append('\n'));
         }
         sb.append("--- local-view mismatches (bounded to ").append(Math.min(failures.size(), FAILURE_CAP))
+                .append(" of ").append(failures.size()).append(") ---\n");
+        failures.stream().limit(FAILURE_CAP).forEach(s -> sb.append("  ").append(s).append('\n'));
+        return sb.toString();
+    }
+
+    /** The failure-only dump — the same shape, minus the driver sections the cross-client bars lack. */
+    private String dump(String scenario, List<String> failures) {
+        final StringBuilder sb = new StringBuilder(4096);
+        sb.append("STRESS-CHAOS failure dump — scenario ").append(scenario)
+                .append(" @ ").append(Instant.now()).append('\n');
+        sb.append("--- bar failures (bounded to ").append(Math.min(failures.size(), FAILURE_CAP))
                 .append(" of ").append(failures.size()).append(") ---\n");
         failures.stream().limit(FAILURE_CAP).forEach(s -> sb.append("  ").append(s).append('\n'));
         return sb.toString();
