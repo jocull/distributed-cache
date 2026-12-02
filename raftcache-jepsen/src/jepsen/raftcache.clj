@@ -352,8 +352,10 @@
         (do (Thread/sleep 500) (recur (inc i)))
         (:ok r)))))
 
-;; The keys added by the lost-writes workload so far (the highest number used).
+;; Numbers for the lost-writes workload's keys. Jepsen calls generator functions speculatively,
+;; so many numbers are drawn and never used: the client records the ones it actually tried.
 (def added (atom -1))
+(def tried (atom #{}))
 
 (defn read-all
   "Reads back every key the lost-writes workload tried to add, in parallel chunks: the numbers
@@ -364,7 +366,7 @@
                 (cond (= v absent) acc
                       (= v i) (update acc :present conj i)
                       :else (update acc :wrong conj [i v]))))
-        chunks (partition-all 1000 (range (inc @added)))
+        chunks (partition-all 1000 (sort @tried))
         parts (doall (pmap (fn [chunk] (reduce one {:present [] :wrong []} chunk))
                            chunks))]
     {:present (into (sorted-set) (mapcat :present parts))
@@ -424,7 +426,8 @@
           :ttl-read (assoc op :type :ok :value (independent/tuple k (value-of (get-key this (str "t" k)))))
 
           ;; The lost-writes workload: key sN holds N, forever.
-          :add (written op (put! this (str "s" (:value op)) (:value op) {}))
+          :add (do (swap! tried conj (:value op))
+                   (written op (put! this (str "s" (:value op)) (:value op) {})))
 
           :read-all (assoc op :type :ok :value (read-all this))
 
@@ -760,6 +763,7 @@
 
 (defn raftcache-test [opts]
   (reset! added -1)
+  (reset! tried #{})
   (merge tests/noop-test
          opts
          {:name        "raftcache"
