@@ -6,13 +6,14 @@ Clients use the gRPC stubs generated from `raftcache-proto`, plaintext.
 
 ## What it checks
 
-Four workloads run at once, each with its own checker. The test passes only if all four do.
+Four workloads run at once, each with its own checker, plus an optional fifth for load (`hammer`). The test passes only if every one does.
 
 | Check | Workload | Fails when |
 |---|---|---|
 | `registers` | One register per key: read, write, delete, compare-and-set (including put-if-absent), conditional delete. Compare-and-set is a linearizable read and then a put conditional on the version read. | Knossos finds the history isn't linearizable. Absent keys read as -1, so reads of deleted and never-written keys are checked too. |
 | `ttl` | Each key is written once with a 4 s TTL (`--ttl-ms`), then read every 200 ms until 3 s after the TTL. | A key reads as absent after its write was acknowledged but before its TTL ran out (counted from when the write was invoked, less 1 s of slack for a deposed leader's stamps). Also fails when a key holds a value it wasn't given. Keys still present after their TTL are only counted (`late-count`), because time without a leader legitimately extends TTLs. |
 | `lost-writes` | A stream of unique keys, each written once and never touched again. After every fault is healed, each one is read back. | An acknowledged key is missing or holds the wrong value. |
+| `hammer` (with `--hammer-threads N`) | Clients send back-to-back bursts of reads, puts, compare-and-set puts and conditional deletes, each on keys only that client touches, with random values up to `--hammer-max-bytes` (4 KB). One history op is one burst of about a second. | A read doesn't return exactly what the client last wrote there (the same bytes at the same version, or absent), or a compare-and-set or conditional delete at the version it last wrote is refused. A write whose outcome is unknown retires its key, since it may still apply later; keys expire after 10 minutes. |
 | `convergence` | At rest, every node's state digest, taken when all nodes are at the same applied index. | The replicas differ, or they never line up at one index. |
 
 ## Faults
@@ -51,11 +52,13 @@ raftcache-jepsen/run.sh --time-limit 600 --max-faults 2
 raftcache-jepsen/run.sh --faults ring,bridge,leader-deaf,leader-mute
 raftcache-jepsen/run.sh --compact-every 20      # snapshot every 20 entries: compaction and snapshot installs under every fault
 raftcache-jepsen/run.sh --mutation IGNORE_VERSION_CHECK   # a reintroduced bug: must fail
+raftcache-jepsen/run.sh --db-nodes 7 --time-limit 28800 --hammer-threads 16 \
+  --node-heap 384m --add-rate 5                 # 8 hours under load (see below)
 mvn -Pjepsen verify                             # the same, from Maven
 ```
 
 `results.edn` in `docker/store/latest/` has one entry per check (`:registers`, `:ttl`,
-`:lost-writes`, `:convergence`), and `:valid? true` overall means a pass. Each node's log, its
+`:lost-writes`, `:hammer`, `:convergence`), and `:valid? true` overall means a pass. Each node's log, its
 final `/metrics` (transport drops and rejections, elections, compactions) and `raftcache status`
 are saved under `docker/store/latest/nN/`.
 
@@ -69,8 +72,19 @@ win an election, which restarted nodes (empty learners) and pre-vote make rare; 
 catches it. `WALL_CLOCK_STAMPS` fails the `ttl` check, and `IGNORE_VERSION_CHECK` fails
 `registers`.
 
+The registers can't take much more load: Knossos checks each key's history, and the
+independent checker holds every register op in memory for that. For load, add hammer clients:
+on 7 nodes, 16 of them send about 8,000 requests a second (most of an 18-core machine) while
+adding only one history op per client a second. `--node-heap` sets the servers' `-Xmx` (512m).
+
+Memory is what limits long runs. Under hammer load each server's heap fills to its `-Xmx`, plus
+about 150 MB outside the heap, and the lost-writes keys are never deleted. Seven 512m nodes
+come to about 5 GB, more than a Docker VM with 8 GB and other containers can spare. For 8
+hours, `--node-heap 384m --add-rate 5` keeps the seven near 3 GB (about 144,000 lost-writes
+keys by the end).
+
 The client concurrency is fixed by the workloads: two groups of `--per-key-concurrency`
-register clients (5 each), 3 TTL clients and 2 lost-writes clients. Jepsen's `--concurrency`
+register clients (5 each), 3 TTL clients, 2 lost-writes clients and the hammer clients. Jepsen's `--concurrency`
 option is ignored.
 
 Don't rebuild `raftcache-server` while a run is going: the nodes run the jar from

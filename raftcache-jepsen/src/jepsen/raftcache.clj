@@ -83,6 +83,9 @@
                  "RAFTCACHE_LEAVE_TIMEOUT_MS"  "20000"
                  "RAFTCACHE_TESTING_MUTATIONS" (or (:mutation test) "")
                  "RAFTCACHE_COMPACTION_EVERY"  (str (:compact-every test))
+                 ;; glibc's per-thread arenas otherwise grow each node's resident memory by
+                 ;; hundreds of MB under load, and seven nodes share one Docker VM.
+                 "MALLOC_ARENA_MAX"            "2"
                  "LD_PRELOAD"                  faketime-lib
                  "FAKETIME_TIMESTAMP_FILE"     faketime-file
                  "FAKETIME_CACHE_DURATION"     "1"
