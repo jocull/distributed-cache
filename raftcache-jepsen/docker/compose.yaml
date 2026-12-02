@@ -24,6 +24,12 @@ services:
     image: raftcache-jepsen-control
     command: sleep infinity
     working_dir: /jepsen
+    # A hard cap, so that a control JVM that outgrows the Docker VM is killed on its own instead
+    # of squeezing every other container. Leave room above JEPSEN_HEAP (4g) for off-heap memory.
+    mem_limit: ${CONTROL_MEM:-5g}
+    # glibc otherwise keeps up to 8 malloc arenas per core, about a gigabyte outside the heap here.
+    environment:
+      MALLOC_ARENA_MAX: "2"
     volumes:
       - ../project.clj:/jepsen/project.clj:ro
       - ../src:/jepsen/src:ro

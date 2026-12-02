@@ -81,7 +81,21 @@ Memory is what limits long runs. Under hammer load each server's heap fills to i
 about 150 MB outside the heap, and the lost-writes keys are never deleted. Seven 512m nodes
 come to about 5 GB, more than a Docker VM with 8 GB and other containers can spare. For 8
 hours, `--node-heap 384m --add-rate 5` keeps the seven near 3 GB (about 144,000 lost-writes
-keys by the end).
+keys by the end). The last phase stops the servers (saving their metrics and status first),
+so that Jepsen has the memory to write the history and check it.
+
+An 8-hour history holds about 14 million ops, 11 million of them on about 56,000 register
+keys. The checkers run one at a time, and the registers are split and checked 2,000 keys at a
+time, so that the control node's heap (`JEPSEN_HEAP`, default 4g) holds one batch, not the whole
+history. Runs over an hour also leave out the latency graphs and the registers' HTML timelines.
+The control container is capped at `CONTROL_MEM` (default 5g). If the analysis still fails,
+check the stored run again on its own, with no DB nodes running:
+
+```sh
+cd raftcache-jepsen
+CONTROL_MEM=4g docker compose -f docker/compose.yaml -p raftcache-jepsen run --rm --no-deps -T \
+  -e JEPSEN_HEAP=3g control lein run analyze -t /jepsen/store/raftcache/<run directory>
+```
 
 The client concurrency is fixed by the workloads: two groups of `--per-key-concurrency`
 register clients (5 each), 3 TTL clients, 2 lost-writes clients and the hammer clients. Jepsen's `--concurrency`

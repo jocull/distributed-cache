@@ -16,7 +16,9 @@
   (kill -9, or leaving) take at most a minority of the nodes down at once: raftcache keeps its
   state in memory, and losing a majority at once loses data by design (docs/PLAN.md D1).
   Partitions and pauses keep memory, so they may cover a majority."
-  (:require [clojure.string :as str]
+  (:require [clojure.pprint :refer [pprint]]
+            [clojure.string :as str]
+            [dom-top.core :refer [bounded-pmap]]
             [clojure.tools.logging :refer [info warn]]
             [jepsen [checker :as checker]
                     [cli :as cli]
@@ -28,7 +30,9 @@
                     [independent :as independent]
                     [nemesis :as nemesis]
                     [net :as net]
-                    [tests :as tests]]
+                    [store :as store]
+                    [tests :as tests]
+                    [util :as util]]
             [jepsen.checker.timeline :as timeline]
             [jepsen.os :as os]
             [knossos.model :as model])
@@ -138,6 +142,14 @@
     (when (> used 250)
       (throw (ex-info (str node " used " used " CPU ticks in 5 s at rest (over half a core)") {})))))
 
+(defn save-final-state!
+  "Saves the local node's metrics and status (transport drops and rejections, elections,
+  compactions) next to its log."
+  []
+  (c/exec :sh :-c (str "curl -s -m 5 localhost:7002/metrics > " metrics-file " || true"))
+  (c/exec :sh :-c (str "/opt/java/openjdk/bin/java --sun-misc-unsafe-memory-access=allow -jar " jar
+                       " status --plaintext --node localhost:7001 > " status-file " 2>&1 || true")))
+
 (defn db []
   (reify
     db/DB
@@ -157,11 +169,9 @@
 
     db/LogFiles
     (log-files [_ test node]
-      ;; The node's metrics and status at the end (transport drops and rejections, elections,
-      ;; compactions), next to its log. Best effort: the node may be down.
-      (c/exec :sh :-c (str "curl -s -m 5 localhost:7002/metrics > " metrics-file " || true"))
-      (c/exec :sh :-c (str "/opt/java/openjdk/bin/java --sun-misc-unsafe-memory-access=allow -jar " jar
-                           " status --plaintext --node localhost:7001 > " status-file " 2>&1 || true"))
+      ;; Normally saved by the last phase, which stops the servers; this covers a run that
+      ;; ended early with them still up.
+      (when (running?) (save-final-state!))
       [logfile metrics-file status-file])))
 
 ;; endregion
@@ -673,6 +683,11 @@
                                               (c/su (c/exec :echo (format "%+d" secs) :> faketime-file))
                                               secs)))))
 
+              ;; The end of the test: Jepsen writes the whole history before tearing the
+              ;; nodes down, and seven running servers can leave too little memory for that.
+              :stop-all (do (on! test nodes (fn [node] (c/su (save-final-state!) (kill! node))))
+                            :stopped)
+
               :reset-clock (do (on! test nodes (fn [_] (c/su (c/exec :echo "+0" :> faketime-file))))
                                :reset)
 
@@ -742,6 +757,52 @@
   (reify checker/Checker
     (check [_ test history opts]
       (checker/check chk test (h/filter-f fs history) opts))))
+
+(defn in-turn
+  "Like checker/compose, but runs the checkers one at a time. A long history is millions of
+  ops, and checking it with every checker at once runs the control node out of memory."
+  [checkers]
+  (reify checker/Checker
+    (check [_ test history opts]
+      (let [results (into {} (for [[k chk] checkers]
+                               (do (info "Checking" k)
+                                   [k (checker/check-safe chk test history opts)])))]
+        (assoc results :valid? (checker/merge-valid (map :valid? (vals results))))))))
+
+(defn independent-in-batches
+  "Like independent/checker, but splits the history batch-size keys at a time, and keeps (and
+  writes under independent/) only the failing keys' results. An 8-hour run has about 56,000
+  register keys: splitting them all at once runs the control node out of memory, and writing two
+  files for each one is slow. One pass over the stored history takes seconds."
+  [batch-size chk]
+  (reify checker/Checker
+    (check [_ test history opts]
+      (let [ks (sort (into #{} (comp (map :value) (filter some?) (map key)) history))
+            check-key (fn [[k h]]
+                        (let [subdir (concat (:subdirectory opts) ["independent" k])
+                              r (checker/check-safe chk test h {:subdirectory subdir :history-key k})]
+                          (when-not (true? (:valid? r))
+                            (store/with-out-file test [subdir "results.edn"] (pprint r))
+                            (store/with-out-file test [subdir "history.edn"] (util/print-history prn h)))
+                          [k r]))
+            failures (reduce
+                       (fn [failures batch]
+                         (info "Checking register keys" (first batch) "to" (last batch) "of" (count ks))
+                         (let [in? (set batch)
+                               shs (independent/subhistories
+                                     batch (h/filter (fn [op] (some-> (:value op) key in?)) history))]
+                           (into failures (remove (comp true? :valid? second))
+                                 (bounded-pmap check-key shs))))
+                       (sorted-map)
+                       (partition-all batch-size ks))]
+        {:valid?        (checker/merge-valid (cons true (map :valid? (vals failures))))
+         :keys          (count ks)
+         :failure-count (count failures)
+         :failures      (into (sorted-map) (take 10 failures))}))))
+
+;; Above this, the latency graphs and the registers' HTML timelines are left out: they hold the
+;; whole history in memory and add nothing to whether the run passed.
+(def graphs-limit-s 3600)
 
 (defn pairs
   "Each completed op with its invocation, from a history of client ops."
@@ -908,20 +969,22 @@
           ;; Two groups of register clients, plus the other workloads' threads.
           :concurrency (+ (* 2 (:per-key-concurrency opts)) ttl-threads lost-writes-threads
                           (:hammer-threads opts))
-          :checker     (checker/compose
-                         {:perf        (checker/perf)
-                          :exceptions  (checker/unhandled-exceptions)
-                          :crashes     (crash-checker)
-                          :registers   (only #{:read :write :delete :cas :cas-delete}
-                                             (independent/checker
-                                               (checker/compose
-                                                 {:linear   (checker/linearizable {:model     (->Register absent)
-                                                                                   :algorithm :linear})
-                                                  :timeline (timeline/html)})))
-                          :ttl         (only #{:ttl-write :ttl-read} (ttl-checker (:ttl-ms opts) 1000))
-                          :lost-writes (lost-writes-checker)
-                          :hammer      (hammer-checker (:hammer-threads opts))
-                          :convergence (convergence-checker)})
+          :checker     (let [graphs? (<= (:time-limit opts) graphs-limit-s)
+                             linear (checker/linearizable {:model (->Register absent) :algorithm :linear})]
+                         (in-turn
+                           (concat
+                             (when graphs? [[:perf (checker/perf)]])
+                             [[:exceptions  (checker/unhandled-exceptions)]
+                              [:crashes     (crash-checker)]
+                              [:registers   (only #{:read :write :delete :cas :cas-delete}
+                                                  (independent-in-batches 2000
+                                                    (if graphs?
+                                                      (checker/compose {:linear linear :timeline (timeline/html)})
+                                                      (checker/compose {:linear linear}))))]
+                              [:ttl         (only #{:ttl-write :ttl-read} (ttl-checker (:ttl-ms opts) 1000))]
+                              [:lost-writes (lost-writes-checker)]
+                              [:hammer      (hammer-checker (:hammer-threads opts))]
+                              [:convergence (convergence-checker)]])))
           :generator   (gen/phases
                          (->> (workloads opts)
                               (gen/nemesis (nemesis-gen {:faults-enabled (:faults opts)
@@ -935,7 +998,9 @@
                          (gen/log "Reading back every added key")
                          (gen/clients {:type :invoke :f :read-all})
                          (gen/log "Comparing the replicas")
-                         (gen/clients {:type :invoke :f :converge}))}))
+                         (gen/clients {:type :invoke :f :converge})
+                         (gen/log "Stopping the servers, leaving their memory to the analysis")
+                         (gen/nemesis {:type :info :f :stop-all}))}))
 
 (def opt-spec
   [[nil "--rate HZ" (str "Register requests per second on each key, across its clients. Races between a "
