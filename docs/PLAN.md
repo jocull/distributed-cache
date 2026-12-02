@@ -113,6 +113,14 @@ Each layer catches a different class of bug, so we need all of them.
 
 CI gates: unit + property + a short DST run on every PR; long DST + integration overnight; Jepsen and soak per release candidate.
 
+**Jepsen in CI (future work, before the first release candidate).** Today GitHub Actions runs only `mvn -B -ntp verify` (Java 17 and 25). Jepsen (`-Pjepsen`), the container suite (`-Pcontainers`) and the Jepsen checkers' unit tests (`raftcache-jepsen/test.sh`) run by hand. The plan:
+
+- **Not on every push.** The simulator is the per-change detector: deterministic, reproducible from a seed, 100,000 seeds in minutes. A short Jepsen run adds little per commit, takes 8–10 minutes on a shared runner (two images, Clojure dependencies, six containers), and leans on real timing, so a noisy runner risks red builds that aren't bugs.
+- **On every push, the checkers' unit tests.** `raftcache-jepsen/test.sh` is cheap and deterministic, and it guards what Jepsen's verdict rests on.
+- **Weekly (or nightly) on `master`, plus a manual trigger:** `mvn -Pjepsen verify` (180 s, 5 nodes) and `mvn -Pcontainers verify`. Jepsen covers what the simulator can't: the real process, gRPC, the JVM, sockets and iptables, libfaketime clocks, kill -9 and restart. A failure there is a lead to investigate, not a merge gate.
+- **Per release candidate:** the long runs stay manual: an hour or more on 7 nodes, and 8 hours under hammer load (`raftcache-jepsen/README.md`).
+- **Expect a round of fixes first:** Jepsen has only run on arm64 here (macOS, Docker Desktop). GitHub's runners are x86 with 4 cores and 16 GB, and the node image's own libfaketime build hasn't run there.
+
 ### 4. Phases
 
 Each phase ends with exit criteria that are tests, not feelings. Later phases don't start until earlier exit criteria pass.
@@ -403,7 +411,7 @@ Turns the embeddable `CacheNode` from Phase 4 into a process you run, cluster an
       - Checking 14 million ops ran the control node out of memory (Jepsen splits every register key's history at once and runs all its checkers together). The checkers now run one at a time, register keys are checked 2,000 at a time with files written only for failing keys, runs over an hour skip the latency graphs and timelines, and the control container is capped (`CONTROL_MEM`) so that it can't starve the VM. The 8-hour history then checks in about 4 minutes in a 2 GB heap.
     - **Checked again after these changes:** a 120 s run on 7 nodes with 8 hammer clients is valid (236 register keys, 536,869 hammer requests) and saves each node's metrics before stopping it, and `IGNORE_VERSION_CHECK` still fails the batched register check (6 of 229 keys).
   - **CI flake** (2026-12-01): `NetworkFaultsTest` released its reserved peer ports long before binding them, and in CI one was taken in between. The reservations are now held until each cluster starts.
-  - **Still open in Phase 10:** multi-host stress and the 72 h soak; dashboards, alert rules and SLOs; disk-full, slow-disk and backup/restore runbooks (need Phase 2); split-brain-suspected runbook; capacity planning guide; Helm/Kubernetes (D5); security review; N±1 upgrade compatibility testing; the release-candidate checklist.
+  - **Still open in Phase 10:** multi-host stress and the 72 h soak; dashboards, alert rules and SLOs; disk-full, slow-disk and backup/restore runbooks (need Phase 2); split-brain-suspected runbook; capacity planning guide; Helm/Kubernetes (D5); security review; N±1 upgrade compatibility testing; Jepsen in CI (a scheduled workflow, and the checkers' unit tests on every push; see §3); the release-candidate checklist.
   - **Build:** local CI `mvn -B -ntp clean verify`: BUILD SUCCESS in 2:44, 287 tests (core 40, cache 39, proto 27, transport 12, client 24, server 22, sim 51, it 5, conformance 35, fuzz corpus 26, bench 6). SpotBugs 0, Spotless clean.
 
 Deferred, pending D4: write-behind or eviction "to a consistent store" (README goal 1b).
