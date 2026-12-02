@@ -112,8 +112,11 @@ Invariants this track preserves: **Phase 5/6 remain untouched roadmap items**; *
    `127.0.0.1:42901–42903`; `ClientMain` on `127.0.0.1:42941` with the §5.3 exit-code
    table; `bin/demo3nodes.sh` per §5.4) and harness stages 2 → 4 (STRESS-CHAOS §9:
    S1/S2 leader-kill family, S3/S4/S5 seal family, S6 churn soak + SLO report printout).
-   The out-of-process chaos matrix (NodeMain × 3 + `ClientMain bench`) runs only after
-   D stages 1–3 have landed (STRESS-CHAOS §9, final paragraph).
+   The out-of-process chaos matrix (NodeMain × 3 + `ClientMain bench`) is **LANDED
+   2026-12-02** (STRESS-CHAOS §9, final paragraph): stage A+B `3fa86dc` (S0, H1, S1, S2)
+   + stage C `a8b1383` (S3–S6 + the transport fixes the real-process runs exposed); all
+   eight OOP tests green in the default suite (550 tests / 0 failures / 1 pre-existing
+   skip).
 5. **Standing constraints:** test ports restricted to recorded loopback blocks 41xxx/42xxx
    (no port scanning); demo base 9101 (disjoint by construction); "durability" means
    **Raft-committed only** — disk durability is horizon H, blocked on user-deferred

@@ -290,7 +290,7 @@ winner at scenario start. Pass = all applicable §5 assertions + SLO within budg
 | **S5** | steady | **seal two nodes** (quorum lost, 1 of 3) | zero new ACKs during the window (quorum discipline, graced); verbs fail and are counted; on restore: cluster re-live within budget, then an S1-style durability pass over the window boundary |
 | **S6** | soak | **churn loop** × R (default R = 3, `-Dstress.repeat`): kill a random node → wait → `restart` → hold steady → repeat, with an occasional burst overlaid | after *each* round: convergence + one-leader-per-term; across rounds: zero correctness violations; total wall ≤ budget. This is the "run it and watch it not break" scenario |
 | **S7 — deferred** (2026-11-29, user: "leave it out for now") *(would need the main-scope slow-node knob, §3)* | steady | **slow the leader** (socket latency knob, ~200–400 ms/hop floor) for a window, then reset | cluster stays live and safe while the leader is slow (the `RaftNodeFlakySlowNodeTest` claim, re-pinned over real sockets); convergence after reset. **Stays in the suite** by pinning at object level — no action needed |
-| **H1** *(horizon — not built; needs D-track for real processes)* | — | **unclean death of 1 of 3** (no `close()`, OS-level kill), restart of the victim | rejoin from the **live quorum**: the restarted node re-replicates (log, or snapshot after compaction) and the fold survives — the same Raft-level durability as S1/S2, but over the real OS-process boundary (orphaned sockets, port reuse), which S1/S2's in-process `hardStop` cannot see. **No disk involved** — with a survivor holding the committed log, no durable store is needed. Lands with the out-of-process matrix (D-track stages 1–3) |
+| **H1** ✅ **LANDED 2026-12-02** (`OutProcessH1Test`, OOP matrix stage A+B `3fa86dc`) | — | **unclean death of 1 of 3** (no `close()`, OS-level kill), restart of the victim | rejoin from the **live quorum**: the restarted node re-replicates (log, or snapshot after compaction) and the fold survives — the same Raft-level durability as S1/S2, but over the real OS-process boundary (orphaned sockets, port reuse), which S1/S2's in-process `hardStop` cannot see. **No disk involved** — with a survivor holding the committed log, no durable store is needed. Green in the default suite (42.6 s in the 2026-12-02 gate) |
 | **H2** *(horizon — not built)* | — | **total loss**: all 3 JVMs die, then the cluster is brought back up | **disk durability** — with the state machine *and* the log in-memory, no survivor means nothing to re-replicate from; only a durable sink of committed entries recovers it. **Blocked on Follow-up #2** (durable store, user-deferred); listed here so the stage is visibly queued, not dropped |
 
 ## 7. Decisions recorded during this spec
@@ -333,13 +333,17 @@ winner at scenario start. Pass = all applicable §5 assertions + SLO within budg
 | 3 ✅ LANDED | seal family **S3 / S4 / S5** | all three green, incl. S4 no-torn-value and S5 zero-spurious-ACK; at-most-one-leader-per-term holds after every restore |
 | 4 ✅ LANDED | **S6** churn soak (`-Dstress.repeat`), SLO report printout, final suite hygiene | S6 green at R = 3 (R = 1 allowed under runner pressure); total harness ≤ 3–4 min; full suite green |
 | 5 | *(deferred, 2026-11-29)* S7 slow-leader over sockets (needs the deferred main-scope knob) | S7 green; existing flaky tests unchanged |
-| H1 | *(horizon)* unclean death of 1 of 3 + rejoin from the live quorum, over the OS-process boundary | re-replication (log/snapshot) rebuilds the victim; fold survives. Needs D-track (real processes) — **not** the durable store |
+| H1 ✅ LANDED 2026-12-02 | unclean death of 1 of 3 + rejoin from the live quorum, over the OS-process boundary (landed with the OOP matrix, stage A+B `3fa86dc`) | re-replication (log/snapshot) rebuilds the victim; fold survives. D-track has landed → `OutProcessH1Test` over real `NodeMain` processes (42.6 s in the 2026-12-02 gate); **not** the durable store |
 | H2 | *(horizon)* total-loss recovery (all nodes dead → restart) | disk durability — blocked on Follow-up #2 |
 
-Out-of-process matrix (NodeMain ×3 + `ClientMain bench` under the same chaos scripts) runs
-**as soon as D-track stages 1–3 have landed** — same scenarios, new transport boundary —
-and is deliberately not a stage of *this* track so neither depends on the other landing
-mid-flight.
+**✅ Out-of-process matrix (NodeMain ×3 + `ClientMain bench` under the same chaos scripts)
+LANDED 2026-12-02, as soon as D-track stages 1–3 had landed** — same scenarios, new
+transport boundary: stage A+B `3fa86dc` (S0, H1, S1, S2) + stage C `a8b1383` (S3–S6, plus
+the transport fixes the real-process runs exposed: dead-connection skip + eviction in the
+leader send loop, snapshot resend pacing, bounded per-connection writer queue, non-parking
+client discovery, candidate self-vote log line). All eight OOP tests green in the default
+suite (550 tests / 0 failures / 1 pre-existing skip; wall S0 26.5 s, H1 42.6 s, S1 43.5 s,
+S2 50.7 s, S3 31.5 s, S4 51.8 s, S5 50.4 s, S6 77.7 s).
 
 ## 10. Risks / open questions
 
