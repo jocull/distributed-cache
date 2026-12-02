@@ -67,6 +67,11 @@ Invariants this track preserves: **Phase 5/6 remain untouched roadmap items**; *
 (durable store) stays user-deferred** — the harness asserts *Raft-committed* durability only
 (explicitly, in both docs); the `finish` branch continues to **not be pushed**.
 
+**Follow-on (2026-12-02):** consistency-test hardening is planned (not started) in
+`design/HARDENING-PLAN.md` — phases P1–P6 (cross-client read-your-writes, single-key
+hammer, position-based read check, in-flight-read leader kill, burst load, N-node
+harness) + long-run soak procedure + triage playbook.
+
 **Responses (2026-11-29, on the four open decisions):**
 
 | # | Decision | Response |
