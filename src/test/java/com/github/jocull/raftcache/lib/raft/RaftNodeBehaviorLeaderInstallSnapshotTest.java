@@ -24,6 +24,8 @@ import com.github.jocull.raftcache.lib.raft.middleware.PassThruMiddleware;
 import com.github.jocull.raftcache.lib.topology.InMemoryTopologyDiscovery;
 import com.github.jocull.raftcache.lib.topology.NodeAddress;
 import com.github.jocull.raftcache.lib.topology.NodeIdentifier;
+import org.junit.jupiter.api.AfterEach;
+import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 
 import java.io.ByteArrayOutputStream;
@@ -89,6 +91,24 @@ class RaftNodeBehaviorLeaderInstallSnapshotTest {
      * where the gate itself is the subject.
      */
     private static final Instant ACKED_ONCE = Instant.EPOCH.plusMillis(1);
+
+    // RC8: production compacts once COMPACTION_TRIGGER_ENTRIES (default 512) newly-committed
+    // entries accumulate behind the start point; this class pins the pre-RC8 behavior (compact
+    // the moment the commit point passes the start point, with a 6-entry log), so restore the
+    // trigger to 1 for every test and put the production value back afterwards. Threshold 1
+    // ("committed - start >= 1") is exactly the old strict "committed > start" gate.
+    private int savedCompactionTriggerEntries;
+
+    @BeforeEach
+    void shrinkCompactionTriggerToPreRc8() {
+        savedCompactionTriggerEntries = RaftNodeBehaviorLeader.COMPACTION_TRIGGER_ENTRIES;
+        RaftNodeBehaviorLeader.COMPACTION_TRIGGER_ENTRIES = 1;
+    }
+
+    @AfterEach
+    void restoreCompactionTrigger() {
+        RaftNodeBehaviorLeader.COMPACTION_TRIGGER_ENTRIES = savedCompactionTriggerEntries;
+    }
 
     /** Convenience for the messages-package TermIndex (clashes with the package-level one). */
     private static com.github.jocull.raftcache.lib.raft.messages.TermIndex ti(int term, long index) {

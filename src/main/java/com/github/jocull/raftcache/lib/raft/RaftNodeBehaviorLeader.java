@@ -78,6 +78,28 @@ class RaftNodeBehaviorLeader extends RaftNodeBehavior {
     static volatile long SNAPSHOT_RESEND_PACE_MS = 500;
 
     /**
+     * Committed entries that may accumulate behind the start point before a
+     * compaction/snapshot fires (SNAPSHOTS.md stage 6b; 2026-12-03 soak RC8).
+     * <p>The 2026-12-03 900 s CHAOS=1 soak captured a per-commit compaction storm:
+     * the old guard ("committed point is strictly past the start point") is re-true
+     * the moment the NEXT entry commits, so every single commit re-ran the snapshot
+     * supplier, re-serialized the payload, re-saved it to disk (atomic write-to-temp +
+     * rename) and re-compacted the log — ~75 times/sec at 200 ops/s (67,893
+     * compactions in 15 min on the leader), all serialized on the single raft executor.
+     * That saturated the 50 ms heartbeat pacing and pushed followers past their
+     * randomized 150–300 ms election timeout: three spurious elections in one run.
+     * <p>Compacting once per {@code COMPACTION_TRIGGER_ENTRIES} newly-committed entries
+     * bounds the log between snapshots to a few seconds of history at this workload
+     * (512 entries ≈ 2.5 s at 200 ops/s) while leaving laggard catch-up to the replay /
+     * {@link InstallSnapshot} paths, which are already there.
+     * <p>{@code public} (and volatile) so unit tests can shrink it to 1 in a try/finally
+     * and restore it afterwards: same-package tests assign it directly; the cross-package
+     * {@code RaftNodeSnapshotRecoveryTest} (lib.cache) sets it by reflection, since this
+     * class itself is package-private.
+     */
+    public static volatile int COMPACTION_TRIGGER_ENTRIES = 512;
+
+    /**
      * In-flight snapshot transfer per laggard, keyed by remote node id. The capture is
      * pinned to a single {@code snapshotSupplier} acquisition at pin time (see the send
      * path): re-running the supplier on every laggard pass would let a changing
@@ -599,6 +621,11 @@ class RaftNodeBehaviorLeader extends RaftNodeBehavior {
         // live follower), a snapshot is actually available (S4: a pure function of the
         // applied state), and only when there is something behind the start point to drop
         // (compact() itself still re-enforces the forward-only / committed-bound guards, S5).
+        // RC8 (2026-12-03 soak): "something to drop" is a THRESHOLD (>=
+        // COMPACTION_TRIGGER_ENTRIES newly committed), not a strict positive gap -- the
+        // strict "committed > start" test was re-true on the very next commit and drove a
+        // full supplier/serialize/save/compact cycle per commit (~75/sec at 200 ops/s in
+        // the soak), saturating the raft executor and starving heartbeat pacing.
         //
         // Over REPLICAS ONLY (bound connections), the same filter the commit/heartbeat
         // paths above use: an unbound client connection (a wire client that never
@@ -612,7 +639,8 @@ class RaftNodeBehaviorLeader extends RaftNodeBehavior {
                 .filter(c -> c.getRemoteNodeId() != null)
                 .collect(Collectors.toList());
         if (!replicas.isEmpty() && self.snapshotSupplier() != null
-                && self.logs.getCommittedTermIndex().getIndex() > self.logs.getStartTermIndex().getIndex()
+                && self.logs.getCommittedTermIndex().getIndex() - self.logs.getStartTermIndex().getIndex()
+                        >= COMPACTION_TRIGGER_ENTRIES
                 && replicas.stream().allMatch(
                         c -> c.getTermIndex().getIndex() >= self.logs.getCommittedTermIndex().getIndex())) {
             final Object snapshotPayload = self.snapshotSupplier().get();

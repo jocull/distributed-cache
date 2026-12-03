@@ -47,6 +47,12 @@ public class MembershipStage4Test {
         // join-link bridge); a separate instance would be invisible to
         // connectWithTopology() and no cluster would form.
         final InMemoryTopologyDiscovery discovery = new InMemoryTopologyDiscovery();
+        // RC8: this test commits ~6 entries and relies on the leader compacting the moment
+        // quorum is at the commit point (the pre-RC8 strict "committed > start" gate), so
+        // shrink the trigger to 1 for the duration of the test and restore the production
+        // value afterwards (threshold 1 IS the old gate).
+        final int savedCompactionTriggerEntries = RaftNodeBehaviorLeader.COMPACTION_TRIGGER_ENTRIES;
+        RaftNodeBehaviorLeader.COMPACTION_TRIGGER_ENTRIES = 1;
         try (final PassThruMiddleware middleware = new PassThruMiddleware();
              final RaftManager raftManager = new RaftManager(discovery, middleware)) {
             // 2-node base cluster: the pre-change config is {leader, peer}, quorum 2-of-2.
@@ -170,6 +176,8 @@ public class MembershipStage4Test {
                 assertWithinTimeout(node.getId() + " did not settle on the full cluster map",
                         10, TimeUnit.SECONDS, () -> members.equals(knownNodeIds(node)));
             }
+        } finally {
+            RaftNodeBehaviorLeader.COMPACTION_TRIGGER_ENTRIES = savedCompactionTriggerEntries;
         }
     }
 

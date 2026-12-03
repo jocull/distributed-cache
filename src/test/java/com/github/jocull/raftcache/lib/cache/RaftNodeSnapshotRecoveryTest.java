@@ -46,6 +46,11 @@ class RaftNodeSnapshotRecoveryTest {
 
     @Test
     void laggardRecoversThroughSnapshotAndLeaderCompactsAfterwards() throws Exception {
+        // RC8: production compacts once 512 newly-committed entries accumulate behind the
+        // start point; this test commits only 10 and expects the leader compacted by the
+        // end, so shrink the trigger to 1 (== the pre-RC8 strict gate) for the duration of
+        // the test and restore the production value afterwards.
+        final int savedCompactionTriggerEntries = setCompactionTriggerEntries(1);
         try (ClusterKit kit = new ClusterKit()) {
             final RaftNode leader = kit.awaitLeader("no leader before the partition", WAIT_SECONDS, UNIT);
             final int leaderIndex = kit.indexOf(leader);
@@ -98,7 +103,24 @@ class RaftNodeSnapshotRecoveryTest {
 
             assertTrue(awaitLeaderCompacted(kit.node(leaderIndex)),
                     "the leader's log still has no start-point snapshot even though every follower is at the committed point");
+        } finally {
+            setCompactionTriggerEntries(savedCompactionTriggerEntries);
         }
+    }
+
+    /**
+     * Sets the leader's compaction trigger ({@code COMPACTION_TRIGGER_ENTRIES}, a public
+     * static field of the package-private {@code RaftNodeBehaviorLeader}) by reflection and
+     * returns the previous value. Cross-package: the field's class is package-private in
+     * {@code lib.raft}, so a direct assignment is not possible from here.
+     */
+    private static int setCompactionTriggerEntries(int value) throws ReflectiveOperationException {
+        final Field field = Class.forName("com.github.jocull.raftcache.lib.raft.RaftNodeBehaviorLeader")
+                .getDeclaredField("COMPACTION_TRIGGER_ENTRIES");
+        field.setAccessible(true);
+        final int saved = field.getInt(null);
+        field.setInt(null, value);
+        return saved;
     }
 
     private static long writeRange(ClusterKit kit, int leaderIndex, int firstKey, int lastKey) throws Exception {

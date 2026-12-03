@@ -5,7 +5,7 @@
 # The in-suite tests are capped by @Timeout (~300 s) by design; long runs go through
 # ClientMain bench (no timeout, the human path). This script is the missing soak:
 #   1. N nodes (default 3, -Xmx1g each) on PORT_BASE (default 9501),
-#      logs under out/soak-<timestamp>/node-<port>.log
+#      logs under out/soak-<timestamp>/node-<port>.log (+ node-<port>.gc.log)
 #   2. readiness: the first put resolves within 30 s
 #   3. ClientMain bench --duration $DUR --rate 200 --mix 6:2:1:1 --seed 42
 #      --threads 4 --keyspace 4096   (DUR default 1800; KEYSPACE=1 = the hammer path)
@@ -120,7 +120,12 @@ start_node() {
     [ "$p" = "$port" ] && continue
     peers+="${peers:+,}127.0.0.1:$p"
   done
-  java -Xmx1g -cp "$CP" com.github.jocull.raftcache.NodeMain \
+  # -Xlog:gc: per-node GC log (node-<port>.gc.log) — 2026-12-03 174947 soak left a
+  # 581 ms raft-thread stall on the leader with no way to attribute it (GC vs CPU);
+  # the next run's gc.log will settle it.
+  java -Xmx1g \
+    -Xlog:gc:file="$DIR/node-$port.gc.log":time,level,tags:filecount=1,filesize=10m \
+    -cp "$CP" com.github.jocull.raftcache.NodeMain \
     --port "$port" --peers "$peers" --id "node-$port" \
     >"$DIR/node-$port.log" 2>&1 &
   NODE_PIDS+=("$!")
@@ -196,6 +201,7 @@ echo "sampler: pid $SAMPLER_PID (samples.txt, every 10 s)"
 if [ "$CHAOS" = "1" ]; then
   (
     sleep $((DUR / 2))
+    echo "t=$(now)s chaos: window open - detecting current leader" >>"$DIR/chaos.log"
     # Current leader = the node with the HIGHEST "Became leader" term across the node
     # logs: terms only increase, and the current leader won the most recent election, so
     # its term is the highest the cluster has ever seen. A first-match grep over ports
@@ -203,11 +209,16 @@ if [ "$CHAOS" = "1" ]; then
     # while 9502 held the real leadership at term 7). A tie at the top term is
     # impossible in correct Raft and would mean split-brain: skip the kill rather than
     # guess which side to keep.
+    # RC9: a node whose log has NO "Became leader" line makes grep exit 1, and with the
+    # inherited `set -euo pipefail` the failing substitution in the assignment below
+    # errexit'd the WHOLE chaos subshell before the `[ -n ... ]` guard could run -- the
+    # 2026-12-03 900 s run armed chaos and then silently died: no kill, no chaos.log.
+    # `|| true` inside the substitution turns the empty match into a plain empty string.
     leader=""
     best_term=-1
     tied=0
     for p in "${PORTS[@]}"; do
-      max_term="$(grep -o 'Became leader of term [0-9][0-9]*' "$DIR/node-$p.log" 2>/dev/null | sed 's/^.*term //' | sort -n | tail -n 1)"
+      max_term="$(grep -o 'Became leader of term [0-9][0-9]*' "$DIR/node-$p.log" 2>/dev/null | sed 's/^.*term //' | sort -n | tail -n 1 || true)"
       [ -n "$max_term" ] || continue
       if [ "$max_term" -gt "$best_term" ]; then
         best_term=$max_term
@@ -219,6 +230,7 @@ if [ "$CHAOS" = "1" ]; then
     done
     if [ "$tied" -gt 1 ]; then
       echo "t=$(now)s chaos: ambiguous leader (term $best_term claimed by more than one node) - skipping kill" >>"$DIR/chaos.log"
+      echo "chaos: ambiguous leader at t=$(now)s - kill skipped (chaos.log)"
       exit 0
     fi
     candidates=()
@@ -226,13 +238,34 @@ if [ "$CHAOS" = "1" ]; then
       [ "$p" = "$leader" ] && continue
       candidates+=("$p")
     done
-    [ ${#candidates[@]} -gt 0 ] || { echo "t=$(now)s chaos: no non-leader candidate (leader=$leader)" >>"$DIR/chaos.log"; exit 0; }
+    [ ${#candidates[@]} -gt 0 ] || { echo "t=$(now)s chaos: no non-leader candidate (leader=$leader) - skipping kill" >>"$DIR/chaos.log"; echo "chaos: no non-leader candidate at t=$(now)s - kill skipped (chaos.log)"; exit 0; }
     victim="${candidates[$((RANDOM % ${#candidates[@]}))]}"
     vpidd="$(cat "$DIR/node-$victim.pid" 2>/dev/null || echo '?')"
+    if [ "$vpidd" = "?" ]; then
+      echo "t=$(now)s chaos: no pid file for node-$victim - skipping kill" >>"$DIR/chaos.log"
+      echo "chaos: no pid file for node-$victim at t=$(now)s - kill skipped (chaos.log)"
+      exit 0
+    fi
     kill -9 "$vpidd" 2>/dev/null || true
-    echo "t=$(now)s chaos: killed non-leader node-$victim (pid $vpidd; leader was node-$leader)" >>"$DIR/chaos.log"
-    echo "chaos: node-$victim kill -9 at t=$(now)s (leader node-$leader survives)"
+    # Confirm the process is actually gone before recording the kill as fired: a failed
+    # SIGKILL (or a stale pid) must not be logged as an absorbed event.
+    confirmed=0
+    for _ in 1 2 3 4 5 6 7 8 9 10; do
+      if ! kill -0 "$vpidd" 2>/dev/null; then
+        confirmed=1
+        break
+      fi
+      sleep 0.5
+    done
+    if [ "$confirmed" -eq 1 ]; then
+      echo "t=$(now)s chaos: KILLED non-leader node-$victim (pid $vpidd; leader was node-${leader:-unknown}) - confirmed dead" >>"$DIR/chaos.log"
+      echo "chaos: node-$victim kill -9 at t=$(now)s (leader node-${leader:-unknown} survives) - confirmed dead"
+    else
+      echo "t=$(now)s chaos: kill -9 ISSUED for node-$victim (pid $vpidd) but the process was still alive after 5 s - anomaly" >>"$DIR/chaos.log"
+      echo "chaos: WARNING node-$victim may still be alive (chaos.log)"
+    fi
   ) &
+  echo "t=$(now)s chaos: armed (one random non-leader kill at t=$((DUR / 2))s)" >>"$DIR/chaos.log"
   echo "chaos: armed (one random non-leader kill at t=$((DUR / 2))s)"
 fi
 
