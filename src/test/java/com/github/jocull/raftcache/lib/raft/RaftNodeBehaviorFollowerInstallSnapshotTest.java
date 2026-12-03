@@ -329,6 +329,44 @@ class RaftNodeBehaviorFollowerInstallSnapshotTest {
         }
     }
 
+    @Test
+    void leaderCommitIndexBeyondOurOwnTail_ClampsToTheOwnTailInsteadOfThrowing() {
+        // The soak-baseline failure mode: the leader's commit index legitimately outruns a
+        // catching-up follower's tail (replication is capped at 200 entries per round, so a
+        // far-behind follower receives a commit index above its own tail on every pass until
+        // it catches up). The old code fed that index straight to RaftLogs.commit, whose tail
+        // guard rejects it with an IAE -- which escaped out of onAppendEntries and killed the
+        // channel: the very replication meant to close the gap. The commit must clamp to our
+        // own tail instead, the valid entries still land and apply, and the ack still goes.
+        try (final PassThruMiddleware middleware = new PassThruMiddleware();
+             final RaftManager raftManager = new RaftManager(new InMemoryTopologyDiscovery(), middleware)) {
+
+            final RaftNodeImpl follower = (RaftNodeImpl) raftManager.newNode("follower", new NodeAddress("followerAddress"));
+            middleware.addNode(follower);
+            wireBridge(follower);
+            follower.start().join();
+
+            final RecordingSender leader = new RecordingSender("leader");
+            follower.currentReceiver().onInstallSnapshot(leader, installMessage(leader, "installed"));
+            assertEquals(10L, follower.logs.getCurrentTermIndex().getIndex(), "setup: boundary tail");
+
+            // A valid append at the boundary (prev (5,10) holds, entry 11 lands) whose
+            // leaderCommit (5,13) is already past the NEW tail (5,11) -- exactly the shape a
+            // catching-up follower receives. Pre-fix this IAE'd out of the commit call.
+            follower.currentReceiver().onAppendEntries(leader,
+                    new AppendEntries(0, wire(5, 10), wire(5, 13), List.of(new AppendEntries.RaftLog(wire(5, 11), "entry-11"))));
+
+            assertEquals(1, leader.acknowledges().size(), "a lagging commit index must be answered, not crash the handler");
+            assertTrue(leader.acknowledges().get(0).isSuccess(), "the valid append must still be accepted");
+            assertEquals(10L, leader.acknowledges().get(0).getCurrentTermIndex().getIndex(),
+                    "the ack reports our tail as it was when the message arrived, pre-append");
+            assertEquals(11L, follower.logs.getCurrentTermIndex().getIndex(), "the new entry lands behind the boundary");
+            assertEquals(new TermIndex(5, 11L), follower.logs.getCommittedTermIndex(),
+                    "the commit clamps to our own tail -- never to the leader's commit past it");
+            assertEquals(11L, bridge.getLastAppliedIndex(), "the clamped commit still applies the entry");
+        }
+    }
+
     // ---- Stage 6h: hostile wire term/indexes on the append path are refused before any mutation ----
 
     /**

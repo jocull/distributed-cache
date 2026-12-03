@@ -7,6 +7,7 @@ import com.github.jocull.raftcache.lib.topology.NodeAddress;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
+import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.security.SecureRandom;
 import java.time.Duration;
@@ -432,8 +433,9 @@ public final class WorkloadDriver {
         return report;
     }
 
-    /** Heartbeat cadence — fine-grained enough that the P4 overlap delta (last line before
-     * the kill window → first line after) spans only a few hundred ms of work. */
+    /** Heartbeat cadence — fine-grained enough that the P4 overlap delta (last line
+     * at-or-before the kill → first line ≥ 1 s after) still brackets the kill, while the
+     * widened window spans ~1.5–2 s of work so the 6:2:1:1 mix cannot coin-flip it empty. */
     private static final long PROGRESS_PERIOD_MS = 500L;
 
     private static void heartbeatLoop(WriterResult[] slots, long startNs, AtomicBoolean running) {
@@ -747,16 +749,25 @@ public final class WorkloadDriver {
      * an unchecked {@code IllegalStateException} wrapper ({@code RemoteCacheClient#unwrap}
      * cannot throw a checked cause from a completion lambda), so classifying only the
      * single frame the driver directly receives would miss it. {@link NoLeaderException}
-     * (unchecked in its own right) is recognized wherever in the chain it sits; a plain
-     * {@code IllegalStateException} carrying no such frame stays non-retryable. The walk
-     * is cycle-safe: a self-referential cause chain must not hang the run.
+     * (unchecked in its own right) is recognized wherever in the chain it sits. An
+     * {@link IOException} in the chain is a <em>transport</em> failure — the dial or
+     * handshake against a peer that is down (e.g. just SIGKILLed: the kernel answers the
+     * dial with RST/ECONNREFUSED and the client wraps it as an unchecked "Could not
+     * connect" / "Handshake … failed") where the peer gave no protocol answer at all:
+     * exactly the condition re-discovery exists to recover from, so the op retries into a
+     * fresh discovery round rather than abandoning on attempt 1. The refusals this driver
+     * must NOT retry (a node's protocol-level "refused the write") are bare
+     * {@code IllegalStateException}s carrying no such frame, so they stay non-retryable.
+     * The walk is cycle-safe: a self-referential cause chain must not hang the run.
      */
     private static boolean isRetryable(Throwable t) {
         final Map<Throwable, Boolean> seen = new java.util.IdentityHashMap<>();
         for (Throwable cause = t;
              cause != null && seen.put(cause, Boolean.TRUE) == null;
              cause = cause.getCause()) {
-            if (cause instanceof TimeoutException || cause instanceof NoLeaderException) {
+            if (cause instanceof TimeoutException
+                    || cause instanceof NoLeaderException
+                    || cause instanceof IOException) {
                 return true;
             }
         }

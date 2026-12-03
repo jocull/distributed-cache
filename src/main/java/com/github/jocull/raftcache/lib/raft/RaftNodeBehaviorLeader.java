@@ -246,6 +246,32 @@ class RaftNodeBehaviorLeader extends RaftNodeBehavior {
                 return;
             }
 
+            // PROBE FIRST: a connection that has never acknowledged (freshly bound, or a
+            // re-dial) is at UNKNOWN position -- our c.getTermIndex() view of it is the
+            // handshake default (0,0). The laggard gate below would classify that as "below
+            // the start point" and stream a full snapshot at a follower that may in fact be
+            // right at the tail (the stage-5 baseline did exactly this: a 383 KB snapshot at
+            // a follower 4 entries behind, refused under the S2 guard). Instead, ask: send
+            // an empty-entries append (a heartbeat) whose prev points at the only position
+            // we hold. Every non-compacted follower accepts it -- the acceptance gate only
+            // requires containsStartPoint(prev), and the epoch seed is always present --
+            // no-ops the append, and answers with its REAL tail, which onAcknowledgeEntries
+            // adopts. A follower that already compacted below that boundary refuses; its
+            // refusal carries its tail too, and the adopted tail then routes this connection
+            // into the snapshot branch below on the very next pass. The pacing gate above
+            // re-sends this probe every heartbeat until an ack lands, so a lost probe is
+            // not fatal.
+            if (!c.getLastEntriesAcknowledged().isAfter(Instant.EPOCH)) {
+                LOGGER.info("{} Follower {} has not acknowledged yet - probing its position before replicating", self.getId(), c.getRemoteNodeId());
+                c.sendAppendEntries(new AppendEntries(
+                        term,
+                        new com.github.jocull.raftcache.lib.raft.messages.TermIndex(c.getTermIndex().getTerm(), c.getTermIndex().getIndex()),
+                        committedTermIndexMessage,
+                        List.of()));
+                c.setLastEntriesSent(Instant.now());
+                return;
+            }
+
             // Laggard switch (SNAPSHOTS.md stage 5, Raft §7): appends alone can no longer
             // catch this follower up -- install a snapshot instead, then resume appends
             // ahead of its boundary. Only when a snapshot source is available (a plain
@@ -573,9 +599,21 @@ class RaftNodeBehaviorLeader extends RaftNodeBehavior {
         // live follower), a snapshot is actually available (S4: a pure function of the
         // applied state), and only when there is something behind the start point to drop
         // (compact() itself still re-enforces the forward-only / committed-bound guards, S5).
-        if (!self.getActiveConnections().isEmpty() && self.snapshotSupplier() != null
+        //
+        // Over REPLICAS ONLY (bound connections), the same filter the commit/heartbeat
+        // paths above use: an unbound client connection (a wire client that never
+        // introduced itself) sits at termIndex (0,0) and never acks, so it would fail the
+        // allMatch below forever and block compaction for the life of the session. That is
+        // exactly what the failed 2026-12-03 soak captured: a steady 200 ops/s client
+        // attached, five compaction events all-run (startup, election storm, teardown),
+        // zero in the 80-minute service window, the log growing to ~167k records and the
+        // O(n) commit/range reads saturating the node.
+        final List<NodeConnectionOutbound> replicas = self.activeConnections.stream()
+                .filter(c -> c.getRemoteNodeId() != null)
+                .collect(Collectors.toList());
+        if (!replicas.isEmpty() && self.snapshotSupplier() != null
                 && self.logs.getCommittedTermIndex().getIndex() > self.logs.getStartTermIndex().getIndex()
-                && self.getActiveConnections().stream().allMatch(
+                && replicas.stream().allMatch(
                         c -> c.getTermIndex().getIndex() >= self.logs.getCommittedTermIndex().getIndex())) {
             final Object snapshotPayload = self.snapshotSupplier().get();
             if (snapshotPayload != null) {
@@ -727,6 +765,15 @@ class RaftNodeBehaviorLeader extends RaftNodeBehavior {
                     acknowledgeEntries.getCurrentTermIndex().getTerm(),
                     acknowledgeEntries.getCurrentTermIndex().getIndex()
             ));
+            // The refusal REPORTED this peer's real tail, so its position is no longer
+            // unknown: treat the refusal as an acknowledgement of position. Without this,
+            // a peer that refuses a position probe (e.g. one already compacted below our
+            // start point) would keep lastEntriesAcknowledged at EPOCH, and the probe-first
+            // gate would re-probe it every heartbeat forever -- the snapshot branch below
+            // in appendEntries, the only catch-up path for a below-start-point follower,
+            // would never be reached. The adopted tail plus this flag routes the next pass
+            // straight into the laggard gate.
+            sender.setLastEntriesAcknowledged(Instant.now());
             LOGGER.warn("{} Rewound {}: {} -> {}", self.id, sender.getRemoteNodeId(), previous, sender.getTermIndex());
             return;
         }

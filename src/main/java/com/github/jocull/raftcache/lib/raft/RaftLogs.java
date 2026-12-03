@@ -9,7 +9,6 @@ import java.util.*;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ForkJoinPool;
 import java.util.function.Function;
-import java.util.stream.Collectors;
 
 /**
  * A node's Raft log: an index-ordered deque of (term, index) -> entry records,
@@ -26,7 +25,14 @@ class RaftLogs {
     private static final CompletableRaftLog<?> EPOCH_LOG = new CompletableRaftLog<>(TermIndex.EPOCH, RaftLogs.class);
 
     private final EventBus eventBus;
-    private final Deque<CompletableRaftLog<?>> logs = new ArrayDeque<>(); // TODO: Is this the right data structure?
+    // Index-ordered, strictly increasing on the index axis (the seed is always the minimum,
+    // at position 0). An ArrayList (not a Deque) so the hot reads -- commit, getLogRange,
+    // containsStartPoint -- can binary-search by index instead of streaming the whole log.
+    // The seed is position 0 and is never content; every other position holds one entry at a
+    // unique index, so a binary search on the index axis is well-defined (see the bound
+    // helpers below). Appends stay O(1) at the tail; the rare mid-log conflict walk is
+    // O(log n) via lowerBoundIndex instead of the old full scan.
+    private final List<CompletableRaftLog<?>> logs = new ArrayList<>();
 
     private TermIndex currentTermIndex = TermIndex.EPOCH;
     private TermIndex committedTermIndex = TermIndex.EPOCH;
@@ -69,6 +75,46 @@ class RaftLogs {
         return currentTermIndex;
     }
 
+    // ------------------------------------------------------------------
+    // Index-axis bounds (the log is strictly increasing on the index axis)
+    // ------------------------------------------------------------------
+
+    /**
+     * First position whose index is {@code >= target}, or {@code size()} if none. The index
+     * axis is strictly increasing (unique per position), so a binary search is well-defined.
+     * Callers hold the monitor (every public entry point is {@code synchronized}).
+     */
+    private int lowerBoundIndex(long index) {
+        int lo = 0;
+        int hi = logs.size();
+        while (lo < hi) {
+            final int mid = (lo + hi) >>> 1;
+            if (logs.get(mid).getTermIndex().getIndex() < index) {
+                lo = mid + 1;
+            } else {
+                hi = mid;
+            }
+        }
+        return lo;
+    }
+
+    /**
+     * First position whose index is {@code > target}, or {@code size()} if none.
+     */
+    private int upperBoundIndex(long index) {
+        int lo = 0;
+        int hi = logs.size();
+        while (lo < hi) {
+            final int mid = (lo + hi) >>> 1;
+            if (logs.get(mid).getTermIndex().getIndex() <= index) {
+                lo = mid + 1;
+            } else {
+                hi = mid;
+            }
+        }
+        return lo;
+    }
+
     public synchronized boolean containsStartPoint(TermIndex index) {
         // (6t) Same hostile-carrier guard family as the 6r compact/commit and the 6s
         // append guards, now on the read surface: a null pointer derefs to NPE at the
@@ -81,16 +127,11 @@ class RaftLogs {
         if (index.getTerm() < 0 || index.getIndex() < 0) {
             throw new IllegalArgumentException("containsStartPoint termIndex must not be negative: " + index);
         }
-        // O(1) common cases (closes the old TODOs): the start point is an exact field
-        // hit (epoch for a fresh log, the snapshot boundary after compact), and anything
-        // before the start point is compacted away and can never match.
-        if (index.equals(startSeed.getTermIndex())) {
-            return true;
-        }
-        if (index.getIndex() < startSeed.getTermIndex().getIndex()) {
-            return false;
-        }
-        return logs.stream().anyMatch(log -> log.getTermIndex().equals(index));
+        // O(log n): indices are unique and strictly increasing, so at most one record can
+        // carry this index; the start point itself is the minimum (position 0) and falls
+        // out of the same lookup, as does anything compacted below it.
+        final int pos = lowerBoundIndex(index.getIndex());
+        return pos < logs.size() && logs.get(pos).getTermIndex().equals(index);
     }
 
     public synchronized <T> CompletableFuture<RaftLog<T>> appendFutureLog(int currentTerm, T entry) {
@@ -154,7 +195,7 @@ class RaftLogs {
         // needs the new index at or below its own, and none is), and "some earlier record
         // outranks the append in term" reduces to "the last does" under non-decreasing
         // terms. Everything is appended at the tail, exactly as before.
-        final CompletableRaftLog<?> last = logs.getLast();
+        final CompletableRaftLog<?> last = logs.get(logs.size() - 1);
         if (termIndex.getIndex() > last.getTermIndex().getIndex()) {
             if (last.getTermIndex().getTerm() > termIndex.getTerm()) {
                 throw new IllegalStateException("Unexpected log gap! " + last.getTermIndex() + " vs " + termIndex);
@@ -169,34 +210,31 @@ class RaftLogs {
             return raftLog;
         }
         // Mid-log append (idempotent re-append, a §5.3 conflict replacement, or a gap):
-        // rare, and the full walk below is unchanged, which pins every hostile shape
-        // exactly as before.
-        final Iterator<CompletableRaftLog<?>> iterator = logs.iterator();
-        while (iterator.hasNext()) {
-            final CompletableRaftLog<?> next = iterator.next();
-            // If an existing entry conflicts with a new one (same index but different terms),
-            // delete the existing entry and all that follow it.
-            if (termIndex.isReplacementOf(next.getTermIndex())) {
-                int count = 1;
-                iterator.remove();
-                while (iterator.hasNext()) {
-                    iterator.next();
-                    iterator.remove();
-                    count++;
-                }
-                LOGGER.debug("Removed {} logs from term {} (instead of {})", count, next.getTermIndex().getTerm(), termIndex);
-                break;
-            }
-            if (next.getTermIndex().compareTo(termIndex) < 0) {
-                continue;
-            }
-            if (!next.getTermIndex().equals(termIndex)) {
-                // Shouldn't ever happen?
-                throw new IllegalStateException("Unexpected log gap! " + next.getTermIndex() + " vs " + termIndex);
-            }
-            LOGGER.trace("Existing log found from @ {}", next.getTermIndex());
+        // rare. The log is index-ordered with unique indices, so the single record that
+        // decides the outcome is the first at-or-beyond the append index -- a record at a
+        // LOWER index can never be a replacement target (isReplacementOf needs the new
+        // index at or below the existing one), which is why the old full scan could stop
+        // at the first "at-or-beyond" record. So we locate that anchor in O(log n):
+        //   - same index, same term          -> idempotent re-append, return it;
+        //   - new term higher than the anchor -> a §5.3 conflict (or a gap fill): the
+        //     anchor and every record after it are torn out, then the append lodges
+        //     at the tail below;
+        //   - otherwise                       -> a gap the old walk refused the same way.
+        final int anchorPos = lowerBoundIndex(termIndex.getIndex());
+        final CompletableRaftLog<?> anchor = logs.get(anchorPos);
+        final TermIndex anchorIndex = anchor.getTermIndex();
+        if (anchorIndex.equals(termIndex)) {
+            LOGGER.trace("Existing log found from @ {}", anchorIndex);
             //noinspection unchecked
-            return (CompletableRaftLog<T>) next;
+            return (CompletableRaftLog<T>) anchor;
+        }
+        if (termIndex.getTerm() > anchorIndex.getTerm()) {
+            final int removed = logs.size() - anchorPos;
+            logs.subList(anchorPos, logs.size()).clear();
+            LOGGER.debug("Removed {} logs from term {} (instead of {})", removed, anchorIndex.getTerm(), termIndex);
+        } else {
+            // Shouldn't ever happen?
+            throw new IllegalStateException("Unexpected log gap! " + anchorIndex + " vs " + termIndex);
         }
 
         LOGGER.trace("Added new log @ {}", termIndex);
@@ -216,7 +254,7 @@ class RaftLogs {
     public synchronized <TOut> List<TOut> getLogRange(TermIndex startTermIndex, int limit, Function<RaftLog<?>, TOut> fnTransform) {
         // (6t) Same hostile-carrier guard family, at the range-serving intake. The
         // two-arg overload funnels in with Function.identity(), so this single gate
-        // holds both: a null pointer derefs to NPE inside the stream filter
+        // holds both: a null pointer would deref inside the bounds lookup
         // (startTermIndex.getIndex()); a forged negative index serves a silent, wider
         // range than requested (everything at index above it); a null transform NPEs
         // at the map step.
@@ -229,15 +267,22 @@ class RaftLogs {
         if (fnTransform == null) {
             throw new IllegalArgumentException("getLogRange transform must not be null (start " + startTermIndex + ")");
         }
-        // Batched by the index axis, and never serves the start record (epoch, or the
-        // snapshot boundary after compact): its state is already in the state machine
-        // and re-applying it would be a double-apply.
-        return logs.stream()
-                .filter(r -> r != startSeed
-                        && r.getTermIndex().getIndex() > startTermIndex.getIndex())
-                .map(fnTransform)
-                .limit(limit)
-                .collect(Collectors.toList());
+        // O(log n + limit) instead of the old O(n) stream: batch by the index axis from the
+        // first record past the requested index, capped at limit. The start record (epoch,
+        // or the snapshot boundary after compact) is never served as content: its state is
+        // already in the state machine and re-applying it would be a double-apply. (It is
+        // the minimum index, so it only falls in the window when the request starts below
+        // the boundary; the explicit skip keeps it out of the count, as before.)
+        final int from = upperBoundIndex(startTermIndex.getIndex());
+        final List<TOut> result = new ArrayList<>(Math.min(limit, logs.size() - from));
+        for (int i = from; i < logs.size() && result.size() < limit; i++) {
+            final CompletableRaftLog<?> record = logs.get(i);
+            if (record == startSeed) {
+                continue;
+            }
+            result.add(fnTransform.apply(record));
+        }
+        return result;
     }
 
     // ------------------------------------------------------------------
@@ -267,7 +312,7 @@ class RaftLogs {
 
     /**
      * Compact the log to the boundary: drop every record at or below it, reseeding the
-     * deque with the boundary record (exactly like {@link #EPOCH_LOG} but a real term/index).
+     * list with the boundary record (exactly like {@link #EPOCH_LOG} but a real term/index).
      *
      * <p>Records above the boundary are kept, so the recorded tail and commit pointer are
      * left untouched (S1 in practice keeps the boundary at or below the committed index).
@@ -286,7 +331,7 @@ class RaftLogs {
             // (6r) The index half was guarded and the term half was not: a negative term is
             // one the TermIndex constructor forbids, reachable only through a
             // construction-bypassed carrier (a deserialized or reflected one -- the 6(n)/6(p)
-            // mechanism). Accepted, the boundary would reseed the deque and, full-install,
+            // mechanism). Accepted, the boundary would reseed the list and, full-install,
             // become the recorded tail and the start point: a term no TermIndex may legally
             // hold, served back through getStartTermIndex() onto the wire (the 6(g)-guarded
             // install path refuses it forever) and into the term-first compareTo ordering
@@ -303,56 +348,56 @@ class RaftLogs {
         }
 
         final CompletableRaftLog<?> boundarySeed = new CompletableRaftLog<>(boundary, RaftLogs.class);
-        final Deque<CompletableRaftLog<?>> survivors = new ArrayDeque<>();
-        survivors.add(boundarySeed);
-        int dropped = 0;
-        for (CompletableRaftLog<?> log : logs) {
-            if (log == startSeed) {
-                continue;
-            }
-            if (log.getTermIndex().getIndex() > boundary.getIndex()) {
-                survivors.add(log);
-            } else {
-                dropped++;
-            }
-        }
-
-        logs.clear();
-        logs.addAll(survivors);
+        // O(1) slice instead of the old rebuild-everything: the index axis is strictly
+        // increasing, so the survivors are exactly the suffix past the boundary index and
+        // the dropped records the prefix before it (minus the old start seed, which was
+        // never content and never counted as dropped, as before).
+        final int from = upperBoundIndex(boundary.getIndex());
+        final int kept = logs.size() - from;
+        logs.subList(0, from).clear();
+        logs.add(0, boundarySeed);
         startSeed = boundarySeed;
         snapshotBoundary = boundary;
         snapshotPayload = payload;
-        if (survivors.size() == 1) {
+        if (kept == 0) {
             // Full install: everything the log held was replaced by the boundary, so the
             // boundary is now the last known entry (the recorded tail may have lagged or
             // pointed at uncommitted garbage that the snapshot supersedes).
             currentTermIndex = boundary;
         }
-        LOGGER.debug("Compacted log to boundary {} (dropped {} record(s), {} kept)", boundary, dropped, survivors.size() - 1);
+        LOGGER.debug("Compacted log to boundary {} (dropped {} record(s), {} kept)", boundary, from - 1, kept);
     }
 
     /**
-     * Discard any uncommitted logs and return them back to the caller
+     * Discard any uncommitted logs and return them back to the caller.
+     *
+     * <p>The predicate is the exact old one (term-first {@code compareTo} against the
+     * committed point, start seed exempted), applied in a single pass over the whole log:
+     * this is the rare path (step-down / conflict rollback), so exactness wins over
+     * cleverness and no monotonicity assumption is needed to justify it.
      */
     public synchronized List<RaftLog<?>> rollback() {
         // Reset the current index back to the committed point
         currentTermIndex = committedTermIndex;
 
         final List<RaftLog<?>> removed = new ArrayList<>();
-        final Iterator<CompletableRaftLog<?>> iterator = logs.iterator();
-        while (iterator.hasNext()) {
-            final CompletableRaftLog<?> log = iterator.next();
+        final List<CompletableRaftLog<?>> kept = new ArrayList<>(logs.size());
+        for (CompletableRaftLog<?> log : logs) {
             if (log == startSeed) {
                 // The start record (epoch or snapshot boundary) is a position marker, not
                 // rollbackable content: S5 -- the start point only ever moves forward.
+                kept.add(log);
                 continue;
             }
             if (log.getTermIndex().compareTo(committedTermIndex) > 0) {
                 removed.add(log);
                 log.rollback();
-                iterator.remove();
+            } else {
+                kept.add(log);
             }
         }
+        logs.clear();
+        logs.addAll(kept);
         return removed;
     }
 
@@ -420,13 +465,29 @@ class RaftLogs {
 
         // Move the commit index forwards and return the committed logs, skipping the start
         // record: its state was already adopted and re-applying it would be a double-apply.
+        //
+        // O(log n + batch) instead of the old O(n) stream: the index axis is strictly
+        // increasing, so the newly-committed records live in the index window
+        // (prev.index, new.index] -- nothing outside it can pass the exact old predicate
+        // (term-first compareTo, non-negative indices), which we still apply on the window
+        // to keep the semantics verbatim. This is the hottest read in the system (called
+        // on every quorum ack), which is why the old full-log scan saturated the node.
         final TermIndex previousCommitIndex = committedTermIndex;
         committedTermIndex = termIndex;
-        return logs.stream()
-                .filter(r -> r != startSeed
-                        && r.getTermIndex().compareTo(previousCommitIndex) > 0
-                        && r.getTermIndex().compareTo(termIndex) <= 0)
-                .collect(Collectors.toList());
+        final int from = upperBoundIndex(previousCommitIndex.getIndex());
+        final int to = upperBoundIndex(termIndex.getIndex());
+        final List<RaftLog<?>> committed = new ArrayList<>(to - from);
+        for (int i = from; i < to; i++) {
+            final CompletableRaftLog<?> record = logs.get(i);
+            if (record == startSeed) {
+                continue;
+            }
+            if (record.getTermIndex().compareTo(previousCommitIndex) > 0
+                    && record.getTermIndex().compareTo(termIndex) <= 0) {
+                committed.add(record);
+            }
+        }
+        return committed;
     }
 
     /**
@@ -461,7 +522,14 @@ class RaftLogs {
     }
 
     private static class CompletableRaftLog<T> extends RaftLog<T> {
-        private final CompletableFuture<RaftLog<T>> future;
+        // Not final on purpose: once the future has been handed to its completion path
+        // (commit / rollback / fail) the field is nulled so the ~200-byte per-entry
+        // CompletableFuture can be reclaimed instead of being retained for the life of the
+        // log (in the failed soak run the unbound retention grew ~160-220 B/op of RSS).
+        // All access is under the RaftLogs monitor (the append overloads that read it and
+        // the commit/rollback/fail paths that clear it are all synchronized), and volatile
+        // keeps the field itself safely published.
+        private volatile CompletableFuture<RaftLog<T>> future;
 
         public CompletableRaftLog(TermIndex termIndex, T entry) {
             super(termIndex, entry);
@@ -473,17 +541,29 @@ class RaftLogs {
         }
 
         public void rollback() {
-            ForkJoinPool.commonPool().execute(() -> future.cancel(false));
+            final CompletableFuture<RaftLog<T>> f = this.future;
+            if (f != null) {
+                this.future = null;
+                ForkJoinPool.commonPool().execute(() -> f.cancel(false));
+            }
         }
 
         public void commit() {
-            future.completeAsync(() -> this, ForkJoinPool.commonPool());
+            final CompletableFuture<RaftLog<T>> f = this.future;
+            if (f != null) {
+                this.future = null;
+                f.completeAsync(() -> this, ForkJoinPool.commonPool());
+            }
         }
 
         public void fail(Throwable reason) {
-            // If the future already completed (committed, or rollback-cancelled) this is a
-            // no-op: a CompletableFuture completes exactly once.
-            ForkJoinPool.commonPool().execute(() -> future.completeExceptionally(reason));
+            // If the future already completed (committed, or rollback-cancelled) it was
+            // released with it, so this is a no-op: the future completes exactly once.
+            final CompletableFuture<RaftLog<T>> f = this.future;
+            if (f != null) {
+                this.future = null;
+                ForkJoinPool.commonPool().execute(() -> f.completeExceptionally(reason));
+            }
         }
     }
 }

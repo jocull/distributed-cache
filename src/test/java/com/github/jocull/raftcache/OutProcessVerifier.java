@@ -57,7 +57,18 @@ public final class OutProcessVerifier {
      */
     public void fail(String scenario, ProcessCluster cluster, ProcessCluster.BenchReport report,
                      List<String> failures) {
-        final String dump = dump(scenario, cluster, report, failures);
+        fail(scenario, cluster, report, failures, null);
+    }
+
+    /**
+     * {@link #fail(String, ProcessCluster, ProcessCluster.BenchReport, List)} with an extra
+     * pre-built evidence section (e.g. the LK test's progress heartbeats bracketing the kill)
+     * slotted between the client transcript and the bar failures — a complete
+     * {@code --- section ---} block, {@code null} for the plain form.
+     */
+    public void fail(String scenario, ProcessCluster cluster, ProcessCluster.BenchReport report,
+                     List<String> failures, String extraEvidence) {
+        final String dump = dump(scenario, cluster, report, failures, extraEvidence);
         try {
             Files.createDirectories(dumpDir);
         } catch (IOException e) {
@@ -78,7 +89,7 @@ public final class OutProcessVerifier {
     }
 
     private String dump(String scenario, ProcessCluster cluster, ProcessCluster.BenchReport report,
-                        List<String> failures) {
+                        List<String> failures, String extraEvidence) {
         final StringBuilder sb = new StringBuilder(4096);
         sb.append("OUT-OF-PROCESS chaos failure dump — scenario ").append(scenario)
                 .append(" @ ").append(Instant.now()).append('\n');
@@ -114,6 +125,9 @@ public final class OutProcessVerifier {
                     .append("\n    stdout: ").append(cap(inv.stdout()))
                     .append("\n    stderr: ").append(cap(inv.stderr()))
                     .append('\n');
+        }
+        if (extraEvidence != null && !extraEvidence.isEmpty()) {
+            sb.append(extraEvidence);
         }
         sb.append("--- bar failures (").append(failures.size()).append(") ---\n");
         failures.stream().limit(FAILURE_CAP).forEach(s -> sb.append("  ").append(s).append('\n'));

@@ -458,19 +458,32 @@ class RaftNodeBehaviorFollower extends RaftNodeBehavior {
             self.logs.appendLog(newTermIndex, r.getEntry());
         });
 
-        // Align the commit index with the leader
+        // Align the commit index with the leader -- but never beyond OUR OWN tail (Raft §5.3).
+        // The leader's commit index legitimately lags-behind its followers: replication batches
+        // are capped at 200 entries per round, so a follower more than that behind receives a
+        // commit index ABOVE its own tail until it catches up. Committing past the tail is a
+        // protocol violation, and RaftLogs.commit rejects it with an IAE -- which historically
+        // escaped out of onAppendEntries and killed the channel, i.e. the very replication that
+        // was meant to close the gap. Clamp to the smaller of the two; when the tail binds, use
+        // the tail's OWN term, because the follower commits its own entries at that index
+        // (stable-entry invariant means the terms normally agree anyway). The forward check is
+        // then made against the clamped value, so an unchanged heartbeat still commits nothing.
         final TermIndex previousCommitIndex = self.logs.getCommittedTermIndex();
         final TermIndex leaderCommitIndex = new TermIndex(
                 appendEntries.getLeaderCommitTermIndex().getTerm(),
                 appendEntries.getLeaderCommitTermIndex().getIndex());
-        if (leaderCommitIndex.compareTo(previousCommitIndex) > 0) {
-            final List<RaftLog<?>> committedLogs = self.logs.commit(leaderCommitIndex);
+        final TermIndex ownTail = self.logs.getCurrentTermIndex();
+        final TermIndex effectiveCommitIndex = ownTail.getIndex() < leaderCommitIndex.getIndex()
+                ? ownTail
+                : leaderCommitIndex;
+        if (effectiveCommitIndex.compareTo(previousCommitIndex) > 0) {
+            final List<RaftLog<?>> committedLogs = self.logs.commit(effectiveCommitIndex);
             // Same apply-then-acknowledge order as the leader path. Follower-replicated
             // entries carry no client futures today, but the ordering stays uniform so the
             // guarantee does not depend on which role a node is in.
             self.eventBus.publish(new LogsCommitted(committedLogs));
             self.logs.notifyCommitted(committedLogs);
-            LOGGER.debug("{} Move commit index forward {} -> {} @ term {}", self.getId(), previousCommitIndex, appendEntries.getLeaderCommitTermIndex(), appendEntries.getTerm());
+            LOGGER.debug("{} Move commit index forward {} -> {} (leader commit {}) @ term {}", self.getId(), previousCommitIndex, effectiveCommitIndex, leaderCommitIndex, appendEntries.getTerm());
         }
 
         // Clear the current timeout and register the next one

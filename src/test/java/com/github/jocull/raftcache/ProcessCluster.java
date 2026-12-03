@@ -736,10 +736,10 @@ public final class ProcessCluster implements AutoCloseable {
     /**
      * The driver's progress heartbeats ({@code WorkloadDriver: progress … get=<n> …}) mined from
      * the client's <em>live</em> stdout, in log order — the phase-P4 overlap bar counts the
-     * resolved GETs between the last sample at-or-before the kill and the first sample after it
-     * (that gap brackets the kill, so a positive delta is "reads resolved while the cluster was
-     * being killed"). Snapshot cap generous: the live buffer holds the whole run, and a healthy
-     * 30 s bench is far under it even at DEBUG volume.
+     * resolved GETs between the last sample at-or-before the kill and the first sample at
+     * least 1 s past it (that gap brackets the kill, so a positive delta is "reads resolved
+     * while the cluster was being killed"). Snapshot cap generous: the live buffer holds the
+     * whole run, and a healthy 30 s bench is far under it even at DEBUG volume.
      */
     public List<ProgressSample> progressSamples(ClientHandle handle) {
         final List<ProgressSample> samples = new ArrayList<>();

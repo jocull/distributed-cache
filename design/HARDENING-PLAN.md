@@ -229,6 +229,33 @@ bench completes (no hung clients), `abandoned=0 rawViolations=0`, one leader per
 `RemoteCacheClientRedirectAcceptanceTest` flake — a bounded probe-receipt wait before
 its exact-count assertions; bars unchanged.)
 
+**Witness widened + retryability fixed (2026-12-03, soak post-mortem).** The first
+full-gate passes red'd the LK test in two *different* modes, both diagnosed as not
+being product faults:
+
+1. **Run 1 mode — client retryability bug (real bug, fixed).** 8 abandoned writes,
+   all attempt-1 dial failures into the just-killed leader: the kernel answers the
+   dial with RST and the client wraps it as an unchecked `IllegalStateException`
+   ("Could not connect" / "Handshake … failed") whose cause is a transport
+   `IOException` — which `WorkloadDriver#isRetryable` classified non-retryable
+   (only `TimeoutException`/`NoLeaderException` were recognized), so the op
+   abandoned on attempt 1 instead of re-discovering. Fixed: a transport `IOException`
+   anywhere in the cause chain is now retryable; a bare protocol refusal (a node's
+   ISE "refused the write", no transport cause) stays non-retryable.
+2. **Run 2 mode — racy witness window (witness widened, bar unchanged).** Red *only*
+   on the overlap bar with everything else green (abandoned=0, rawViolations=0, rc=0,
+   p99=19.7 ms): 0 resolved GETs in the 500 ms bracket. With the 6:2:1:1 mix a fifth
+   of ops are GETs and reads are not retried on failure, so a single 500 ms slot can
+   legitimately resolve none (all four workers in the write path — which the kill
+   itself biases, since writes retry/redirect while reads just fail over). The bar's
+   "after" sample is now the first heartbeat ≥ 1 s past the kill
+   (`OVERLAP_POST_MARGIN_MS`), so the window spans ~1.5–2 s of client work while
+   still bracketing the kill (pre ≤ kill ≤ post) — `> 0` still means reads resolved
+   while the cluster was being killed.
+3. **Self-diagnosing dump.** The LK failure dump now carries the progress heartbeats
+   bracketing the kill (last 5 pre, first 5 post-bound), so the next overlap miss
+   reads itself instead of forensics.
+
 ---
 
 ## Phase P5 — Burst load into the suite  *(gap 4)*

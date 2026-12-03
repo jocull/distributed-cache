@@ -196,13 +196,31 @@ echo "sampler: pid $SAMPLER_PID (samples.txt, every 10 s)"
 if [ "$CHAOS" = "1" ]; then
   (
     sleep $((DUR / 2))
+    # Current leader = the node with the HIGHEST "Became leader" term across the node
+    # logs: terms only increase, and the current leader won the most recent election, so
+    # its term is the highest the cluster has ever seen. A first-match grep over ports
+    # used to win on a stale line (2026-12-03 soak: it chose 9501 on an old term-2 line
+    # while 9502 held the real leadership at term 7). A tie at the top term is
+    # impossible in correct Raft and would mean split-brain: skip the kill rather than
+    # guess which side to keep.
     leader=""
+    best_term=-1
+    tied=0
     for p in "${PORTS[@]}"; do
-      if grep -Eq 'state=LEADER|Became leader of term' "$DIR/node-$p.log" 2>/dev/null; then
-        leader="$p"
-        break
+      max_term="$(grep -o 'Became leader of term [0-9][0-9]*' "$DIR/node-$p.log" 2>/dev/null | sed 's/^.*term //' | sort -n | tail -n 1)"
+      [ -n "$max_term" ] || continue
+      if [ "$max_term" -gt "$best_term" ]; then
+        best_term=$max_term
+        leader=$p
+        tied=1
+      elif [ "$max_term" -eq "$best_term" ]; then
+        tied=$((tied + 1))
       fi
     done
+    if [ "$tied" -gt 1 ]; then
+      echo "t=$(now)s chaos: ambiguous leader (term $best_term claimed by more than one node) - skipping kill" >>"$DIR/chaos.log"
+      exit 0
+    fi
     candidates=()
     for p in "${PORTS[@]}"; do
       [ "$p" = "$leader" ] && continue

@@ -55,6 +55,9 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
  * behavior at the end of each test, so it can never add a send after the assertions.
  *
  * <ul>
+ *   <li><b>Probe first</b> — a never-acknowledged follower's position is unknown; the first
+ *       send is an empty-entry position probe, and its reply (accept or refusal) is adopted
+ *       as the true tail before any append or snapshot is decided.</li>
  *   <li><b>Laggard switch</b> — a follower {@code SNAPSHOT_TRIGGER_ENTRIES} or more behind the
  *       committed point gets an {@link InstallSnapshot} instead of appends, exactly once, with
  *       the committed point as its boundary.</li>
@@ -76,6 +79,16 @@ class RaftNodeBehaviorLeaderInstallSnapshotTest {
     private static final int TERM = 1;
     private static final long LAST_INDEX = RaftNodeBehaviorLeader.SNAPSHOT_TRIGGER_ENTRIES + 1;
     private static final long LAGGARD_INDEX = 1L;
+
+    /**
+     * The "already acknowledged once" pacing stamp the stubs default to. In production a
+     * freshly bound connection starts at {@code Instant.EPOCH} — exactly the never-acked
+     * state the probe-first gate exists to catch — but these tests model established,
+     * post-handshake followers, so their default sits just past epoch and the gate stays
+     * out of their way. The probe-first tests below seed {@code Instant.EPOCH} explicitly
+     * where the gate itself is the subject.
+     */
+    private static final Instant ACKED_ONCE = Instant.EPOCH.plusMillis(1);
 
     /** Convenience for the messages-package TermIndex (clashes with the package-level one). */
     private static com.github.jocull.raftcache.lib.raft.messages.TermIndex ti(int term, long index) {
@@ -485,6 +498,177 @@ class RaftNodeBehaviorLeaderInstallSnapshotTest {
         }
     }
 
+    // ---- Probe first: a never-acknowledged follower's position is unknown ----
+
+    @Test
+    void neverAcknowledgedFollower_receivesProbe_notSnapshot() {
+        // Probe-first (the stage-5 baseline failure): a freshly bound or re-dial'd follower has
+        // NEVER acknowledged, so our (term, index) view of it is the handshake default (0,0) --
+        // a position, not a fact. Without this gate the laggard check below would classify
+        // (0,0) as "5+ entries behind committed" and stream a full snapshot at a follower that
+        // may in fact be right at the tail. Instead the first send is an empty-entries append
+        // (a position probe) whose reply -- accept OR refusal -- is adopted as the true tail.
+        try (final PassThruMiddleware middleware = new PassThruMiddleware();
+             final RaftManager raftManager = new RaftManager(new InMemoryTopologyDiscovery(), middleware)) {
+            final RaftNodeImpl node = newLeader(raftManager);
+            final RaftNodeBehaviorLeader leader = (RaftNodeBehaviorLeader) node.currentReceiver();
+            final Object payload = new Snapshot(TERM, LAST_INDEX, Map.of());
+            node.setSnapshotSupplier(() -> payload);
+
+            final RecordingConnection upToDate = new RecordingConnection("upToDate", new TermIndex(TERM, LAST_INDEX));
+            // The fresh follower: bound, but at the exact state NodeConnectionOutboundImpl
+            // seeds a new connection in -- term-index (0,0), ack stamp at EPOCH.
+            final RecordingConnection fresh = new RecordingConnection("fresh");
+            fresh.setLastEntriesAcknowledged(Instant.EPOCH);
+            node.activeConnections.add(upToDate);
+            node.activeConnections.add(fresh);
+
+            // The up-to-date follower's ack commits the log past the fresh follower's unknown
+            // position (witnesses upToDate + leader = the 2-of-3 majority), and drives the
+            // CONTINUATION pass we are about to inspect.
+            leader.onAcknowledgeEntries(upToDate, new AcknowledgeEntries(TERM, true, ti(TERM, LAST_INDEX)));
+
+            assertEquals(new TermIndex(TERM, LAST_INDEX), node.logs.getCommittedTermIndex(), "the ack must still commit the log");
+            // The distinction the gate exists for: at commit 6 the fresh follower's (0,0) is
+            // a 6-entry gap -- PAST the laggard threshold. Without the probe gate the
+            // snapshot would have flown; with it, the position is still unknown, so NO
+            // snapshot may be decided for this connection.
+            assertTrue(fresh.installSnapshotsSent.isEmpty(),
+                    "a never-acked follower's position is unknown -- the snapshot branch must not decide for it");
+            // ... and the CONTINUATION pass probed it instead: an empty-entries append whose
+            // prev points at the only position we hold (the connection's own handshake default).
+            assertFalse(fresh.appendEntriesSent.isEmpty(), "the first thing a never-acked follower gets is a probe");
+            assertTrue(fresh.appendEntriesSent.stream().allMatch(a -> a.getEntries().isEmpty()),
+                    "the probe carries no entries -- it asks the follower to report its real tail");
+            assertTrue(fresh.appendEntriesSent.stream().allMatch(a ->
+                    a.getPreviousLogTermIndex().getTerm() == 0 && a.getPreviousLogTermIndex().getIndex() == 0L),
+                    "the probe's prev points at the connection's own term-index, the epoch seed every follower holds");
+            // upToDate is at our tail: whatever reached it (the quiet CONTINUATION, or a
+            // background heartbeat tick) must be an EMPTY append -- never entries.
+            assertTrue(upToDate.appendEntriesSent.stream().allMatch(a -> a.getEntries().isEmpty()),
+                    "an up-to-date follower only ever receives empty heartbeats");
+            // The probe stamped the SEND time (pacing) but never the ack time: until a reply
+            // lands, the gate must stay armed for the next heartbeat.
+            assertTrue(fresh.getLastEntriesSent().isAfter(Instant.EPOCH), "the probe counts as a send for pacing");
+            assertFalse(fresh.getLastEntriesAcknowledged().isAfter(Instant.EPOCH),
+                    "no reply has landed, so the position is still unknown");
+            // And no compaction: the fresh follower's (0,0) fails the allMatch gate (S1: the
+            // start point never outruns a live follower -- even an unacknowledged one).
+            assertFalse(node.logs.hasStartPointSnapshot(), "the start point never outruns a live follower (S1)");
+            closeCurrent(node);
+        }
+    }
+
+    @Test
+    void probeReplyAdoptsTail_compactsAndResumesAppendsBehindBoundary() {
+        // The accept side of the probe (Raft §7 recovery through the append path): the
+        // follower accepts the epoch-seed probe (containsStartPoint holds at the seed),
+        // no-ops the zero-entry append, and answers with its REAL tail -- index 5, one
+        // entry short of ours. That reply commits the log, fires the compaction gate
+        // (this is the ONLY live replica, now at the committed point), and the CONTINUATION
+        // pass must resume appending the surviving entry 6 BEHIND the new boundary.
+        try (final PassThruMiddleware middleware = new PassThruMiddleware();
+             final RaftManager raftManager = new RaftManager(new InMemoryTopologyDiscovery(), middleware)) {
+            final RaftNodeImpl node = newLeader(raftManager);
+            final RaftNodeBehaviorLeader leader = (RaftNodeBehaviorLeader) node.currentReceiver();
+            final Object payload = new Snapshot(TERM, LAST_INDEX, Map.of());
+            node.setSnapshotSupplier(() -> payload);
+
+            final RecordingConnection fresh = new RecordingConnection("fresh");
+            fresh.setLastEntriesAcknowledged(Instant.EPOCH);
+            node.activeConnections.add(fresh);
+
+            // Pass 1: the probe.
+            leader.appendEntries(RaftNodeBehaviorLeader.AppendEntriesTrigger.INITIAL);
+            assertEquals(1, fresh.appendEntriesSent.size(), "one probe, not a burst");
+            assertTrue(fresh.appendEntriesSent.get(0).getEntries().isEmpty(), "the probe carries no entries");
+            assertTrue(fresh.installSnapshotsSent.isEmpty(), "no snapshot while the position is unknown");
+
+            // The follower's reply: success, reporting its true tail at index 5.
+            openPacingGate(fresh);
+            leader.onAcknowledgeEntries(fresh, new AcknowledgeEntries(TERM, true, ti(TERM, LAST_INDEX - 1)));
+
+            assertEquals(new TermIndex(TERM, LAST_INDEX - 1), fresh.getTermIndex(), "the reply's tail is adopted as the follower's position");
+            assertEquals(new TermIndex(TERM, LAST_INDEX - 1), node.logs.getCommittedTermIndex(),
+                    "adopted tail + our own = the majority; the commit point lands on the reported tail");
+            // Compaction fired inside that ack: the only live replica is now at the committed
+            // point, past the start point -- so the log trims to (TERM, 5) and entry 6
+            // survives behind the boundary.
+            assertTrue(node.logs.hasStartPointSnapshot(), "every live replica is at the committed point -- the log compacts");
+            assertEquals(new TermIndex(TERM, LAST_INDEX - 1), node.logs.getStartTermIndex());
+            assertSame(payload, node.logs.getSnapshotPayload(), "the captured state becomes the portable start point");
+
+            // Pass 2 (the ack's CONTINUATION): the surviving entry 6 is served BEHIND the
+            // boundary -- appends resume, no snapshot (a 1-entry gap is not a laggard).
+            assertEquals(2, fresh.appendEntriesSent.size(), "probe, then exactly one resume append");
+            final AppendEntries resume = fresh.appendEntriesSent.get(1);
+            assertEquals(1, resume.getEntries().size(), "the resume carries the one entry behind the boundary");
+            assertEquals(LAST_INDEX, resume.getEntries().get(0).getTermIndex().getIndex(), "it is entry 6, past the compacted boundary");
+            assertTrue(fresh.installSnapshotsSent.isEmpty(), "the resume is appends, not a snapshot");
+            closeCurrent(node);
+        }
+    }
+
+    @Test
+    void probeRefusal_adoptedTailRoutesNextPassToTheLaggardGate() {
+        // The refuse side of the probe: a follower that already compacted below our start
+        // point (or otherwise refuses) answers with success=false -- but its reply STILL
+        // carries its real tail. The leader must (a) adopt that tail, (b) treat the refusal
+        // as a position report so the gate does not re-probe forever, and (c) route the NEXT
+        // pass into the snapshot branch -- the only catch-up path for a below-threshold gap.
+        try (final PassThruMiddleware middleware = new PassThruMiddleware();
+             final RaftManager raftManager = new RaftManager(new InMemoryTopologyDiscovery(), middleware)) {
+            final RaftNodeImpl node = newLeader(raftManager);
+            final RaftNodeBehaviorLeader leader = (RaftNodeBehaviorLeader) node.currentReceiver();
+            final Object payload = new Snapshot(TERM, LAST_INDEX, Map.of());
+            node.setSnapshotSupplier(() -> payload);
+
+            final RecordingConnection upToDate = new RecordingConnection("upToDate", new TermIndex(TERM, LAST_INDEX));
+            // The never-acked follower, already one entry short of the laggard threshold:
+            // without the probe gate this gap (6 - 1 = 5) would have sent a snapshot on the
+            // very first pass -- the probe must fire FIRST, position unknown.
+            final RecordingConnection laggard = new RecordingConnection("laggard", new TermIndex(TERM, LAGGARD_INDEX));
+            laggard.setLastEntriesAcknowledged(Instant.EPOCH);
+            node.activeConnections.add(upToDate);
+            node.activeConnections.add(laggard);
+
+            leader.onAcknowledgeEntries(upToDate, new AcknowledgeEntries(TERM, true, ti(TERM, LAST_INDEX)));
+
+            assertEquals(new TermIndex(TERM, LAST_INDEX), node.logs.getCommittedTermIndex());
+            // The CONTINUATION pass probed the never-acked laggard ...
+            assertEquals(1, laggard.appendEntriesSent.size(), "the probe is the first thing the laggard gets");
+            assertTrue(laggard.appendEntriesSent.get(0).getEntries().isEmpty(), "the probe carries no entries");
+            assertTrue(laggard.appendEntriesSent.get(0).getPreviousLogTermIndex().getTerm() == TERM
+                    && laggard.appendEntriesSent.get(0).getPreviousLogTermIndex().getIndex() == LAGGARD_INDEX,
+                    "the probe's prev points at the connection's own term-index");
+            // ... instead of snapshotting it, and nothing compacted (S1: it is still lagging).
+            assertTrue(laggard.installSnapshotsSent.isEmpty(),
+                    "the position is still unknown -- the snapshot branch must not decide for it");
+            assertFalse(node.logs.hasStartPointSnapshot(), "the laggard blocks compaction (S1)");
+
+            // The laggard refuses (its own start point is below our probe's prev) -- but a
+            // refusal is a position report: adopt the tail, mark the position known.
+            leader.onAcknowledgeEntries(laggard, new AcknowledgeEntries(TERM, false, ti(TERM, LAGGARD_INDEX)));
+
+            assertEquals(new TermIndex(TERM, LAGGARD_INDEX), laggard.getTermIndex(), "the refusal's tail is adopted");
+            assertTrue(laggard.getLastEntriesAcknowledged().isAfter(Instant.EPOCH),
+                    "the refusal reports a position, so the probe must not be re-sent");
+            assertEquals(1, laggard.appendEntriesSent.size(), "a refused ack drives no continuation");
+            assertTrue(laggard.installSnapshotsSent.isEmpty());
+
+            // Next send pass: the position is known (1,1) and 5 behind committed 6 -- the
+            // laggard gate fires and the snapshot finally goes out, from byte 0.
+            openPacingGate(laggard);
+            leader.appendEntries(RaftNodeBehaviorLeader.AppendEntriesTrigger.INITIAL);
+
+            assertTrue(laggard.installSnapshotsSent.size() >= 1, "the known below-threshold position routes to the snapshot branch");
+            assertEquals(0L, laggard.installSnapshotsSent.get(0).getOffset(), "the transfer starts at byte 0");
+            assertEquals(1, laggard.appendEntriesSent.size(), "no second probe: the refusal already reported the position");
+            assertTrue(laggard.getLastEntriesAcknowledged().isAfter(Instant.EPOCH), "the position stayed known across the snapshot pass");
+            closeCurrent(node);
+        }
+    }
+
     // ---- Term monotonicity: a higher term in the response steps the leader down ----
 
     @Test
@@ -728,10 +912,12 @@ class RaftNodeBehaviorLeaderInstallSnapshotTest {
      * Clear the pacing gate for one more send pass: the reply stamps the ack time at
      * {@code Instant.now()} (millisecond precision), which may not be strictly AFTER the
      * send stamp, so the gate could still be closed when the test drives the next pass.
+     * The ack stamp stays just past epoch — a never-acked connection (ack at EPOCH) would
+     * receive the probe-first position probe instead of the send the test is driving.
      */
     private static void openPacingGate(NodeCommunicationState connection) {
         connection.setLastEntriesSent(Instant.EPOCH);
-        connection.setLastEntriesAcknowledged(Instant.EPOCH);
+        connection.setLastEntriesAcknowledged(ACKED_ONCE);
     }
 
     @Test
@@ -1164,8 +1350,8 @@ class RaftNodeBehaviorLeaderInstallSnapshotTest {
                     "a refused ack must not run commit alignment");
             assertTrue(follower.appendEntriesSent.isEmpty(),
                     "a refused ack must not trigger the continuation catch-up send");
-            assertEquals(Instant.EPOCH, follower.getLastEntriesAcknowledged(),
-                    "a refused ack must not touch the pacing stamps");
+            assertEquals(ACKED_ONCE, follower.getLastEntriesAcknowledged(),
+                    "a refused ack must not touch the pacing stamps (they stay at the stub seed)");
             assertEquals(NodeStates.LEADER, stateOf(node), "refusal is not a step-down");
             closeCurrent(node);
         }
@@ -1220,8 +1406,10 @@ class RaftNodeBehaviorLeaderInstallSnapshotTest {
     /**
      * A minimal mutable {@link NodeConnectionOutbound}: the leader's send path mutates its
      * term-index and pacing stamps, so (unlike the read-only pre-vote stubs) the accessors
-     * keep real state, defaulting to the fresh-follower values (epoch index, epoch pacing)
-     * exactly as a live connection does after the introduction handshake.
+     * keep real state, defaulting to the fresh-follower values: the epoch term-index and
+     * a just-past-epoch ack stamp ({@link #ACKED_ONCE}, NOT epoch) — the stubs model
+     * established, post-handshake followers, and a connection still at an epoch ack is the
+     * probe-first gate's target state, which the dedicated probe tests seed explicitly.
      * {@link #sendInstallSnapshot} and {@link #sendAppendEntries} are recorded; everything
      * else is inert.
      */
@@ -1231,7 +1419,7 @@ class RaftNodeBehaviorLeaderInstallSnapshotTest {
         private final List<InstallSnapshot> installSnapshotsSent = new ArrayList<>();
         private TermIndex termIndex = new TermIndex(0, 0L);
         private Instant lastEntriesSent = Instant.EPOCH;
-        private Instant lastEntriesAcknowledged = Instant.EPOCH;
+        private Instant lastEntriesAcknowledged = ACKED_ONCE;
 
         RecordingConnection(String remoteNodeId) {
             this.remoteNodeId = remoteNodeId;

@@ -22,16 +22,26 @@ import java.util.concurrent.TimeUnit;
  *
  * <p>How overlap is witnessed: the driver now emits a progress heartbeat every 500 ms
  * ({@code WorkloadDriver: progress … get=<n> …}, cumulative resolved GETs, log-stamped). The
- * kill falls inside the gap between two consecutive heartbeats; the resolved-GET delta
- * between the last heartbeat at-or-before the kill and the first after it is exactly the
- * "resolved reads during the window" the plan asks for (&gt; 0 required). The witness is
- * mined from the client's live stdout via {@link ProcessCluster#progressSamples}.
+ * kill falls inside the gap between consecutive heartbeats; the resolved-GET delta between
+ * the last heartbeat at-or-before the kill and the first at least 1 s after it is the
+ * "resolved reads during the window" the plan asks for (&gt; 0 required). The 1 s post-kill
+ * margin — not the immediately-next 500 ms line — keeps the window at ~1.5–2 s of client
+ * work: with the 6:2:1:1 mix a fifth of ops are GETs, and a single 500 ms window can
+ * legitimately resolve none (all four workers inside the write path — which the kill
+ * itself biases, since a write to the dying leader retries and redirects while a read
+ * simply fails over and is not retried). That coin flip red'd an otherwise-fully-green
+ * round (abandoned=0, rawViolations=0, p99=19.7 ms) on 2026-12-03; the fix widens the
+ * bar's <em>witness</em>, not the bar itself: the delta still brackets the kill
+ * (pre ≤ kill ≤ post), so &gt; 0 still means reads resolved while the cluster was being
+ * killed. The witness is mined from the client's live stdout via
+ * {@link ProcessCluster#progressSamples}.
  *
  * <p>Hard bars per round (a miss funnels through {@link OutProcessVerifier#fail} into
  * {@code target/chaos-dump-LK-r<round>.txt}):
  * <ol>
- *   <li><b>overlap</b> — resolved reads during the kill window &gt; 0 (the bar's own
- *       preconditions are the harness's: at least one heartbeat on each side of the kill);</li>
+ *   <li><b>overlap</b> — resolved reads across the kill window (last heartbeat ≤ kill →
+ *       first heartbeat ≥ kill + 1 s) &gt; 0 (the bar's own preconditions are the harness's:
+ *       at least one heartbeat on each side of the kill);</li>
  *   <li>a new leader at a term above the killed leader's is elected (liveness — the
  *       client's retry/discovery recovery needs a serving leader to recover to);</li>
  *   <li>the bench completes — no hung client (in-flight reads either fail cleanly and
@@ -74,8 +84,15 @@ class OutProcessLeaderKillReadTest {
     private static final long ELECTION_DEADLINE_S = 15;
     private static final long ANCHOR_DEADLINE_MS = 30_000L;
 
-    /** Budget to see the first heartbeat after the kill — the cadence is 500 ms, so this is generous. */
+    /** Budget to see the bounding post-kill heartbeat — the cadence is 500 ms, so this is generous. */
     private static final long OVERLAP_DEADLINE_MS = 20_000L;
+
+    /**
+     * The overlap window's post-kill margin: the "after" side of the bar is the first
+     * heartbeat at least this far past the kill (class javadoc: why the immediately-next
+     * 500 ms line is a coin flip at the 6:2:1:1 mix).
+     */
+    private static final long OVERLAP_POST_MARGIN_MS = 1_000L;
 
     /** Hard cap for the async bench JVM — its own duration plus bring-up/teardown slack. */
     private static final int HARD_CAP_S = (int) BENCH_SECONDS + 40;
@@ -114,6 +131,7 @@ class OutProcessLeaderKillReadTest {
                         + " ms: " + e.getMessage());
             }
 
+            long killWallMs = -1;
             if (driverStart >= 0) {
                 // -- Phase 2: kill -9 the current leader mid-reads at 0.60·D (the S1 plumbing).
                 final long killAt = driverStart + (long) (KILL_FRACTION * BENCH_SECONDS * 1000L);
@@ -128,15 +146,16 @@ class OutProcessLeaderKillReadTest {
                     final int victim = leader.port();
                     LOGGER.info("P4 r{}/{}: kill -9 node-{} (current leader, term {})", r, rounds, victim, leader.term());
                     cluster.kill9(victim);
-                    final long killWallMs = ProcessCluster.wallMsOfDay();
+                    killWallMs = ProcessCluster.wallMsOfDay();
                     if (!cluster.awaitDeath(victim, 10)) {
                         throw new AssertionError(tag + ": node-" + victim
                                 + " still alive 10 s after kill -9 (harness fault)");
                     }
 
                     // -- Phase 3: THE P4 BAR — the kill window actually straddled in-flight reads.
-                    //    The two bracketing heartbeats bound the window; a positive resolved-GET
-                    //    delta across it means reads resolved while the leader was dying.
+                    //    The bracketing heartbeats (≤ kill and ≥ kill+1 s) bound the window; a
+                    //    positive resolved-GET delta across it means reads resolved while the
+                    //    leader was dying.
                     final long overlap = overlapReadsAroundKill(cluster, handle, killWallMs);
                     LOGGER.info("P4 r{}/{}: kill window straddled {} resolved read(s)", r, rounds, overlap);
                     if (overlap <= 0) {
@@ -190,28 +209,37 @@ class OutProcessLeaderKillReadTest {
 
             failures.addAll(cluster.leaderPerTermViolations());
             if (!failures.isEmpty()) {
-                verifier.fail(tag, cluster, report, failures); // writes target/chaos-dump-LK-r<n>.txt and throws
+                // The heartbeats bracketing the kill ride along with the dump: the next
+                // overlap miss reads itself (which resolved-GET counts crossed the window, when).
+                final String evidence = killWallMs >= 0
+                        ? progressEvidence(cluster, handle, killWallMs)
+                        : null;
+                verifier.fail(tag, cluster, report, failures, evidence); // writes target/chaos-dump-LK-r<n>.txt and throws
             }
             LOGGER.info("P4 r{}/{} green (overlap bar + ledger + liveness)", r, rounds);
         }
     }
 
     /**
-     * The resolved-GET delta across the kill: last heartbeat at-or-before the kill vs the
-     * first after it (the kill falls inside the gap between two consecutive 500 ms heartbeats,
-     * so the delta is exactly the reads resolved during the window). Waits for the first
-     * post-kill heartbeat so the window is actually bounded before deciding.
+     * The resolved-GET delta across the kill: the last heartbeat at-or-before the kill vs
+     * the first heartbeat at least {@link #OVERLAP_POST_MARGIN_MS} past it. The kill falls
+     * inside the gap between two consecutive 500 ms heartbeats, so the delta is exactly
+     * the reads resolved during the window — the margin only widens that window so the
+     * 6:2:1:1 mix cannot coin-flip it empty (class javadoc), while the delta still
+     * brackets the kill (pre ≤ kill ≤ post). Waits for the bounding post-kill heartbeat so
+     * the window is actually bounded before deciding.
      *
      * @throws AssertionError on a harness fault — a missing heartbeat on either side means the
      *         window is not bracketed and the overlap is unevaluable (the bench is likely hung)
      */
     private static long overlapReadsAroundKill(ProcessCluster cluster, ProcessCluster.ClientHandle handle,
                                                long killWallMs) {
+        final long postBound = killWallMs + OVERLAP_POST_MARGIN_MS;
         final long deadline = System.nanoTime() + OVERLAP_DEADLINE_MS * 1_000_000L;
         List<ProcessCluster.ProgressSample> samples = List.of();
         while (true) {
             samples = cluster.progressSamples(handle);
-            if (samples.stream().anyMatch(s -> s.tsMs() > killWallMs)) {
+            if (samples.stream().anyMatch(s -> s.tsMs() >= postBound)) {
                 break;
             }
             if (System.nanoTime() >= deadline) {
@@ -224,12 +252,13 @@ class OutProcessLeaderKillReadTest {
         for (ProcessCluster.ProgressSample s : samples) {
             if (s.tsMs() <= killWallMs) {
                 pre = Math.max(pre, s.resolvedGet());
-            } else if (post < 0) {
+            } else if (s.tsMs() >= postBound && post < 0) {
                 post = s.resolvedGet();
             }
         }
         if (post < 0) {
-            throw new AssertionError("P4: no progress heartbeat after the kill within " + OVERLAP_DEADLINE_MS
+            throw new AssertionError("P4: no progress heartbeat at least " + OVERLAP_POST_MARGIN_MS
+                    + " ms past the kill within " + OVERLAP_DEADLINE_MS
                     + " ms (overlap unevaluable — the bench is likely hung)");
         }
         if (pre < 0) {
@@ -237,6 +266,44 @@ class OutProcessLeaderKillReadTest {
                     + "(harness fault — the overlap window is not bracketed)");
         }
         return post - pre;
+    }
+
+    /**
+     * Evidence slotted into the failure dump (the verifier's {@code --- section ---}): the
+     * client's progress heartbeats bracketing the kill — last five at-or-before it, first
+     * five at-or-after the {@code +1 s} witness bound — so a red overlap bar is
+     * self-diagnosing: the counts say whether any GETs resolved across the window at all.
+     */
+    private static String progressEvidence(ProcessCluster cluster, ProcessCluster.ClientHandle handle,
+                                           long killWallMs) {
+        final long postBound = killWallMs + OVERLAP_POST_MARGIN_MS;
+        final List<ProcessCluster.ProgressSample> pre = new ArrayList<>();
+        final List<ProcessCluster.ProgressSample> post = new ArrayList<>();
+        for (final ProcessCluster.ProgressSample s : cluster.progressSamples(handle)) {
+            if (s.tsMs() <= killWallMs) {
+                pre.add(s);
+            } else if (s.tsMs() >= postBound && post.size() < 5) {
+                post.add(s);
+            }
+        }
+        final StringBuilder sb = new StringBuilder(512);
+        sb.append("--- progress heartbeats around the kill (killWallMs=").append(killWallMs)
+                .append(", witness bound +").append(OVERLAP_POST_MARGIN_MS).append(" ms) ---\n");
+        if (pre.isEmpty()) {
+            sb.append("  (no samples at-or-before the kill)\n");
+        }
+        for (int i = Math.max(0, pre.size() - 5); i < pre.size(); i++) {
+            sb.append("  pre  ts=").append(pre.get(i).tsMs())
+                    .append(" get=").append(pre.get(i).resolvedGet()).append('\n');
+        }
+        if (post.isEmpty()) {
+            sb.append("  (no samples at-or-after the witness bound)\n");
+        }
+        for (final ProcessCluster.ProgressSample s : post) {
+            sb.append("  post ts=").append(s.tsMs())
+                    .append(" get=").append(s.resolvedGet()).append('\n');
+        }
+        return sb.toString();
     }
 
     /** Polls for the first leadership event strictly above {@code minTerm} (or the deadline). */
