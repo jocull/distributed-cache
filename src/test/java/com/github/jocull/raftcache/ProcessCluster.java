@@ -192,8 +192,28 @@ public final class ProcessCluster implements AutoCloseable {
         this.serversCsv = this.ports.stream().map(p -> "127.0.0.1:" + p).collect(Collectors.joining(","));
     }
 
+    /**
+     * An N-node cluster on the consecutive ports {@code portBase}…{@code portBase+N-1}
+     * (phase P6 — the matrix default is N=3 on 9301–9303, the opt-in leg N=5).
+     */
+    public static ProcessCluster ofNodeCount(String scenario, int portBase, int n) {
+        if (n < 2) {
+            throw new IllegalArgumentException("a raft cluster needs at least 2 nodes, got " + n);
+        }
+        final int[] ports = new int[n];
+        for (int i = 0; i < n; i++) {
+            ports[i] = portBase + i;
+        }
+        return new ProcessCluster(scenario, ports);
+    }
+
     public String scenario() {
         return scenario;
+    }
+
+    /** The cluster's fixed ports in start order — N-node runs (P6) iterate this. */
+    public List<Integer> ports() {
+        return ports;
     }
 
     /** The node-log / scratch directory ({@code target/chaos-<scenario>/}). */
@@ -298,7 +318,7 @@ public final class ProcessCluster implements AutoCloseable {
         }
     }
 
-    /** All three nodes up — the scenarios' bring-up. */
+    /** All N nodes up — the scenarios' bring-up. */
     public void startAll() {
         ports.forEach(this::startNode);
     }
