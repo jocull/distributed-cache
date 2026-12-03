@@ -317,6 +317,8 @@ within 483 ms. Fully explained once the laggard gate is read against the code:
 Commits (all on `finish`): RC1–RC7 = `3fc4bf4` (11 files, +634/−131); RC8/RC9 + GC
 logging = `7e68be4` (5 files, +118/−7).
 
+This document: committed as `65c8dc1`.
+
 ## Triage notes for the next post-mortem
 
 1. **logback + Throwable last arg:** `{}` placeholder + stack trace on the next lines —
