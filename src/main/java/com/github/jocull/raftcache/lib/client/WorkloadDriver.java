@@ -7,7 +7,6 @@ import com.github.jocull.raftcache.lib.topology.NodeAddress;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
-import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
 import java.security.SecureRandom;
 import java.time.Duration;
@@ -75,10 +74,10 @@ import java.util.concurrent.atomic.AtomicLong;
  *
  * <h2>Writes, retries, and the ledger seam</h2>
  * Every write op (PUT, DELETE, EXPIRE) receives a <em>driver-global</em> strictly
- * increasing sequence number (see {@link #nextSeq()}: per-thread counters would collide
- * across threads on the same key — byte-identical values would break the impossible-
- * value check — and global seq makes each {@code (key, seq)} identity unique for the
- * per-key history fold). A write failing with a <em>retryable</em> cause —
+ * increasing sequence number (see {@link #nextSeq()}: per-thread counters could collide
+ * across threads on the same key, and each {@code (key, seq)} identity must stay unique
+ * for the per-key history fold and the position-based "no impossible value" check). A
+ * write failing with a <em>retryable</em> cause —
  * {@link TimeoutException} (peer silent past the request timeout) or
  * {@link NoLeaderException} (discovery found no leader) — at <em>any level of the cause
  * chain</em> (the client types the silent-peer timeout as the terminal cause under an
@@ -94,23 +93,34 @@ import java.util.concurrent.atomic.AtomicLong;
  *
  * <h2>Read-your-own-write and "no impossible value" (§5)</h2>
  * After each ACKed PUT/DELETE the issuing thread reads the key back — and every plain
- * GET is checked at the same time — asserting the observed value is one this run's
- * <em>resolved</em> puts established for that key (the driver keeps
- * {@link #knownValues} of them, populated before the same op's readback and visible
- * across threads). Under shared keys this is the §5 "no impossible value" check (strict
- * read-your-own-write holds only single-writer-per-key; a concurrent legitimate
- * overwrite or delete may change what the readback sees, so absence is not a violation
- * and any <em>present</em> value simply must be a journal-established one).
+ * GET is checked at the same time — asserting the observed value carries a seq at or
+ * below the max seq this run <em>issued</em> for that key (the driver keeps
+ * {@link #maxIssuedSeq}, recorded the moment a write is issued — before its client
+ * call — and visible across threads, so a concurrent legitimate writer's progress is
+ * seen, not flagged). Under shared keys this is the §5 "no impossible value" check
+ * (strict read-your-own-write holds only single-writer-per-key; a concurrent
+ * legitimate overwrite or delete may change what the readback sees, so absence is not
+ * a violation and any <em>present</em> value simply must sit at or below the run's
+ * issued frontier). A value whose seq is above the frontier was never issued by this
+ * run for that key — an impossible value — and an undecodable value is flagged the
+ * same way.
  *
- * <p>Soundness premise: any value on a node traces to a resolved put of the run. An
- * abandoned attempt either never entered the committed log (client timeout before
- * commit) or sits <em>earlier</em> in the log than the resolved op that superseded it —
- * apply is in log order, so a value never written by a resolved put cannot survive in
- * the final state. The premise holds <em>per key</em> exactly when <b>zero writes to
- * that key are abandoned</b>; S0 asserts that run-wide (and hence for every key),
- * which is what licenses the verifier's value-legitimacy and direction bars — demanded
- * per key, and relaxed to convergence alone for a key that saw an abandoned op
- * (S6 reports such keys without gating on them).
+ * <p>Why the frontier is recorded at <em>issue</em> rather than at ACK: on a healthy
+ * cluster every value a node can serve is committed, and every committed value was
+ * issued before its client call went out — so issue-time recording makes the check
+ * deterministic. Recording at ACK would race the ACK delivery itself: a read landing
+ * between commit and the frontier record would see a seq the frontier has not reached
+ * yet, and that value is fully legal (applied, committed — read-your-own-write). The
+ * issue frontier also stays sound when an op is abandoned <em>after</em> commit
+ * (kill/timeout): its value, if readable, sits at or below the frontier and is legal
+ * — the property the P4 kill-window bar relies on.
+ *
+ * <p>Abandoned attempts are legal reads under this bar by construction: their seqs
+ * were drawn at issue, before any attempt, so even a value that committed after the
+ * client gave up sits at or below the frontier. S0 still asserts zero abandons
+ * run-wide, which is what licenses the verifier's value-legitimacy and direction
+ * bars — demanded per key, and relaxed to convergence alone for a key that saw an
+ * abandoned op (S6 reports such keys without gating on them).
  *
  * <h2>Scope discipline</h2>
  * The driver <em>reports</em>, never gates: soft SLOs (S0 p99 ACK ≤ 250 ms) live in the
@@ -180,8 +190,10 @@ public final class WorkloadDriver {
         }
 
         /**
-         * A read (RAW readback or plain GET) observed a value that no resolved PUT of
-         * this run established for that key — the §5 "impossible value".
+         * A read (RAW readback or plain GET) observed a value past this run's issued
+         * frontier for that key — its seq above every seq the run issued, or the value
+         * not decodable at all — i.e. a value this run never issued for that key: the
+         * §5 "impossible value".
          */
         default void onRawViolation(String key, byte[] observed) {
             log.warn("WorkloadDriver: impossible value observed for key {} ({} bytes)",
@@ -263,7 +275,7 @@ public final class WorkloadDriver {
             return writesAbandoned;
         }
 
-        /** "No impossible value" violations (RAW readbacks and plain GETs). */
+        /** "No impossible value" violations: reads returning a seq past the key's issued frontier (RAW readbacks and plain GETs). */
         public long rawViolations() {
             return rawViolations;
         }
@@ -316,12 +328,13 @@ public final class WorkloadDriver {
     private final Listener listener;
     private final AtomicLong seqCounter = new AtomicLong();
     /**
-     * The values a resolved PUT of this run established, keyed, for the "no impossible
-     * value" check. {@link ByteBuffer} gives content equality without copying. Written
-     * before the same op's readback; visible across threads (ConcurrentHashMap) so a
-     * concurrent legitimate writer's value is seen, not flagged.
+     * The max seq this run issued per key — the position frontier for the "no
+     * impossible value" check. Recorded the moment a write is issued (before its
+     * client call — see §5 for why not at ACK), advanced only upward ({@link Map#merge}
+     * with {@code Math::max}), and visible across threads (ConcurrentHashMap) so a
+     * concurrent legitimate writer's progress is seen, not flagged.
      */
-    private final Map<String, java.util.Set<ByteBuffer>> knownValues = new ConcurrentHashMap();
+    private final Map<String, Long> maxIssuedSeq = new ConcurrentHashMap<>();
 
     public WorkloadDriver(List<NodeAddress> bootstrap, DriverOptions options, Listener listener) {
         if (bootstrap == null || bootstrap.isEmpty()) {
@@ -475,12 +488,12 @@ public final class WorkloadDriver {
             slot.writesAttempted++;
             seq = nextSeq();
             value = encodeValue(key, seq);
+            recordIssuedSeq(key, seq); // at issue, before the client call (§5): the bar is deterministic
             final long t0 = System.nanoTime();
             try {
                 client.put(key, Map.of(VALUE_FIELD, value)).join();
                 recordAck(slot, System.nanoTime() - t0);
                 slot.resolvedPut++;
-                rememberValue(key, value); // before the readback: the check must see it
                 fireResolved(Verb.PUT, key, seq, value);
                 rawReadback(client, key, slot);
                 return;
@@ -502,6 +515,7 @@ public final class WorkloadDriver {
         for (int attempt = 1; attempt <= options.maxAttempts(); attempt++) {
             slot.writesAttempted++;
             seq = nextSeq();
+            recordIssuedSeq(key, seq); // at issue, before the client call (§5)
             final long t0 = System.nanoTime();
             try {
                 client.delete(key).join();
@@ -528,6 +542,7 @@ public final class WorkloadDriver {
         for (int attempt = 1; attempt <= options.maxAttempts(); attempt++) {
             slot.writesAttempted++;
             seq = nextSeq();
+            recordIssuedSeq(key, seq); // at issue, before the client call (§5)
             final long t0 = System.nanoTime();
             try {
                 client.expire(key, ttl).join();
@@ -564,9 +579,10 @@ public final class WorkloadDriver {
     }
 
     /**
-     * RAW readback after an ACKed put/delete (§5): the observed value, if any, must be
-     * one this run's resolved puts established; <em>absence</em> is never a violation
-     * (a concurrent DELETE is a legitimate overwrite of a PUT, and vice versa).
+     * RAW readback after an ACKed put/delete (§5): the observed value, if any, must
+     * carry a seq at or below the key's issued frontier; <em>absence</em> is never a
+     * violation (a concurrent DELETE is a legitimate overwrite of a PUT, and vice
+     * versa).
      */
     private void rawReadback(RemoteCacheClient client, String key, WriterResult slot) {
         try {
@@ -585,12 +601,36 @@ public final class WorkloadDriver {
         if (observed == null) {
             return;
         }
-        final java.util.Set<ByteBuffer> known = knownValues.get(key);
-        if (known == null || !known.contains(ByteBuffer.wrap(observed))) {
-            // A value no resolved put of this run wrote — impossible under the
-            // zero-abandon premise (S0 asserts it), so flag it.
+        final Long frontier = maxIssuedSeq.get(key);
+        final Long observedSeq = decodeSeq(key, observed);
+        if (observedSeq == null || (frontier != null && observedSeq > frontier)) {
+            // A value this run never issued for this key (or undecodable): impossible
+            // on a healthy cluster, so flag it.
             slot.rawViolations++;
             fireViolation(key, observed);
+        }
+    }
+
+    /**
+     * The seq the observed value was written at ({@code hex(key) ‖ seq ‖ seed}, the §4
+     * derivation), or {@code null} if the bytes are not a well-formed value of this
+     * run's keyspace — an undecodable value is a violation, exactly as the old
+     * membership check treated a value no resolved put established.
+     */
+    private static Long decodeSeq(String key, byte[] value) {
+        final String keyHex = toHex(key.getBytes(StandardCharsets.UTF_8));
+        // The value is the §4 <em>ASCII</em> hex string {@code hex(key) ‖ seq ‖ seed}:
+        // decode it back to that string first (the bytes are hex digits, not raw data),
+        // then read the seq field out of it. Hex-encoding the bytes here would
+        // double-encode and never match the key prefix.
+        final String ascii = new String(value, StandardCharsets.US_ASCII);
+        if (ascii.length() < keyHex.length() + 16 || !ascii.startsWith(keyHex)) {
+            return null;
+        }
+        try {
+            return Long.parseUnsignedLong(ascii.substring(keyHex.length(), keyHex.length() + 16), 16);
+        } catch (RuntimeException malformed) {
+            return null;
         }
     }
 
@@ -623,15 +663,20 @@ public final class WorkloadDriver {
      * hex of the key text, then seq and seed each as 16 zero-padded hex digits.
      */
     private byte[] encodeValue(String key, long seq) {
-        final StringBuilder sb = new StringBuilder(key.length() * 2 + 32);
-        final byte[] keyBytes = key.getBytes(StandardCharsets.UTF_8);
-        for (byte b : keyBytes) {
+        final String hex = toHex(key.getBytes(StandardCharsets.UTF_8))
+                + String.format("%016x", seq)
+                + String.format("%016x", options.seed());
+        return hex.getBytes(StandardCharsets.US_ASCII);
+    }
+
+    /** The §4 hex of a byte array (two lowercase hex digits per byte). */
+    private static String toHex(byte[] bytes) {
+        final StringBuilder sb = new StringBuilder(bytes.length * 2);
+        for (byte b : bytes) {
             sb.append(Character.forDigit((b >> 4) & 0xF, 16));
             sb.append(Character.forDigit(b & 0xF, 16));
         }
-        sb.append(String.format("%016x", seq));
-        sb.append(String.format("%016x", options.seed()));
-        return sb.toString().getBytes(StandardCharsets.US_ASCII);
+        return sb.toString();
     }
 
     /** The aggregate rate in ops/s at {@code nowNs} (per §4 phase machine). */
@@ -682,9 +727,9 @@ public final class WorkloadDriver {
         return root == null ? "null" : root.getClass().getSimpleName() + (root.getMessage() == null ? "" : ": " + root.getMessage());
     }
 
-    private void rememberValue(String key, byte[] value) {
-        knownValues.computeIfAbsent(key, k -> java.util.Collections.synchronizedSet(new java.util.HashSet<>()))
-                .add(ByteBuffer.wrap(value));
+    /** Record the op's seq in the key's issued frontier (max — never lowered). */
+    private void recordIssuedSeq(String key, long seq) {
+        maxIssuedSeq.merge(key, seq, Math::max);
     }
 
     // --- listener fan-out (a hook fault must never crash the run) --------------
