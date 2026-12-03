@@ -129,7 +129,7 @@ class OutProcessS3Test {
                 LOGGER.info("S3: sealing node-{} via SIGSTOP (non-leader; leader node-{} at term {})",
                         victim, leader.port(), leader.term());
                 cluster.stop(victim);
-                if (!cluster.isStopped(victim)) {
+                if (!cluster.awaitStopped(victim, 5_000L)) {
                     failures.add("the seal action left no bar record: node-" + victim
                             + " is not in a stopped state after SIGSTOP (seal unevaluable)");
                 }
@@ -139,7 +139,7 @@ class OutProcessS3Test {
                 sleepMillis(Math.max(0L, restoreAt - ProcessCluster.wallMsOfDay()));
                 final long restoreWall = ProcessCluster.wallMsOfDay();
                 cluster.cont(victim);
-                if (cluster.isStopped(victim)) {
+                if (cluster.awaitStopped(victim, 5_000L)) {
                     failures.add("the restore action left no bar record: node-" + victim
                             + " is still in a stopped state after SIGCONT (restore unevaluable)");
                 }

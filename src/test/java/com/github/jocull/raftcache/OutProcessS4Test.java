@@ -160,7 +160,7 @@ class OutProcessS4Test {
                 LOGGER.info("S4: sealing leader node-{} (term {}) via SIGSTOP; survivor node-{}",
                         victim, victimTerm, survivor);
                 cluster.stop(victim);
-                if (!cluster.isStopped(victim)) {
+                if (!cluster.awaitStopped(victim, 5_000L)) {
                     failures.add("the seal action left no bar record: node-" + victim
                             + " is not in a stopped state after SIGSTOP (seal unevaluable)");
                 }
@@ -244,7 +244,7 @@ class OutProcessS4Test {
                 //    and steps down to a follower.
                 sleepMillis(Math.max(0L, restoreAt - ProcessCluster.wallMsOfDay()));
                 cluster.cont(victim);
-                if (cluster.isStopped(victim)) {
+                if (cluster.awaitStopped(victim, 5_000L)) {
                     failures.add("the restore action left no bar record: node-" + victim
                             + " is still in a stopped state after SIGCONT (restore unevaluable)");
                 }

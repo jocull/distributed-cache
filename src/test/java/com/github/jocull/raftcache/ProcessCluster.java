@@ -268,7 +268,14 @@ public final class ProcessCluster implements AutoCloseable {
                 .collect(Collectors.joining(","));
         final int n = seq.merge(port, 1, Integer::sum);
         final Path log = dir.resolve("node-" + port + "-" + n + ".log");
-        final List<String> cmd = List.of(javaExe, "-cp", classpath,
+        final List<String> cmd = List.of(javaExe,
+                // Test-harness opt-in (default OFF in production): defer node.start() until
+                // this node's topology names every peer, so the first election never sees a
+                // 1-of-1 self-majority — the split-brain startup window (a node that starts
+                // before its peers connect self-elects a lone leader, then its peers form a
+                // second quorum around it). See NodeMain.awaitPeersInTopology().
+                "-Dnode.awaitPeersBeforeStart=true",
+                "-cp", classpath,
                 "com.github.jocull.raftcache.NodeMain",
                 "--port", String.valueOf(port), "--peers", peers, "--id", "node-" + port);
         try {
@@ -375,6 +382,30 @@ public final class ProcessCluster implements AutoCloseable {
             return stat.charAt(closeParen + 2) == 'T';
         } catch (IOException e) {
             return false;
+        }
+    }
+
+    /**
+     * Polling variant of {@link #isStopped}: {@code SIGSTOP}/{@code SIGCONT} cannot be lost,
+     * but there is a kernel scheduling window between {@code kill} returning rc=0 and the
+     * target's state bit actually flipping — a single probe inside that window is a spurious
+     * miss. Poll (50 ms) until the state is visible or the budget is spent.
+     *
+     * @param port       the sealed/unsealed node
+     * @param deadlineMs the poll budget (generous for the state transition, small enough
+     *                   that a genuine seal/restore failure is still a fast bar miss)
+     * @return {@code true} only when the process is in the {@code T} state within the budget
+     */
+    public boolean awaitStopped(int port, long deadlineMs) {
+        final long deadline = System.currentTimeMillis() + deadlineMs;
+        for (;;) {
+            if (isStopped(port)) {
+                return true;
+            }
+            if (System.currentTimeMillis() >= deadline) {
+                return false;
+            }
+            sleepMillis(50);
         }
     }
 

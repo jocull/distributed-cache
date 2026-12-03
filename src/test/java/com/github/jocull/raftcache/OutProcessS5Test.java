@@ -163,13 +163,13 @@ class OutProcessS5Test {
                 final int survivorSlot = (leaderSlot + 2) % 3;
                 LOGGER.info("S5: seal leader slot {} (quorum lost: 1 of 3 live)", leaderSlot);
                 cluster.stop(slots.get(leaderSlot));
-                if (!cluster.isStopped(slots.get(leaderSlot))) {
+                if (!cluster.awaitStopped(slots.get(leaderSlot), 5_000L)) {
                     failures.add("the seal action left no bar record: node-" + slots.get(leaderSlot)
                             + " is not in a stopped state after SIGSTOP (seal unevaluable)");
                 }
                 LOGGER.info("S5: seal follower slot {} (survivor: slot {})", followerSlot, survivorSlot);
                 cluster.stop(slots.get(followerSlot));
-                if (!cluster.isStopped(slots.get(followerSlot))) {
+                if (!cluster.awaitStopped(slots.get(followerSlot), 5_000L)) {
                     failures.add("the seal action left no bar record: node-" + slots.get(followerSlot)
                             + " is not in a stopped state after SIGSTOP (seal unevaluable)");
                 }
@@ -232,12 +232,12 @@ class OutProcessS5Test {
                 final long restoreWall = ProcessCluster.wallMsOfDay();
                 LOGGER.info("S5: restore both sealed slots");
                 cluster.cont(slots.get(leaderSlot));
-                if (cluster.isStopped(slots.get(leaderSlot))) {
+                if (cluster.awaitStopped(slots.get(leaderSlot), 5_000L)) {
                     failures.add("the restore action left no bar record: node-" + slots.get(leaderSlot)
                             + " is still in a stopped state after SIGCONT (restore unevaluable)");
                 }
                 cluster.cont(slots.get(followerSlot));
-                if (cluster.isStopped(slots.get(followerSlot))) {
+                if (cluster.awaitStopped(slots.get(followerSlot), 5_000L)) {
                     failures.add("the restore action left no bar record: node-" + slots.get(followerSlot)
                             + " is still in a stopped state after SIGCONT (restore unevaluable)");
                 }

@@ -8,15 +8,18 @@ import com.github.jocull.raftcache.lib.raft.RaftNode;
 import com.github.jocull.raftcache.lib.raft.middleware.SocketChannelMiddleware;
 import com.github.jocull.raftcache.lib.topology.InMemoryTopologyDiscovery;
 import com.github.jocull.raftcache.lib.topology.NodeAddress;
+import com.github.jocull.raftcache.lib.topology.NodeIdentifier;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 import java.util.List;
 import java.util.Objects;
+import java.util.Set;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
+import java.util.stream.Collectors;
 
 /**
  * One cluster node behind its own fixed port (REMOTE-CLIENT-D §2 D3): the exact object graph
@@ -67,6 +70,7 @@ public final class NodeMain {
 
     private static final int PARTITION_MAP_SIZE = 4;
     private static final long SETTLE_BUDGET_MS = 15_000L;
+    private static final long PEERS_AWAIT_BUDGET_MS = 10_000L;
     private static final long POLL_MS = 50L;
 
     private final NodeConfig config;
@@ -208,6 +212,10 @@ public final class NodeMain {
                         peer, e.toString());
             }
         }
+        // Test-harness opt-in (-Dnode.awaitPeersBeforeStart, default OFF): defer start()
+        // until the topology covers every configured peer, so the first election never
+        // sees a 1-of-1 self-majority. Production command lines are unaffected.
+        awaitPeersInTopology();
         node.start().join();
 
         // Await our own state (15 s budget / 50 ms poll, Main.awaitLeader shape): LEADER or
@@ -222,6 +230,64 @@ public final class NodeMain {
         } else {
             LOGGER.info("node up: {}@{} (state=FOLLOWER, term {})",
                     config.id(), wireAddress(), term);
+        }
+    }
+
+    /**
+     * Optional bootstrap wait (test-harness opt-in): defer {@code start()} until this
+     * node's cluster topology already names every configured peer. Why: {@code start()}
+     * schedules the first election 150–300 ms out, and a node whose topology is still
+     * 1-of-1 (itself) passes BOTH self-majority shortcuts (the pre-vote check and the
+     * candidate's own vote each count 1 ≥ majority(1)) and self-elects — a lone leader
+     * coexisting with the quorum its peers form (the documented split-brain startup
+     * window). Waiting here means the first election sees the full member set; the
+     * election timer never runs while we wait.
+     *
+     * <p>Disabled by default — production behavior is unchanged. The OOP test harness
+     * ({@code ProcessCluster}) opts in per node JVM via
+     * {@code -Dnode.awaitPeersBeforeStart=true} (the same {@code -D} convention as
+     * {@code Main}'s {@code dumpstacks} property).
+     *
+     * <p>The probe is {@code getKnownNodes()} — the topology view — NOT the dial
+     * futures: {@code connectTo()} completes when the Introduction is <em>sent</em>, but
+     * the peer enters our topology only when its reply handshake is processed
+     * (the onIntroduction / onAnnounceClusterTopology registration). The peers dial us
+     * in (we have been listening since phase 1), so the wait resolves without
+     * re-dialing.
+     *
+     * <p>Bounded ({@link #PEERS_AWAIT_BUDGET_MS}): a genuinely absent peer degrades to
+     * today's behavior (WARN, then start) instead of wedging the node.
+     */
+    private void awaitPeersInTopology() {
+        if (!Boolean.getBoolean("node.awaitPeersBeforeStart") || config.peers().isEmpty()) {
+            return;
+        }
+        final long deadline = System.currentTimeMillis() + PEERS_AWAIT_BUDGET_MS;
+        for (;;) {
+            try {
+                final Set<NodeAddress> knownAddresses = node.getKnownNodes().get(2L, TimeUnit.SECONDS)
+                        .stream()
+                        .map(NodeIdentifier::getNodeAddress)
+                        .collect(Collectors.toSet());
+                if (knownAddresses.containsAll(config.peers())) {
+                    LOGGER.info("bootstrap await: topology covers all {} peer(s); starting",
+                            config.peers().size());
+                    return;
+                }
+            } catch (TimeoutException | ExecutionException e) {
+                // getKnownNodes() should never fail — treat a hiccup as "not yet covered"
+                // and re-poll until the deadline.
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+                return;
+            }
+            if (System.currentTimeMillis() >= deadline) {
+                LOGGER.warn("bootstrap await: topology still missing some peers after {} ms — "
+                        + "starting anyway (same as without -Dnode.awaitPeersBeforeStart)",
+                        PEERS_AWAIT_BUDGET_MS);
+                return;
+            }
+            sleepMillis(POLL_MS);
         }
     }
 
