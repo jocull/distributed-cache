@@ -97,6 +97,35 @@ class RemoteCacheClientRedirectAcceptanceTest {
         return sb.toString();
     }
 
+    /**
+     * Gives in-flight discovery probes bounded time (2 s) to be RECEIVED by the scripted nodes.
+     *
+     * <p>When a discovery round early-completes on a LEADER reply, the remaining probes have
+     * been SENT by the client (synchronously, from the round's send loop) but are ABANDONED
+     * IN FLIGHT by design (the client's fan-out javadoc: they "settle in the background").
+     * The scripted node's receiver thread may still be scheduling when the test's verb chain
+     * has already completed — asserting the probe count immediately is a scheduling race, not
+     * a property of the client. The probes are guaranteed to be on the wire; this wait only
+     * bounds their delivery, and if one never lands (a real transport failure) the deadline
+     * passes and the caller's assertion still fails — the bar itself is unchanged.
+     */
+    private static void awaitProbesReceived(int expected, ScriptedNode... nodes) {
+        final long deadline = System.currentTimeMillis() + 2_000L;
+        while (System.currentTimeMillis() < deadline) {
+            boolean allReceived = true;
+            for (final ScriptedNode node : nodes) {
+                if (node.stateRequestCount() < expected) {
+                    allReceived = false;
+                    break;
+                }
+            }
+            if (allReceived) {
+                return;
+            }
+            sleepMillis(10L);
+        }
+    }
+
     private static void sleepMillis(long millis) {
         try {
             Thread.sleep(millis);
@@ -407,6 +436,10 @@ class RemoteCacheClientRedirectAcceptanceTest {
             }
 
             // No re-discovery ever: each node's StateRequest happened exactly once (phase 1).
+            // The phase-1 round early-completed on A's LEADER claim: B's and C's probes were
+            // sent but abandoned in flight — give their receipt bounded time to land (the bar:
+            // exactly one probe each, unchanged below).
+            awaitProbesReceived(1, a, b, c);
             assertEquals(1, a.stateRequestCount(), "A was probed once — the phase-2 verb used the confirmed leader, not discovery");
             assertEquals(1, b.stateRequestCount(), "B was probed once — the phase-2 verb used the confirmed leader, not discovery");
             assertEquals(1, c.stateRequestCount(), "C was probed once — the phase-2 verb used the confirmed leader, not discovery");
@@ -459,6 +492,10 @@ class RemoteCacheClientRedirectAcceptanceTest {
                 assertEquals(1, a.putCount(), "A must commit the post-recovery verb");
                 assertEquals(0, b.putCount(), "B receives no puts — A is the confirmed leader");
                 assertEquals(0, c.putCount(), "C receives no puts — A is the confirmed leader");
+                // The recovery round early-completed on A's LEADER reply: B's and C's probes
+                // were sent but abandoned in flight — give their receipt bounded time to land
+                // (the bar: exactly two probes each, unchanged below).
+                awaitProbesReceived(2, a, b, c);
                 assertEquals(2, a.stateRequestCount(), "A saw the failed discovery and the recovery discovery");
                 assertEquals(2, b.stateRequestCount(), "B saw the failed discovery and the recovery discovery");
                 assertEquals(2, c.stateRequestCount(), "C saw the failed discovery and the recovery discovery");
@@ -508,6 +545,10 @@ class RemoteCacheClientRedirectAcceptanceTest {
                 assertEquals(1, a.putCount(), "A must be dialed for the put at most once (anti-loop bound)");
                 assertEquals(1, b.putCount(), "B must be dialed for the put at most once (anti-loop bound)");
                 assertEquals(1, c.putCount(), "C must be dialed for the put at most once (anti-loop bound)");
+                // Both discovery rounds early-completed on A's LEADER claim: B's and C's
+                // probes were sent but abandoned in flight — give their receipt bounded time
+                // to land (the bar: exactly two probes each, unchanged below).
+                awaitProbesReceived(2, a, b, c);
                 assertEquals(2, a.stateRequestCount(), "A saw the initial discovery plus exactly one bounded re-discovery");
                 assertEquals(2, b.stateRequestCount(), "B saw the initial discovery plus exactly one bounded re-discovery");
                 assertEquals(2, c.stateRequestCount(), "C saw the initial discovery plus exactly one bounded re-discovery");

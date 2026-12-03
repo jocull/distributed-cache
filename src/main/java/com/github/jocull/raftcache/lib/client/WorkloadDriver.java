@@ -20,6 +20,7 @@ import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CyclicBarrier;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicLong;
 
 /**
@@ -374,6 +375,18 @@ public final class WorkloadDriver {
                     "workload-writer-" + id));
         }
         writers.forEach(Thread::start);
+        // Progress heartbeat (HARDENING-PLAN.md phase P4, §162–177): one parseable line
+        // every PROGRESS_PERIOD_MS while the writers run. The P4 overlap bar counts
+        // resolved GETs between the last line before the kill window and the first line
+        // after it to prove the kill actually overlapped in-flight reads, and the 30-min
+        // soak (§212–237) is observable through it. The counters are approximate (plain
+        // long reads off the writer threads) — this is an observability seam, not a bar.
+        final AtomicBoolean progressRunning = new AtomicBoolean(true);
+        final Thread progress = new Thread(
+                () -> heartbeatLoop(slots, startNs, progressRunning),
+                "workload-progress");
+        progress.setDaemon(true);
+        progress.start();
         try {
             go.await(); // release the writers together (the T+1th barrier party is this thread)
         } catch (InterruptedException interrupted) {
@@ -385,6 +398,12 @@ public final class WorkloadDriver {
             for (Thread writer : writers) {
                 writer.join();
             }
+        } catch (InterruptedException interrupted) {
+            Thread.currentThread().interrupt();
+        }
+        progressRunning.set(false);
+        try {
+            progress.join(); // let an in-flight heartbeat finish before the final report line
         } catch (InterruptedException interrupted) {
             Thread.currentThread().interrupt();
         }
@@ -411,6 +430,36 @@ public final class WorkloadDriver {
                 abandoned, violations, p50, p99, agg);
         log.info("WorkloadDriver: {}", report);
         return report;
+    }
+
+    /** Heartbeat cadence — fine-grained enough that the P4 overlap delta (last line before
+     * the kill window → first line after) spans only a few hundred ms of work. */
+    private static final long PROGRESS_PERIOD_MS = 500L;
+
+    private static void heartbeatLoop(WriterResult[] slots, long startNs, AtomicBoolean running) {
+        while (running.get()) {
+            try {
+                TimeUnit.MILLISECONDS.sleep(PROGRESS_PERIOD_MS);
+            } catch (InterruptedException interrupted) {
+                Thread.currentThread().interrupt();
+                return;
+            }
+            if (!running.get()) {
+                return;
+            }
+            // Stable, parseable format (the P4 test regexes on `get=<n>` and the log
+            // timestamp); the line rides the client JVM's log channel (stdout), never the
+            // `BenchReport .*` data line.
+            log.info("WorkloadDriver: progress elapsedMs={} put={} get={} del={} exp={} "
+                    + "abandoned={} rawViolations={}",
+                    (System.nanoTime() - startNs) / 1_000_000L,
+                    sum(slots, r -> r.resolvedPut),
+                    sum(slots, r -> r.resolvedGet),
+                    sum(slots, r -> r.resolvedDelete),
+                    sum(slots, r -> r.resolvedExpire),
+                    sum(slots, r -> r.abandoned),
+                    sum(slots, r -> r.rawViolations));
+        }
     }
 
     // ---------------------------------------------------------------------------

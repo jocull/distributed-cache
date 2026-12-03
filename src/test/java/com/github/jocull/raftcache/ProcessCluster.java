@@ -97,6 +97,11 @@ public final class ProcessCluster implements AutoCloseable {
     private static final Pattern P99 = Pattern.compile("p99=([\\d.]+) ms");
     private static final Pattern BENCH_REPORT_LINE = Pattern.compile("^BenchReport .*\\}$");
 
+    // -- WorkloadDriver progress heartbeat (phase P4) — "WorkloadDriver: progress
+    //    elapsedMs=… put=… get=N del=… exp=… abandoned=… rawViolations=…". The cumulative
+    //    resolved-GET count is the P4 overlap signal; the line's log timestamp positions it.
+    private static final Pattern PROGRESS_LINE = Pattern.compile("\\bprogress\\b .*\\bget=(\\d+)\\b");
+
     /** One node JVM: the live handle plus its forensics identity (the verifier's dump reads it). */
     public static final class NodeProc {
         final int port;
@@ -703,6 +708,31 @@ public final class ProcessCluster implements AutoCloseable {
             throw new AssertionError(scenario + ": bench exited 0 but printed no BenchReport line — stdout: " + inv.stdout());
         }
         return parseBenchReport(line);
+    }
+
+    /** One mined progress-heartbeat line: its log stamp plus the cumulative resolved-GET count. */
+    public record ProgressSample(long tsMs, long resolvedGet) { }
+
+    /**
+     * The driver's progress heartbeats ({@code WorkloadDriver: progress … get=<n> …}) mined from
+     * the client's <em>live</em> stdout, in log order — the phase-P4 overlap bar counts the
+     * resolved GETs between the last sample at-or-before the kill and the first sample after it
+     * (that gap brackets the kill, so a positive delta is "reads resolved while the cluster was
+     * being killed"). Snapshot cap generous: the live buffer holds the whole run, and a healthy
+     * 30 s bench is far under it even at DEBUG volume.
+     */
+    public List<ProgressSample> progressSamples(ClientHandle handle) {
+        final List<ProgressSample> samples = new ArrayList<>();
+        for (String line : handle.outSnapshot(8_000_000).split("\n", -1)) {
+            final Matcher m = PROGRESS_LINE.matcher(line);
+            if (m.find()) {
+                final long ts = timestampOf(line);
+                if (ts >= 0) {
+                    samples.add(new ProgressSample(ts, Long.parseLong(m.group(1))));
+                }
+            }
+        }
+        return samples;
     }
 
     /**
