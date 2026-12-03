@@ -1,7 +1,13 @@
 # Hardening Plan — Consistency Testing
 
-**Status:** plan, not yet implemented. Supersedes nothing; builds on the signed-off
-`STRESS-CHAOS.md` (S0–S6, H1 all in the suite). Read `STRESS-CHAOS.md` §4–§6 first.
+**Status:** **LANDED 2026-12-03** — P1 `59f19b9` (plus the OOP peer-await /
+`awaitStopped` harness gate `28ccd28`), P2 `aa86d9e`, P3 `da54906` (documented
+option-D deviation — see the P3 note), P4 `e5081d4`, P5 `0a480a2`, P6 `788fbd8`,
+soak `7ae8bab`. Final full gate: **558 tests, 0 failures, 2 skips** (the pre-existing
+skip + the property-gated S0F). Every bar that required a mutation proof was
+mutation-proofed; every phase committed with its gate green. Supersedes nothing;
+builds on the signed-off `STRESS-CHAOS.md` (S0–S6, H1 all in the suite). Read
+`STRESS-CHAOS.md` §4–§6 first.
 
 **Why.** Today's bars verify *no impossible value* (every read value was ACKed this run),
 *read-your-own-write* (per-op readback), *end-of-run convergence*, *one leader per term*,
@@ -38,16 +44,18 @@ Phase 5 (partition ownership) / Phase 6 (repartitioning).
 | Range | Used by |
 |---|---|
 | 9101–9103 | `bin/demo3nodes.sh` (override with `PORT_BASE=`) |
-| 9301–9303 | out-of-process harness (`ProcessCluster`) |
-| 9400+ | ad-hoc manual clusters (use fresh bases, e.g. 9401, 9501) |
+| 9301–9303 (9301–9305 for S0F) | out-of-process harness (`ProcessCluster`) |
+| 9501–9503 | `bin/soak.sh` (override with `PORT_BASE=`) |
+| 9400+ | ad-hoc manual clusters (use fresh bases, e.g. 9401, 9601) |
 
 **In-suite (recommended default):**
 
 ```bash
-mvn -o -B test                              # full gate, ~13 min, 550 tests
+mvn -o -B test                              # full gate, ~16 min, 558 tests (2 skipped by default)
 mvn -o -B test -Dtest=OutProcessS3Test      # one scenario
 mvn -o -B test -Dtest=StressScenarioS0Test  # in-JVM twin
 mvn -o -B test -Dtest=OutProcessS6Test -Dstress.repeat=1   # fewer churn rounds
+mvn -o -B test -Dtest=OutProcessS0FiveTest -Dstress.n=5    # 5-node S0 (skipped by default)
 ```
 
 Failure dumps land at `target/chaos-dump-<scenario>.txt` (bench report + node log tails +
@@ -113,6 +121,14 @@ leader routing); the bar must fire.
 
 **Acceptance.** Both tests green in `mvn -o -B test`; mutation red; commit.
 
+**Landed (2026-12-03, `59f19b9`).** As sketched — `CrossClientRYWTest` (in-JVM) +
+`OutProcessCrossClientRYWTest` (OOP). Both use a *bounded-convergence* bar (B must
+converge on A's ACKed value within a polling deadline — a healthy follower may be
+legitimately lagging, so the first poll is not asserted to hit A's value). Mutation
+proof, both: pin B to a follower and make it permanently lagging (in-JVM: seal the pinned
+follower with `interrupt(f)`; OOP: `SIGSTOP`) — every round then misses the deadline and
+the bar fires red; with the mutation removed the tests stand as guards.
+
 ---
 
 ## Phase P2 — Single-key linearizability hammer  *(gap 1, strict form)*
@@ -133,6 +149,16 @@ via the driver listener hook or a direct `AtomicLong`).
 **Mutation proof.** Same as P1.
 
 **Acceptance.** ≥ 200 barrier rounds green; mutation red; commit.
+
+**Landed (2026-12-03, `aa86d9e`).** `SingleKeyHammerTest` (in-JVM; the OOP twin was
+optional per the plan and omitted — the in-JVM cluster exercises the same Raft paths):
+240 barrier rounds on one hot key, 4 writers + 4 readers, each reader asserts against
+S = the ACKed max-seq at its barrier trip. Mutation proof (the plan's "serve B's reads
+from a deliberately-lagging follower"): re-point the readers' pin at a live follower
+(same appends, apply lagging the leader's ACK front) — red within the first rounds with
+`STALE SERVE` failures of exactly the form "read seq 7 below seq 8, ACKed before the
+barrier"; the bar fired on the served *position* (a genuinely written value at the wrong
+position), not on a transport timeout.
 
 ---
 
@@ -157,6 +183,20 @@ must fire occasionally under concurrent reads.
 
 **Acceptance.** Full gate green; no `rawViolations` regressions in any scenario; commit.
 
+**Landed (2026-12-03, `da54906`) — with one documented deviation (option D).** The
+frontier is the max seq **issued** for that key (`WorkloadDriver.maxIssuedSeq`, recorded
+at issue — before the client call — and visible across threads), not the plan's literal
+ACK-time `maxAckedSeq` set. Why (documented in `WorkloadDriver` §5 and the guard's
+javadoc): on a healthy cluster every served value is committed and every committed value
+was issued before its call went out, so the issued frontier is sound; and an ACK-time
+record races the ACK delivery itself — a read landing between commit and record would
+flag a fully-legal (applied, committed) value, making the bar non-deterministic and the
+plan's own mutation (sleep between ACK and record) indistinguishable from the natural
+window. Also in this phase: `decodeSeq` fixed to ASCII. Mutation proof (ghost-encode):
+making `writePut` encode the value with a seq past the issued frontier turns
+`ConcurrentReadFrontierTest` red (`rawViolations > 0`); mutation removed, the same test
+is the guard. Full gate: 554 tests green.
+
 ---
 
 ## Phase P4 — Leader kill during in-flight reads  *(gap 5)*
@@ -176,6 +216,19 @@ reads (count resolved reads during the window > 0 in the report/log).
 
 **Acceptance.** Green ×3 runs (kill timing is racy — `-Dstress.repeat=3`); commit.
 
+**Landed (2026-12-03, `e5081d4`).** Mechanism for the overlap assertion (mutation proof
+N/A per above — the assertion *is* the in-flight overlap): the driver now emits a
+500 ms progress heartbeat on the client's stdout (`WorkloadDriver: progress
+elapsedMs=… put=… get=N del=… exp=…`), and `ProcessCluster.progressSamples` mines it
+from the live stdout; the bar = resolved-GET delta across the two heartbeats bracketing
+the SIGKILL (last sample before, first after), required > 0 — reads resolved while the
+cluster was being killed. Other bars unchanged: new leader above the killed term, the
+bench completes (no hung clients), `abandoned=0 rawViolations=0`, one leader per term.
+`OutProcessLeaderKillReadTest`: 3 rounds, kill at ~60% of a 30 s @ 200 ops/s bench, seed
+42, green ×3 targeted and in the full gate. (Same commit, gate unblocker: the
+`RemoteCacheClientRedirectAcceptanceTest` flake — a bounded probe-receipt wait before
+its exact-count assertions; bars unchanged.)
+
 ---
 
 ## Phase P5 — Burst load into the suite  *(gap 4)*
@@ -189,6 +242,12 @@ in-JVM and OOP. Bars unchanged — same verifier, higher peak load.
 **Mutation proof.** N/A — load shaping, not a new property.
 
 **Acceptance.** Green; p99 still reported (SLO soft); commit.
+
+**Landed (2026-12-03, `0a480a2`).** As sketched: `BurstS0Test` (in-JVM,
+`burstPercent=20`, tag S0B) + `OutProcessBurstS0Test` (OOP, `--burst 20`, tag S0B) — the
+exact S0 profile with the driver's 2× burst tail over the run's final 20%. Bars
+unchanged from S0 (same verifiers, same dump funnel, higher peak load). Green targeted on
+first run (`abandoned=0 rawViolations=0`) and in the full gate.
 
 ---
 
@@ -206,6 +265,14 @@ permits (measure; budget ~+40 s).
 
 **Acceptance.** Default gate unchanged in behavior; `-Dtest=OutProcessS0FiveTest` green;
 commit.
+
+**Landed (2026-12-03, `788fbd8`).** `ProcessCluster.ofNodeCount(scenario, portBase, n)`
+stands up N node JVMs on consecutive ports; `ports()` exposes them for the canary
+loop; `startAll` generalized (3-node call sites unchanged). `OutProcessS0FiveTest`
+(scenario S0F, ports 9301–9305) is opted in via
+`@EnabledIfSystemProperty(stress.n=5)` — it skips by default, so the default gate
+stays flat in behavior (it is the second of the two default skips). Targeted run
+green (32.7 s); full gate green (558 tests / 0 failures / 2 skips).
 
 ---
 
@@ -233,6 +300,14 @@ Example (foreground, 30 min, 5 nodes):
 ```bash
 PORT_BASE=9501 DUR=1800 N=5 bash bin/soak.sh
 ```
+
+**Landed (2026-12-03, `7ae8bab`).** `bin/soak.sh` as specified, with two
+implementation notes: (a) the sampler is a background subshell, where bash
+re-anchors `SECONDS` to 0, so the `t=` column is epoch-based (`date +%s` relative
+to start) rather than `$SECONDS`; (b) the verdict greps the `BenchReport` line the
+client prints to stdout (ClientMain:279) for `abandoned=0 rawViolations=0`. Smoke:
+`DUR=60 bash bin/soak.sh` → SOAK PASS (60 s run: `abandoned=0 rawViolations=0`,
+p99 12.8 ms, 178.9 ops/s).
 
 Soak triage inputs: `out/soak-*/` (node logs, bench.out/err, samples.txt).
 

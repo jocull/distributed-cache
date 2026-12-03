@@ -49,7 +49,15 @@ the leader `applied == committed` whenever a bridge is subscribed, and the one p
 a boundary beyond the payload was exactly the zero-bridge window the harness fix
 closes. Full suite **513 tests / 0 failed / 1 skip**, wall 06:56, scenario clocks
 4:00 on the soft harness budget). The parallel D-track is still at its first stage; S7
-stays deferred per §9 stage 5.
+stays deferred per §9 stage 5. **The consistency-hardening plan (`HARDENING-PLAN.md`)
+LANDED 2026-12-03** — P1 `59f19b9` (cross-client read-your-write under bounded
+convergence; its OOP twin needed the peer-await / `awaitStopped` harness gate
+`28ccd28`), P2 `aa86d9e` (single-key hammer barrier staleness), P3 `da54906` (the
+issued-seq position frontier — documented option-D deviation), P4 `e5081d4` (the
+leader-kill read-overlap bar), P5 `0a480a2` (burst S0), P6 `788fbd8` (5-node S0,
+opt-in), soak `7ae8bab` (`bin/soak.sh`). Every bar that required a mutation proof has
+one; final gate 558 tests / 0 failures / 2 skips. `HARDENING-PLAN.md` carries a Landed
+note per phase.
 Companion to `REMOTE-CLIENT-D-PROCESS-BOUNDARY.md` (the two share the workload driver).
 
 ## Quick read (TLDR) — what it is, what's live, how to run it
@@ -66,6 +74,11 @@ in-memory; the durable-store work is user-deferred).
 **What is live today (stages 1–4):** scenarios **S0–S6** — the *healthy cluster* baseline (S0),
 the kill family (S1 leader, S2 non-leader), the seal family (S3 non-leader, S4 leader,
 S5 quorum lost), and the S6 churn soak (§6). S0 in words: a 30 s mixed load, then verify.
+On top, the consistency hardening (2026-12-03, `HARDENING-PLAN.md`): cross-client
+read-your-write under bounded convergence (P1), the single-key hammer barrier-staleness
+bar (P2), the position-based read-vs-issued-seq frontier in the driver (P3), the
+leader-kill read-overlap bar (P4), burst S0 — S0B (P5), the opt-in 5-node S0 — S0F (P6) —
+and `bin/soak.sh` for the long runs.
 The hard bars (§5) — each fails its test on a violation (bar 1 spells out where the gating
 differs by scenario):
 
@@ -73,7 +86,10 @@ differs by scenario):
    expected inside S5's sealed window (a minority must fail verbs); reported, not gated, on
    S6 (a write racing a kill may exhaust its retry budget); the per-key invariant (§5 bar 3)
    is gated per-key on the key having no abandoned op;
-2. **zero impossible values** — every readback/GET only ever returned a value this run put;
+2. **zero impossible values** — every readback/GET only ever returned a value this run
+   put; plus the position-based twin (hardening P3): a read whose seq is above the max seq
+   the run *issued* for that key is a value the run never sent and must never be served
+   (the driver's `maxIssuedSeq` frontier — §5);
 3. **at-most-one-leader-per-term** — the split-brain net;
 4. **convergence** — every node applied to the leader's applied index;
 5. **the sound per-key invariant over the entire key space** (no sampling) — every live node
@@ -114,8 +130,12 @@ mvn -o -B test -Dtest=com.github.jocull.raftcache.lib.cache.StressScenarioS0Test
     # S0 alone — wall ~45 s (31 s is the test: 30 s workload + bring-up/quiesce/verification)
 
 mvn -o -B test
-    # full suite — 513 tests / 0 failed / 1 skip (pre-existing), wall ~7:00 (6:57 in the
-    # last green run). This is the gate for any landing; S0–S6 run inside it.
+    # full suite — 558 tests / 0 failed / 2 skips (the pre-existing one + the opt-in
+    # 5-node S0, gated by -Dstress.n), wall ~16 min. This is the gate for any landing;
+    # S0–S6 + the hardening bars run inside it.
+
+mvn -o -B test -Dtest=OutProcessS0FiveTest -Dstress.n=5
+    # the 5-node S0 (S0F) — skipped in the default run, ~33 s on its own
 ```
 
 **Knobs today:** the scenarios run on fixed `DriverOptions` profiles — S0/S1/S3/S4/S5 on
@@ -252,6 +272,18 @@ Continuous (throughout every scenario):
    key's operation history (catches torn reads and split-brain stale answers at the moment
    they happen, not just at the end).
 
+**Position twin of check 2 (hardening P3, in `WorkloadDriver`):** a stronger,
+position-based check the value-based one cannot express — a read whose seq decodes above
+the max seq the run *issued* for that key (`maxIssuedSeq`, recorded the moment a write is
+issued, before its client call) is a value the run never sent: a ghost write, a wrong
+key/value mapping, or a seq-derivation error — and is counted as a `rawViolation` (the
+guard: `ConcurrentReadFrontierTest`). Recorded at *issue* rather than ACK (the option-D
+deviation from the plan's literal ACK-time frontier, documented in `WorkloadDriver` §5
+and the guard's javadoc): on a healthy cluster every served value was committed, and every
+committed value was issued before its call went out, so the issue frontier is sound —
+while an ACK-time record races the ACK delivery itself and would flag fully legal
+committed values.
+
 End-of-scenario (after quiesce, on the live leader, then cross-node):
 
 3. **Durability + correctness — the sound per-key invariant** (entire key space, no
@@ -283,6 +315,8 @@ winner at scenario start. Pass = all applicable §5 assertions + SLO within budg
 | id | Setup | Chaos event (on phase timeline) | Headline assertion |
 |---|---|---|---|
 | **S0** | 3 nodes, steady 30 s, mixed workload | none | Baseline: all ops resolved, durability + convergence + RAW 100%; the suite's "healthy" invariant |
+| **S0B** ✅ hardening P5 (2026-12-03, `0a480a2`) | the S0 profile with the driver's burst tail: final 20% of the run at 2× rate (`burstPercent=20`), in-JVM and OOP | none | S0's bars under the elevated peak load — `abandoned=0 rawViolations=0`, p99 reported (MET, soft); the driver's burst shaping finally exercised in the suite |
+| **S0F** ✅ hardening P6 (2026-12-03, `788fbd8`) | 5 nodes, the S0 profile | none | S0's bars at N = 5 (quorum 3); opt-in — `-Dstress.n=5`, skipped in the default run to keep the gate flat (32.7 s targeted) |
 | **S1** | steady | **kill the leader** mid-steady (B4, generalized) | new leader within budget; in-flight ops either ACK (correct value) or fail loudly — no silent loss; reads succeed immediately after; durability fold survives |
 | **S2** | ramp → **burst** | **kill a non-leader during the burst** | cluster keeps ACKing through the burst; after `restart(K)` + quiesce: convergence 100%, at-most-one-leader-per-term |
 | **S3** | steady | **seal a non-leader** `interrupt(K)` for a hold window, then `restore(K)` | quorum intact ⇒ commit continues (ACK rate ~steady); sealed node falls behind; on restore it catches up (convergence) — the Pre-Vote era property, over real sockets |
@@ -318,6 +352,7 @@ winner at scenario start. Pass = all applicable §5 assertions + SLO within budg
 | Metric | Initial budget | Notes |
 |---|---|---|
 | p99 ACK latency, steady, S0 | ≤ 250 ms (localhost, 3 nodes, ≤ 500 ops/s) | soft — measured and reported; no SLO violation fails S0 |
+| p99 ACK latency, S0B burst tail | same ≤ 250 ms (2× rate over the final 20% of the run) | soft — measured and reported; P5's first green run MET |
 | New leader elected after kill (S1/S2) | ≤ 5 s | election-timeout scale; B4 already passes a 2 s *request* budget, so headroom is large |
 | Cluster live again after restore (S3/S5) | ≤ 10 s | includes catch-up to convergence |
 | Quorum-lost window: spurious ACKs (S5) | 0 (beyond in-flight grace) | hard |
@@ -343,7 +378,13 @@ the transport fixes the real-process runs exposed: dead-connection skip + evicti
 leader send loop, snapshot resend pacing, bounded per-connection writer queue, non-parking
 client discovery, candidate self-vote log line). All eight OOP tests green in the default
 suite (550 tests / 0 failures / 1 pre-existing skip; wall S0 26.5 s, H1 42.6 s, S1 43.5 s,
-S2 50.7 s, S3 31.5 s, S4 51.8 s, S5 50.4 s, S6 77.7 s).
+S2 50.7 s, S3 31.5 s, S4 51.8 s, S5 50.4 s, S6 77.7 s). The consistency hardening
+(2026-12-03) then landed four more OOP bars on the same matrix: cross-client
+read-your-write under bounded convergence (`OutProcessCrossClientRYWTest`, P1 `59f19b9`),
+the leader-kill read-overlap bar (`OutProcessLeaderKillReadTest`, P4 `e5081d4`), burst S0
+(`OutProcessBurstS0Test`, P5 `0a480a2`), and 5-node S0 (`OutProcessS0FiveTest`, P6
+`788fbd8` — skipped by default; run with `-Dstress.n=5`). Final gate: 558 tests /
+0 failures / 2 skips.
 
 ## 10. Risks / open questions
 
@@ -366,5 +407,6 @@ S2 50.7 s, S3 31.5 s, S4 51.8 s, S5 50.4 s, S6 77.7 s).
 - **`RemoteCacheClient` shared-instance thread safety** is unaudited; the per-thread-client
   default (§4) sidesteps it. If an audit later blesses sharing, the driver keeps one client
   per thread anyway (it matches the "many apps" model better).
-- **N = 5 scale runs** are one line away but add wall time; default stays 3 (§7) until a
-  scenario demonstrably needs 5.
+- **N = 5 scale runs** — landed with hardening P6 (`ProcessCluster.ofNodeCount`, S0F
+  opt-in via `-Dstress.n=5`, skipped by default); the default stays 3 (§7) and S0F is the
+  named scenario that needed 5.
