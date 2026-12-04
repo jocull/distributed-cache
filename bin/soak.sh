@@ -4,7 +4,7 @@
 #
 # The in-suite tests are capped by @Timeout (~300 s) by design; long runs go through
 # ClientMain bench (no timeout, the human path). This script is the missing soak:
-#   1. N nodes (default 3, -Xmx1g each) on PORT_BASE (default 9501),
+#   1. N nodes (default 3, -Xmx$XMX each, XMX default 512m) on PORT_BASE (default 9501),
 #      logs under out/soak-<timestamp>/node-<port>.log (+ node-<port>.gc.log)
 #   2. readiness: the first put resolves within 30 s
 #   3. ClientMain bench --duration $DUR --rate 200 --mix 6:2:1:1 --seed 42
@@ -35,6 +35,12 @@ KEYSPACE="${KEYSPACE:-4096}"
 RATE=200
 THREADS=4
 SEED=42
+# Per-node max heap. 2026-12-03 soak: the 4096-key working set peaks at ~123 MB with
+# 0 humongous allocations and 0 Full GC, so a tight heap is a *real* memory bound --
+# a leak (the RC8 "log grows unbounded" class) can't hide behind spare heap and
+# surfaces as GC pressure / OOM on the small keyset. 512m ~ 4x the observed working
+# set. Dial lower (XMX=256m) for a stricter tripwire, higher for headroom.
+XMX="${XMX:-512m}"
 
 command -v java >/dev/null 2>&1 || { echo "FAIL: java not found" >&2; exit 1; }
 [ "$N" -ge 2 ] || { echo "FAIL: N must be >= 2 (raft quorum), was $N" >&2; exit 1; }
@@ -95,7 +101,7 @@ fi
 CP="target/classes:$DEPS"
 
 # ---------------------------------------------------------------------------
-# Nodes: N NodeMains, -Xmx1g each, one log + pidfile per node
+# Nodes: N NodeMains, -Xmx$XMX each (default 512m), one log + pidfile per node
 # ---------------------------------------------------------------------------
 declare -a NODE_PIDS=()
 
@@ -123,7 +129,7 @@ start_node() {
   # -Xlog:gc: per-node GC log (node-<port>.gc.log) — 2026-12-03 174947 soak left a
   # 581 ms raft-thread stall on the leader with no way to attribute it (GC vs CPU);
   # the next run's gc.log will settle it.
-  java -Xmx1g \
+  java -Xmx"$XMX" \
     -Xlog:gc:file="$DIR/node-$port.gc.log":time,level,tags:filecount=1,filesize=10m \
     -cp "$CP" com.github.jocull.raftcache.NodeMain \
     --port "$port" --peers "$peers" --id "node-$port" \
