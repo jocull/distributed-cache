@@ -43,6 +43,10 @@ import java.util.concurrent.TimeUnit;
  *       same-key writes (the leader dispatches ACKs asynchronously, so ACK order is not commit
  *       order) and is retired; these bars catch every true violation it did and drop the
  *       false failures.</li>
+ *   <li><b>committed-value safety</b> — an ACKed write must not disappear or regress to a
+ *       pre-commit state. The driver fires this only in the single-key/single-writer context
+ *       ({@code STRESS-CHAOS.md} §4.5), so it is 0 in every multi-writer scenario (vacuously
+ *       green) and is the hard bar in the chaos scenario.</li>
  * </ol>
  *
  * <p>On any bar failure — whether inside {@link #verify} or reported from a scenario via
@@ -178,12 +182,24 @@ public final class StressVerifier {
             }
         }
 
+        // Bar 4 — committed-value safety: an ACKed write must not disappear or regress to a
+        // pre-commit state. The driver fires this only in the single-key/single-writer context
+        // (STRESS-CHAOS.md §4.5), so the ledger count is 0 in every multi-writer scenario and
+        // the bar is vacuously green there; in the chaos scenario it is the hard bar the test
+        // exists to pin. Distinct from rawViolations — a committed value is a real value this
+        // run wrote (or absence), not an impossible one.
+        if (ledger.committedValueLoss() > 0) {
+            failures.add("committed-value safety: " + ledger.committedValueLoss()
+                    + " ACKed write(s) disappeared or regressed to a pre-commit state (see the "
+                    + "committed-value-loss samples below)");
+        }
+
         if (failures.isEmpty()) {
             LOGGER.info("{} VERIFIED — {} keys sound on all {} live nodes (convergence, no impossible value, "
-                            + "direction); {} resolved writes, {} retries, {} abandoned, {} impossible values; "
-                            + "leader committed index {}",
+                            + "direction, committed-value safety); {} resolved writes, {} retries, {} abandoned, "
+                            + "{} impossible values, {} committed-value losses; leader committed index {}",
                     scenario, keys, live.size(), ledger.resolvedWrites(), ledger.retries(),
-                    ledger.abandoned(), ledger.rawViolations(), committedIndex);
+                    ledger.abandoned(), ledger.rawViolations(), ledger.committedValueLoss(), committedIndex);
             return;
         }
 
@@ -202,7 +218,8 @@ public final class StressVerifier {
     public void fail(String scenario, DriverOptions options, WorkloadDriver.RunReport report,
                      DurabilityLedger ledger, List<String> failures) {
         failWithDump(scenario, dump(scenario, options, report, ledger, failures), failures,
-                "abandoned=" + ledger.abandoned() + ", rawViolations=" + ledger.rawViolations());
+                "abandoned=" + ledger.abandoned() + ", rawViolations=" + ledger.rawViolations()
+                        + ", committedValueLoss=" + ledger.committedValueLoss());
     }
 
     /**
@@ -254,11 +271,16 @@ public final class StressVerifier {
                 .append(" retries=").append(ledger.retries())
                 .append(" abandoned=").append(ledger.abandoned())
                 .append(" rawViolations=").append(ledger.rawViolations())
+                .append(" committedValueLoss=").append(ledger.committedValueLoss())
                 .append(" distinctKeys=").append(ledger.distinctKeys())
                 .append('\n');
         if (!ledger.violationSamples().isEmpty()) {
             sb.append("impossible-value samples (bounded):\n");
             ledger.violationSamples().forEach(s -> sb.append("  ").append(s).append('\n'));
+        }
+        if (!ledger.committedValueLossSamples().isEmpty()) {
+            sb.append("committed-value-loss samples (bounded):\n");
+            ledger.committedValueLossSamples().forEach(s -> sb.append("  ").append(s).append('\n'));
         }
         if (!ledger.abandonedSamples().isEmpty()) {
             sb.append("abandoned-write samples (bounded):\n");

@@ -305,19 +305,21 @@ echo "report: ${report_line:-<no BenchReport line in $DIR/bench.out>}"
 
 ABANDONED="$(sed -n 's/.*abandoned=\([0-9][0-9]*\).*/\1/p' <<<"$report_line" | head -n 1)"
 RAWV="$(sed -n 's/.*rawViolations=\([0-9][0-9]*\).*/\1/p' <<<"$report_line" | head -n 1)"
+CLOSS="$(sed -n 's/.*committedValueLoss=\([0-9][0-9]*\).*/\1/p' <<<"$report_line" | head -n 1)"
 
 failures=()
 [ "$READY_RC" -eq 0 ] || failures+=("readiness put rc=$READY_RC")
 [ "$BENCH_RC" -eq 0 ] || failures+=("bench rc=$BENCH_RC")
-if [ -z "${ABANDONED:-}" ] || [ -z "${RAWV:-}" ]; then
-  failures+=("no parseable BenchReport (abandoned/rawViolations)" )
+if [ -z "${ABANDONED:-}" ] || [ -z "${RAWV:-}" ] || [ -z "${CLOSS:-}" ]; then
+  failures+=("no parseable BenchReport (abandoned/rawViolations/committedValueLoss)")
 else
   [ "$ABANDONED" -eq 0 ] || failures+=("abandoned=$ABANDONED (bar: 0)")
   [ "$RAWV" -eq 0 ] || failures+=("rawViolations=$RAWV (bar: 0)")
+  [ "$CLOSS" -eq 0 ] || failures+=("committedValueLoss=$CLOSS (bar: 0)")
 fi
 
 if [ ${#failures[@]} -eq 0 ]; then
-  echo "SOAK PASS (t=$(now)s): readiness ok, bench rc=0, abandoned=0 rawViolations=0"
+  echo "SOAK PASS (t=$(now)s): readiness ok, bench rc=0, abandoned=0 rawViolations=0 committedValueLoss=0"
   echo "logs: $DIR/  (samples.txt, chaos.log if CHAOS=1, node-<port>.log, bench.out/err)"
   exit 0
 fi

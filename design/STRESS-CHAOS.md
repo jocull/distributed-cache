@@ -284,6 +284,27 @@ committed value was issued before its call went out, so the issue frontier is so
 while an ACK-time record races the ACK delivery itself and would flag fully legal
 committed values.
 
+**Committed-value safety (hardening P7, in `WorkloadDriver`):** the per-write bar —
+an ACKed write never disappears or regresses to a pre-commit state. After each ACKed
+`put`/`delete`, the driver read-backs the key from the serving leader: for an ACKed PUT
+with no resolved DELETE, absence — or a decodable seq below the ACKed seq — is a
+committed-value loss; for an ACKed DELETE, a present value is a regression of the
+deletion. It is a *separate* counter from the impossible-value bar and is never folded
+into it: a committed value is a real value this run wrote (or absence), not an
+impossible one — so an undecodable readback, or one whose seq exceeds the max-ACKed
+seq, is still a `rawViolation`, and a *failed* readback (a `RuntimeException`, e.g.
+racing the kill) is not a loss either: the read may have failed for availability
+reasons, so it is warned, not counted. The bar is sound only in the single-key/
+single-writer context, where ACK order is commit order (§4.5): in the multi-writer
+workload the leader dispatches ACKs asynchronously and concurrent writers legitimately
+overwrite each other (the LWW lag *is* the read model), so the driver fires the bar only
+when `keySpace==1 && threads==1` (`committedValueBarEnabled`) — vacuously green in every
+other profile, which is what keeps the soak's `committedValueLoss` counter at zero by
+construction. The counter is fanned out to the ledger (with bounded samples in the
+failure dump) and gated by the verifier (bar 4) and `bin/soak.sh` (a hard verdict bar).
+Its guard is the mutation proof in `CommittedValueLossChaosTest` — an injected
+committed-value loss must make the bar fire.
+
 End-of-scenario (after quiesce, on the live leader, then cross-node):
 
 3. **Durability + correctness — the sound per-key invariant** (entire key space, no
@@ -304,8 +325,9 @@ End-of-scenario (after quiesce, on the live leader, then cross-node):
 
 **Failure forensics:** on any assertion failure, the harness emits a structured dump
 (WARN log + `target/chaos-dump-<scenario>.txt`): per-node term/index/role tail, the
-violating key's full ledger tail, op histogram by outcome, and the node-view diff where
-applicable. A flake that cannot be read in 30 seconds is not a flake, it's a harness bug.
+violating key's full ledger tail, op histogram by outcome, the impossible-value and
+committed-value-loss samples (bounded), and the node-view diff where applicable. A flake
+that cannot be read in 30 seconds is not a flake, it's a harness bug.
 
 ## 6. Scenarios
 
@@ -318,6 +340,7 @@ winner at scenario start. Pass = all applicable §5 assertions + SLO within budg
 | **S0B** ✅ hardening P5 (2026-12-03, `0a480a2`) | the S0 profile with the driver's burst tail: final 20% of the run at 2× rate (`burstPercent=20`), in-JVM and OOP | none | S0's bars under the elevated peak load — `abandoned=0 rawViolations=0`, p99 reported (MET, soft); the driver's burst shaping finally exercised in the suite |
 | **S0F** ✅ hardening P6 (2026-12-03, `788fbd8`) | 5 nodes, the S0 profile | none | S0's bars at N = 5 (quorum 3); opt-in — `-Dstress.n=5`, skipped in the default run to keep the gate flat (32.7 s targeted) |
 | **S1** | steady | **kill the leader** mid-steady (B4, generalized) | new leader within budget; in-flight ops either ACK (correct value) or fail loudly — no silent loss; reads succeed immediately after; durability fold survives |
+| **CVL** ✅ hardening P7 (2026-12-04) | bar-enabled profile: `keySpace=1, threads=1`, S0 shape (30 s, 300 ops/s, mix 6:2:1:1) | **hard-stop the leader** mid-steady (0.60·D) | the §5 committed-value-safety bar under a real leader loss: zero lost committed values (ACKed PUTs still present, no regression below the max-ACKed seq) over the two survivors, with S1's other bars; new leader ≤ 5 s (measured mid-run on the chaos thread); plus the deterministic mutation proof — inject a committed-value loss and the bar must fire (`CommittedValueLossChaosTest`) |
 | **S2** | ramp → **burst** | **kill a non-leader during the burst** | cluster keeps ACKing through the burst; after `restart(K)` + quiesce: convergence 100%, at-most-one-leader-per-term |
 | **S3** | steady | **seal a non-leader** `interrupt(K)` for a hold window, then `restore(K)` | quorum intact ⇒ commit continues (ACK rate ~steady); sealed node falls behind; on restore it catches up (convergence) — the Pre-Vote era property, over real sockets |
 | **S4** | steady | **seal the leader** | old leader loses quorum, its verbs fail or redirect and **never ACK a minority write**; new leader commits throughout; on `restore`: old leader steps down, cluster converges, **no torn value on any key** — this is the split-brain headline |
@@ -356,7 +379,7 @@ winner at scenario start. Pass = all applicable §5 assertions + SLO within budg
 | New leader elected after kill (S1/S2) | ≤ 5 s | election-timeout scale; B4 already passes a 2 s *request* budget, so headroom is large |
 | Cluster live again after restore (S3/S5) | ≤ 10 s | includes catch-up to convergence |
 | Quorum-lost window: spurious ACKs (S5) | 0 (beyond in-flight grace) | hard |
-| Correctness (durability / no-impossible-value / convergence / one-leader-per-term) | 0 violations, **every** scenario | hard, never ratcheted |
+| Correctness (durability / no-impossible-value / committed-value-safety / convergence / one-leader-per-term) | 0 violations, **every** scenario | hard, never ratcheted; committed-value-safety applies to the bar-enabled profiles (single-key/single-writer — §5) and is a hard verdict bar in `bin/soak.sh` |
 | Total harness wall (S0–S6 at defaults) | ≤ 3–4 min | soft; budget for `mvn -o -B test` hygiene |
 
 ## 9. Staged plan (each stage lands green: `mvn -o -B test`)
@@ -369,6 +392,7 @@ winner at scenario start. Pass = all applicable §5 assertions + SLO within budg
 | 4 ✅ LANDED | **S6** churn soak (`-Dstress.repeat`), SLO report printout, final suite hygiene | S6 green at R = 3 (R = 1 allowed under runner pressure); total harness ≤ 3–4 min; full suite green |
 | 5 | *(deferred, 2026-11-29)* S7 slow-leader over sockets (needs the deferred main-scope knob) | S7 green; existing flaky tests unchanged |
 | H1 ✅ LANDED 2026-12-02 | unclean death of 1 of 3 + rejoin from the live quorum, over the OS-process boundary (landed with the OOP matrix, stage A+B `3fa86dc`) | re-replication (log/snapshot) rebuilds the victim; fold survives. D-track has landed → `OutProcessH1Test` over real `NodeMain` processes (42.6 s in the 2026-12-02 gate); **not** the durable store |
+| P7 ✅ LANDED 2026-12-04 (hardening) | the §5 committed-value-safety bar in the driver + `CommittedValueLossChaosTest` (chaos-green under a leader kill, at the bar-enabled profile) | `committedValueLoss=0` ∧ `abandoned=0 rawViolations=0` over the two survivors, new leader ≤ 5 s; the injected-mutation test makes the bar fire (the counter is not a no-op); full suite green |
 | H2 | *(horizon)* total-loss recovery (all nodes dead → restart) | disk durability — blocked on Follow-up #2 |
 
 **✅ Out-of-process matrix (NodeMain ×3 + `ClientMain bench` under the same chaos scripts)
@@ -384,7 +408,10 @@ read-your-write under bounded convergence (`OutProcessCrossClientRYWTest`, P1 `5
 the leader-kill read-overlap bar (`OutProcessLeaderKillReadTest`, P4 `e5081d4`), burst S0
 (`OutProcessBurstS0Test`, P5 `0a480a2`), and 5-node S0 (`OutProcessS0FiveTest`, P6
 `788fbd8` — skipped by default; run with `-Dstress.n=5`). Final gate: 558 tests /
-0 failures / 2 skips.
+0 failures / 2 skips. Then (2026-12-04): the §5 committed-value-safety bar with
+`CommittedValueLossChaosTest` (P7 — in-JVM, chaos-green under a leader kill plus a
+deterministic mutation proof), and the `OutProcessLeaderKillReadTest` overlap witness
+re-anchored to progress (see the P4 follow-up in `HARDENING-PLAN.md`).
 
 ## 10. Risks / open questions
 

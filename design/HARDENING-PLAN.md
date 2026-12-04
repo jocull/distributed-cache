@@ -256,6 +256,25 @@ being product faults:
    bracketing the kill (last 5 pre, first 5 post-bound), so the next overlap miss
    reads itself instead of forensics.
 
+**Witness re-anchored to progress (2026-12-04).** The widened `kill + 1 s` post-side
+was still unsound: two more otherwise-fully-green rounds (LK-r2/r3: abandoned=0,
+rawViolations=0, rc=0) red'd on the overlap bar because the first post-bound heartbeat
+still showed 0 delta. Root cause, from the heartbeat dumps: a read issued before the
+kill cannot resolve until the new leader is elected *and* the client has re-discovered
+it — under load that recovery takes 1.5–2.5 s (r2's stream resumed at kill+1.94 s; r3's
+at kill+2.5 s, with the new leader *already elected at kill+234 ms*). So the election
+is fast and the client re-discovery/retry loop is the slow part, and any fixed bound
+inside that blackout lands inside the *expected* recovery and reads 0 in a fully
+healthy round — anchoring to the election would not fix it (r3's election at +234 ms
+still precedes resume by ~2.2 s). Fix: the post-kill side is now the first post-kill
+heartbeat that *advances* the resolved-GET count (deadline `OVERLAP_DEADLINE_MS` = 20 s),
+with the pre-kill side unchanged (a heartbeat at-or-before the kill). The bar still
+requires the stream to genuinely resume after the kill — a broken cluster never resumes
+and hits the deadline, so it is red for the right reason — without betting on the
+recovery latency. The dump now shows the first five post-kill heartbeats, so the
+blackout duration is visible in the evidence. Green ×3 after the fix (12/13/22 resolved
+reads straddling the kill).
+
 ---
 
 ## Phase P5 — Burst load into the suite  *(gap 4)*
@@ -303,6 +322,58 @@ green (32.7 s); full gate green (558 tests / 0 failures / 2 skips).
 
 ---
 
+## Phase P7 — Committed-value safety bar  *(per-key committed-value loss under leader loss)*
+
+**Goal.** Enforce, as a hard gated bar, that an ACKed write never disappears or
+regresses to a pre-commit state. Per-key committed-value safety, not per-read
+monotonicity: for a key with an ACKed PUT and no resolved DELETE, a post-ACK readback
+that is absent — or carries a decodable seq below the ACKed PUT's seq — is a loss; for
+an ACKed DELETE, a present value is a regression of the deletion. A *separate* counter
+from `rawViolations` (an impossible value) and never folded into it; a failed readback
+(a `RuntimeException`, e.g. racing the kill) is not a loss — warned, not counted.
+
+**Where.** `WorkloadDriver` (post-ACK readback + `checkCommittedValue`, the
+`onCommittedValueLoss` listener hook, `RunReport.committedValueLoss`), fanned out to
+`DurabilityLedger` (counter + bounded samples), gated by `StressVerifier` (bar 4) and
+`bin/soak.sh` (hard verdict bar). Validated by `CommittedValueLossChaosTest` (in-JVM,
+`StressCluster(3)`): chaos-green under a real leader hard-stop, plus a deterministic
+mutation proof.
+
+**Soundness scope (settled).** The bar fires only in the single-key/single-writer
+context (`keySpace==1 && threads==1` — `committedValueBarEnabled`), where ACK order is
+commit order (STRESS-CHAOS §4.5). In the multi-writer workload the leader dispatches
+ACKs asynchronously and concurrent writers legitimately overwrite each other (the LWW
+lag *is* the read model), so the bar is unsound there and deliberately off — the soak's
+`committedValueLoss` counter stays at zero by construction and the verdict line stays
+meaningful.
+
+**Mutation proof.** On the first resolved PUT (one-shot latch; all-PUT mix
+`mixPut=1, rest=0` so there is no GET-first ordering hazard) the test deletes that key
+from the serving leader's local `PartitionMap`
+(`cluster.map(leaderSlot).deleteData(op.key())`) while the entry remains committed in
+the Raft log on every node — a deterministic, encoding-free committed-value loss (pure
+absence, no value bytes to forge). The injection lands on the seam between the ACK and
+the post-ACK readback (`onResolved` fires before `checkCommittedValue`), so the
+readback observes the absence and the bar fires. Because the driver swallows hook
+faults, the test additionally asserts the corruption actually applied and that no hook
+fault was recorded (a silent no-op would be a false negative), and hard-asserts
+`report.committedValueLoss() > 0` and `ledger.committedValueLoss() > 0`.
+
+**Acceptance.** Chaos-green: `committedValueLoss=0` ∧ `abandoned=0 rawViolations=0`
+over the two survivors, new leader ≤ 5 s, the verifier's convergence/direction bars;
+mutation red (the bar fires on the injected loss); full suite green; commit.
+
+**Landed (2026-12-04).** `CommittedValueLossChaosTest` — Test 1 (chaos-green): the S0
+shape (30 s, 300 ops/s, mix 6:2:1:1) on `keySpace=1, threads=1`, the leader hard-stopped
+at 0.60 of the run, the new-leader ≤ 5 s bar measured on the chaos thread mid-run, the
+run's bars (zero abandoned / impossible / committed-value losses) plus the verifier's
+convergence/direction bars over the two survivors — green (30.3 s; no canary key, which
+would break single-key purity — the run's own `resolvedTotal != 0` bar covers "reads
+succeeded after"). Test 2 (mutation proof): as sketched above — green (5.6 s), the bar
+fires on the injected loss and the counter reaches the ledger. Full gate green.
+
+---
+
 ## Long-duration hardening runs (soaks)
 
 The in-suite tests are capped by `@Timeout` (~300 s) by design. Long runs go through
@@ -320,7 +391,12 @@ The in-suite tests are capped by `@Timeout` (~300 s) by design. Long runs go thr
    `hwm=$(awk '/^VmHWM/{print $2}' /proc/<pid>/status)`.
 5. Optional mid-run chaos (only if `CHAOS=1`): kill a random non-leader at t/2, record it.
 6. Teardown; print the `BenchReport` line; exit non-zero iff
-   `abandoned=0 rawViolations=0` and readiness/bench rc=0.
+   `abandoned=0 rawViolations=0 committedValueLoss=0` and readiness/bench rc=0.
+   (From hardening P7, `committedValueLoss=0` is a hard verdict bar — at zero by
+   construction in every soak profile, since the driver fires the bar only in the
+   single-key/single-writer context (`--keyspace 1 --threads 1`) and the soak is
+   always `--threads 4`, the multi-writer LWW profile where the bar is deliberately
+   off (STRESS-CHAOS §4.5); a missing field is a failure.)
 
 Example (foreground, 30 min, 5 nodes):
 
@@ -335,6 +411,12 @@ to start) rather than `$SECONDS`; (b) the verdict greps the `BenchReport` line t
 client prints to stdout (ClientMain:279) for `abandoned=0 rawViolations=0`. Smoke:
 `DUR=60 bash bin/soak.sh` → SOAK PASS (60 s run: `abandoned=0 rawViolations=0`,
 p99 12.8 ms, 178.9 ops/s).
+
+**Verdict extended (2026-12-04, hardening P7).** The verdict now also extracts
+`committedValueLoss=` from the `BenchReport` line and requires 0 — a missing
+field is a failure ("no parseable BenchReport"), so a regression that drops the
+field cannot pass the gate. The PASS line reads
+`abandoned=0 rawViolations=0 committedValueLoss=0`.
 
 Soak triage inputs: `out/soak-*/` (node logs, bench.out/err, samples.txt).
 

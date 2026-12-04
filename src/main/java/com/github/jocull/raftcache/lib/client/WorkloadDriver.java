@@ -201,6 +201,33 @@ public final class WorkloadDriver {
             log.warn("WorkloadDriver: impossible value observed for key {} ({} bytes)",
                     key, observed.length);
         }
+
+        /**
+         * A committed write for this key has <em>disappeared</em> or regressed to a
+         * pre-commit state — the §5 "committed-value safety" bar. Distinct from
+         * {@link #onRawViolation} (an impossible value): here the observed state is a real
+         * value this run wrote, or absence, just not the one that was last committed.
+         * <ul>
+         *   <li><b>PUT:</b> fired when the readback after an ACKed PUT is absent, or carries
+         *       a decodable seq below the ACKed PUT's seq ({@code expectedSeq}) — the
+         *       committed value vanished or rolled back to an earlier one.</li>
+         *   <li><b>DELETE:</b> fired when the readback after an ACKed DELETE returns a present
+         *       value ({@code observedSeq}) — the committed deletion regressed.
+         *       {@code expectedSeq} is the ACKed DELETE's seq (the committed state is
+         *       absence).</li>
+         * </ul>
+         * {@code observedSeq} is the readback's decoded seq, or {@code null} when the readback
+         * returned nothing (PUT) or a value that could not be decoded (DELETE). Fired <em>only</em>
+         * in the single-key/single-writer context, where ACK order is commit order so the bar is
+         * sound; in the multi-writer workload it is deliberately not fired (accepted LWW-lag
+         * trade, {@code STRESS-CHAOS.md} §4.5), which is what keeps the driver's
+         * committed-value-loss counter at zero there and the soak verdict meaningful. Never
+         * folded into {@code rawViolations} — a separate counter, per the bar's semantics.
+         */
+        default void onCommittedValueLoss(String key, Long observedSeq, long expectedSeq) {
+            log.warn("WorkloadDriver: committed-value loss for key {} (observed seq {}, committed seq {})",
+                    key, observedSeq, expectedSeq);
+        }
     }
 
     /**
@@ -217,13 +244,14 @@ public final class WorkloadDriver {
         private final long resolvedExpire;
         private final long writesAbandoned;
         private final long rawViolations;
+        private final long committedValueLoss;
         private final double p50AckMs;
         private final double p99AckMs;
         private final double aggOpsPerSec;
 
         RunReport(DriverOptions options, long elapsedNanos,
                   long resolvedPut, long resolvedGet, long resolvedDelete, long resolvedExpire,
-                  long writesAbandoned, long rawViolations,
+                  long writesAbandoned, long rawViolations, long committedValueLoss,
                   double p50AckMs, double p99AckMs, double aggOpsPerSec) {
             this.options = options;
             this.elapsedNanos = elapsedNanos;
@@ -233,6 +261,7 @@ public final class WorkloadDriver {
             this.resolvedExpire = resolvedExpire;
             this.writesAbandoned = writesAbandoned;
             this.rawViolations = rawViolations;
+            this.committedValueLoss = committedValueLoss;
             this.p50AckMs = p50AckMs;
             this.p99AckMs = p99AckMs;
             this.aggOpsPerSec = aggOpsPerSec;
@@ -282,6 +311,16 @@ public final class WorkloadDriver {
             return rawViolations;
         }
 
+        /**
+         * "Committed-value safety" losses: an ACKed PUT that the readback no longer reflects
+         * (absent or regressed to an earlier seq) or an ACKed DELETE that the readback shows
+         * present. Single-key/single-writer only — 0 in the multi-writer workload by design
+         * (the bar is deliberately not fired there, STRESS-CHAOS.md §4.5). Must be 0 to PASS.
+         */
+        public long committedValueLoss() {
+            return committedValueLoss;
+        }
+
         public double p50AckMs() {
             return p50AckMs;
         }
@@ -313,6 +352,7 @@ public final class WorkloadDriver {
                     + " delete:" + resolvedDelete + " expire:" + resolvedExpire
                     + ", abandoned=" + writesAbandoned
                     + ", rawViolations=" + rawViolations
+                    + ", committedValueLoss=" + committedValueLoss
                     + ", p50=" + String.format("%.1f ms", p50AckMs)
                     + ", p99=" + String.format("%.1f ms", p99AckMs)
                     + ", agg=" + String.format("%.1f ops/s", aggOpsPerSec)
@@ -416,6 +456,7 @@ public final class WorkloadDriver {
         final long e = sum(slots, r -> r.resolvedExpire);
         final long abandoned = sum(slots, r -> r.abandoned);
         final long violations = sum(slots, r -> r.rawViolations);
+        final long committedLoss = sum(slots, r -> r.committedValueLoss);
 
         final List<Long> ackNanos = new ArrayList<>();
         for (WriterResult slot : slots) {
@@ -428,7 +469,7 @@ public final class WorkloadDriver {
         final double agg = seconds > 0 ? (p + g + d + e) / seconds : 0.0;
 
         final RunReport report = new RunReport(options, elapsedNanos, p, g, d, e,
-                abandoned, violations, p50, p99, agg);
+                abandoned, violations, committedLoss, p50, p99, agg);
         log.info("WorkloadDriver: {}", report);
         return report;
     }
@@ -547,6 +588,7 @@ public final class WorkloadDriver {
                 slot.resolvedPut++;
                 fireResolved(Verb.PUT, key, seq, value);
                 rawReadback(client, key, slot);
+                checkCommittedValue(client, key, Verb.PUT, seq, slot);
                 return;
             } catch (RuntimeException failure) {
                 last = unwrap(failure);
@@ -574,6 +616,7 @@ public final class WorkloadDriver {
                 slot.resolvedDelete++;
                 fireResolved(Verb.DELETE, key, seq, null);
                 rawReadback(client, key, slot);
+                checkCommittedValue(client, key, Verb.DELETE, seq, slot);
                 return;
             } catch (RuntimeException failure) {
                 last = unwrap(failure);
@@ -659,6 +702,73 @@ public final class WorkloadDriver {
             // on a healthy cluster, so flag it.
             slot.rawViolations++;
             fireViolation(key, observed);
+        }
+    }
+
+    /**
+     * The §5 "committed-value safety" bar is only sound in the single-key/single-writer
+     * context: there one thread writes one key in sequence, so ACK order is commit order and
+     * an ACKed write is the key's last committed state — making "the readback must reflect
+     * the last ACKed write" a valid bar. In the multi-writer workload (STRESS-CHAOS.md §4.5)
+     * the leader dispatches ACKs asynchronously and concurrent writers legitimately
+     * overwrite each other, so the bar is deliberately NOT fired there — which keeps the
+     * driver's committed-value-loss counter at zero in the soak and its verdict meaningful.
+     */
+    private boolean committedValueBarEnabled() {
+        return options.keySpace() == 1 && options.threads() == 1;
+    }
+
+    /**
+     * The §5 "committed-value safety" bar, checked at the readback site after an ACKed
+     * PUT/DELETE and fired only when {@link #committedValueBarEnabled()}:
+     * <ul>
+     *   <li><b>PUT:</b> the committed state is the ACKed PUT's value (seq {@code ackedSeq});
+     *       a readback that is absent, or carries a decodable seq below {@code ackedSeq},
+     *       means the committed value disappeared or regressed to an earlier one.</li>
+     *   <li><b>DELETE:</b> the committed state is absence; a readback that returns a present
+     *       value means the committed deletion regressed.</li>
+     * </ul>
+     * A readback that fails outright (leader killed, no answer) is not a loss — the same
+     * policy as {@link #rawReadback}: a failed read is not counted. An <em>undecodable</em>
+     * value is an "impossible value" and is reported through {@link #checkValue}
+     * ({@code rawViolations}), never folded into this counter. A decodable seq above
+     * {@code ackedSeq} is likewise an impossible value ({@link #checkValue}), not a loss.
+     */
+    private void checkCommittedValue(RemoteCacheClient client, String key, Verb verb, long ackedSeq, WriterResult slot) {
+        if (!committedValueBarEnabled()) {
+            return; // multi-writer workload: the bar is deliberately not fired (§4.5)
+        }
+        final KeyDataOutput view;
+        try {
+            view = client.get(key).join().orElse(null);
+        } catch (RuntimeException failure) {
+            log.warn("WorkloadDriver: committed-value readback of {} failed: {}", key, rootMessage(failure));
+            return;
+        }
+        final byte[] observed = view == null || view.getData() == null ? null : view.getData().get(VALUE_FIELD);
+        if (verb == Verb.PUT) {
+            if (observed == null) {
+                // The committed PUT is gone.
+                slot.committedValueLoss++;
+                fireCommittedValueLoss(key, null, ackedSeq);
+            } else {
+                final Long observedSeq = decodeSeq(key, observed);
+                if (observedSeq != null && observedSeq < ackedSeq) {
+                    // Regressed to an earlier committed value.
+                    slot.committedValueLoss++;
+                    fireCommittedValueLoss(key, observedSeq, ackedSeq);
+                }
+                // == ackedSeq → read-your-own-write holds (fine);
+                // > ackedSeq or undecodable → impossible value → rawViolations (checkValue).
+            }
+        } else { // DELETE: the committed state is absence
+            if (observed != null) {
+                // The committed deletion regressed — a value is present again.
+                final Long observedSeq = decodeSeq(key, observed);
+                slot.committedValueLoss++;
+                fireCommittedValueLoss(key, observedSeq, ackedSeq);
+            }
+            // absent → the committed deletion holds (fine).
         }
     }
 
@@ -850,6 +960,15 @@ public final class WorkloadDriver {
         }
     }
 
+    /** Listener fan-out for a committed-value-safety loss; a hook fault must never crash the run. */
+    private void fireCommittedValueLoss(String key, Long observedSeq, long expectedSeq) {
+        try {
+            listener.onCommittedValueLoss(key, observedSeq, expectedSeq);
+        } catch (RuntimeException hookFault) {
+            log.warn("WorkloadDriver: onCommittedValueLoss hook fault (key {}): {}", key, rootMessage(hookFault));
+        }
+    }
+
     private void recordAck(WriterResult slot, long nanos) {
         slot.ackLatencyNanos.add(nanos);
     }
@@ -883,6 +1002,7 @@ public final class WorkloadDriver {
         long writesAttempted;
         long abandoned;
         long rawViolations;
+        long committedValueLoss;
         final List<Long> ackLatencyNanos = new ArrayList<>();
     }
 }

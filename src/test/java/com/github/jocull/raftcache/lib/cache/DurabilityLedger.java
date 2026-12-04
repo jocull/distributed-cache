@@ -56,12 +56,14 @@ public final class DurabilityLedger implements WorkloadDriver.Listener {
     private final Map<String, List<Op>> perKey = new ConcurrentHashMap<>();
     private final List<String> violationSamples = Collections.synchronizedList(new ArrayList<>());
     private final List<String> abandonedSamples = Collections.synchronizedList(new ArrayList<>());
+    private final List<String> committedValueLossSamples = Collections.synchronizedList(new ArrayList<>());
     /** Keys with at least one abandoned op — the soundness gate for the value/direction bars. */
     private final Set<String> abandonedKeys = ConcurrentHashMap.newKeySet();
     private final AtomicLong resolvedWrites = new AtomicLong();
     private final AtomicLong retries = new AtomicLong();
     private final AtomicLong abandoned = new AtomicLong();
     private final AtomicLong rawViolations = new AtomicLong();
+    private final AtomicLong committedValueLoss = new AtomicLong();
 
     // ---------------------------------------------------------------------------
     // WorkloadDriver.Listener
@@ -102,6 +104,17 @@ public final class DurabilityLedger implements WorkloadDriver.Listener {
         }
     }
 
+    @Override
+    public void onCommittedValueLoss(String key, Long observedSeq, long expectedSeq) {
+        if (committedValueLoss.incrementAndGet() <= SAMPLE_CAP) {
+            // The two seqs are the diagnostic: the committed (ACKed) seq the readback should
+            // reflect, and what the readback actually returned (null = the committed value
+            // was absent). Readable in 30 seconds for the failure dump.
+            committedValueLossSamples.add(key + " committedSeq=" + expectedSeq
+                    + " observedSeq=" + observedSeq);
+        }
+    }
+
     // ---------------------------------------------------------------------------
     // Audit surface
     // ---------------------------------------------------------------------------
@@ -130,6 +143,16 @@ public final class DurabilityLedger implements WorkloadDriver.Listener {
         return rawViolations.get();
     }
 
+    /**
+     * "Committed-value safety" losses seen on the post-ACK readbacks (an ACKed PUT the
+     * readback no longer reflects, or an ACKed DELETE the readback shows present): the
+     * verifier demands zero. Fired only in the single-key/single-writer context
+     * (STRESS-CHAOS.md §4.5), so it stays zero in the multi-writer workload.
+     */
+    public long committedValueLoss() {
+        return committedValueLoss.get();
+    }
+
     /** Bounded sample of the violation lines (for the failure dump / log). */
     public List<String> violationSamples() {
         synchronized (violationSamples) {
@@ -141,6 +164,13 @@ public final class DurabilityLedger implements WorkloadDriver.Listener {
     public List<String> abandonedSamples() {
         synchronized (abandonedSamples) {
             return new ArrayList<>(abandonedSamples);
+        }
+    }
+
+    /** Bounded sample of the committed-value-loss lines (for the failure dump / log). */
+    public List<String> committedValueLossSamples() {
+        synchronized (committedValueLossSamples) {
+            return new ArrayList<>(committedValueLossSamples);
         }
     }
 
