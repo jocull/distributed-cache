@@ -1,7 +1,9 @@
 # Soak Baseline Post-Mortem — 2026-12-03
 
 **Status:** all fixes landed on `finish` — RC1–RC7 = `3fc4bf4`, RC8/RC9 + GC logging
-= `7e68be4`. Validating soak **PASSED** (`174947`, §8); 3600 s / 7200 s ramp next.
+= `7e68be4`. Validating soak **PASSED** (`174947`, §8); 3600 s ramp step run
+(`183335`, §8.3 — substantively clean, **GC exonerated**, term3/term4 split-brain
+**proven safe**); 7200 s A/B vs the `095559` baseline next.
 Companion to `HARDENING-PLAN.md` (the soak harness and its
 `abandoned=0 rawViolations=0` bar) and the STRESS-CHAOS triage playbook.
 
@@ -256,13 +258,14 @@ snapshot line in the stall window). Timeline from the node logs:
 5. 17:56:50.165 — 9501 wakes, sees the higher term, steps down and votes for 9502;
    9502 wins 2/3 at 17:56:49.766.
 
-No split brain, no lost writes, every bar held. The stall's cause is unobservable
-without GC logs — GC stop-the-world or CPU/logback contention across the three JVMs
-are the candidates. **Countermeasure (this batch):** `bin/soak.sh` now starts each
-node with `-Xlog:gc:file=node-<port>.gc.log`, so the next stall is attributable — or
-exonerated — by its `gc.log`. If elections persist in the ramp, the lever is the
-deferred election-timeout revisit (pre-append tail ack is the candidate softening);
-one per 15 min is the current rate.
+No split brain, no lost writes, every bar held. **Update (§8.3.1):** the GC countermeasure
+landed for the 3600 s ramp step and **exonerated GC** — `183335`'s `gc.log` shows max
+pause 14.3 ms, zero Full GC, and no pause > 50 ms, so this stall *class* is **not**
+stop-the-world GC (it is a scheduling/IO effect). This particular `174947` stall
+predates the flag and so is not individually GC-cleared, but the class is. If elections
+persist in the ramp, the lever is the deferred election-timeout revisit (pre-append tail
+ack is the candidate softening); the rate is 1 per 15 min (`174947`) / ≈ 4 per hr
+(`183335`, §8.3).
 
 ### 8.2 Snapshot catch-up burst on 9502 (t≈360 s) — documented policy, benign
 
@@ -284,6 +287,68 @@ within 483 ms. Fully explained once the laggard gate is read against the code:
   15 min is inside the documented policy window; a sustained re-trigger burst at
   60 min+ would be a signal — watch the `transferring … bytes of snapshot` count in
   the ramp.
+
+### 8.3 3600 s ramp step (`out/soak-20261203-183335/`) — substantively clean; GC exonerated; split-brain proven safe
+
+2026-12-03 18:33 → ~19:33, `DUR=3600`, CHAOS=1, same parameters. **Not a ceremonial
+PASS** — the driver was SIGTERM'd at the 3600 s boundary before it printed its verdict
+(my shell timeout was set to exactly `DUR`; a soak needs startup + `DUR` + verdict +
+teardown, so the timeout must be ≈ `DUR` + 600 s+). Every *substantive* bar readable
+from the artifacts was met:
+
+| bar | result |
+|---|---|
+| chaos kill | **fired + confirmed + absorbed** — chaos.log: `t=1841s chaos: KILLED non-leader node-9502 (pid 1487108; leader was node-9501) - confirmed dead`; leader 9501 survived and drove the rest of the run |
+| abandoned / rawViolations | **0 / 0 on every progress line for the full 3600 s** (incl. across the kill and both election storms) |
+| spurious elections | **4** in 60 min (term2 9502 @18:44:16; term4 9501 @18:59:25.541; term3 9503 @18:59:25.554; term6 9501 @19:32:09) — ≈ 4/hr, consistent with 1/15 min in `174947`. Term 5 was bumped-but-lost (no leader line). |
+| compactions | 9501: **650**, 9502: **281**, 9503: **92** (= 1023 total) — **966 dropping 512** (RC8 grid held under 60 min); the tail is 16×`dropped 0` (no-op/startup), 33×`dropped 513`, and 7 large one-off drops (4910 / 14863 / 39950 / 43116 / 71850 / 74717 / 88768) = startup/snapshot-install compactions |
+| GC | **exonerated** (§8.3.1) |
+| bench verdict | not printed (SIGTERM at the boundary) — agg/p99 absent from bench.out; the run itself is healthy on every observable bar |
+
+#### 8.3.1 GC is exonerated as the raft-stall cause
+
+`174947`'s 581 ms raft-thread stall (§8.1) could not itself be GC-attributed — that run
+predates the `-Xlog:gc` flag, so it has no `gc.log`. `183335` does, and it is decisive:
+
+| node | Young pauses | Full GC | max pause | pauses > 50 ms |
+|---|---|---|---|---|
+| 9501 | 223 | **0** | 10.7 ms | **0** |
+| 9502 | 149 | **0** | **14.3 ms** | **0** |
+| 9503 | 164 | **0** | 10.6 ms | **0** |
+
+Every pause is a `Pause Young`; there is **no Full GC and no pause > 50 ms anywhere** —
+far below the 150 ms follower election-timeout floor. The raft-thread stalls that preceded
+the spurious elections are therefore **not** stop-the-world GC. Leading remaining
+candidates: CPU contention (three `-Xmx1g` JVMs + bench + sampler sharing one box) or
+logback/disk-IO contention on the large node logs. This sharpens §8.1: the stall is a
+*scheduling/IO* effect, not GC.
+
+#### 8.3.2 The term3/term4 "split-brain" (18:59:25.5) is provably safe — not a bug
+
+At 18:59:25.541–.554 two nodes each logged `Became leader … 2/3 votes` within **13 ms**:
+9501 (term 4, votes 9501+9502) and 9503 (term 3, votes 9503+9501). Investigated line by
+line; **no safety impact**:
+
+- All three nodes shared the **same log tail `term=2, index=186678`** through the whole
+  election — every up-to-date check reads `186678 vs 186678`. There was no divergence to
+  conflict.
+- 9503 (the term-3 "leader") **appended zero entries** as leader (0 `submitting to the
+  commit log`); its log stayed at 186678. A pure zombie leader that never committed.
+- 9503's term-3 **snapshot burst was correctly rejected by both higher-term peers**:
+  9501 → `Ignoring InstallSnapshot from node-9503 (term=3 …) — LEADER does not install
+  snapshots`; 9502 → `install-snapshot … for term 3 below our term 4 - refusing`.
+- **No truncation/regression** on any node; the committed index advanced **monotonically**
+  `186678 → 188060` under term 4.
+
+Root cause: the 150–300 ms randomized follower timeouts overlapping (node-9501 re-fired its
+term-4 pre-vote six times in ~1 s: 24.439 / .643 / .833 / 25.041 / .265 / .429), so two
+adjacent-term candidates both hit 2/3 in the same 13 ms window; plus a stale next-index on
+9503 (it believed 9501 was 143561 behind → the laggard-switch snapshot burst of §8.2).
+This is **textbook-correct Raft**: only the higher-term leader can commit, and a
+lower-term zombie's snapshot is refused. Pure liveness cost (term churn + one wasted
+snapshot attempt), zero client impact — consistent with abandoned=0 / rawViolations=0.
+The lever remains the deferred election-timeout revisit (wider randomized spread), not a
+correctness fix.
 
 ## Fix (this batch)
 
@@ -312,7 +377,8 @@ within 483 ms. Fully explained once the laggard gate is read against the code:
 | Full gate `mvn test` | **GREEN — 562 tests / 0 failures / 2 skips** (18m10s); LK green ×3 inside it |
 | 900 s soak, CHAOS=1 (`162804`) | **Bars met** (abandoned=0 rawViolations=0, p50=0.8/p99=3.8 ms, agg=178.7 ops/s) — **but NOT a valid chaos validation**: kill never fired (RC9) and 3 spurious elections (RC8) — both fixed, and proven fixed in the re-run below |
 | **Re-run 900 s, CHAOS=1 (post RC8/RC9) — `out/soak-20261203-174947/`** | **SOAK PASS (rc=0) — first valid chaos validation (§8)**: exactly one kill, **confirmed dead** in chaos.log (node-9503 @ t=469 s; leader node-9502 survived) and absorbed — abandoned=0 rawViolations=0, p50=0.7/p99=3.0 ms, agg=179.0 ops/s, soft SLO MET; 1 spurious election (vs 3 in `162804` — residual jitter-vs-floor race, §8.1); 259 compactions each dropping 512 (vs 125,415) |
-| Ramp: 3600 s → 7200 s A/B vs the 095559 baseline | in progress (validated chaos soak in hand) |
+| **Ramp step 1: 3600 s, CHAOS=1 (post RC8/RC9) — `out/soak-20261203-183335/`** | **substantively clean, NOT a ceremonial PASS** (driver SIGTERM'd at the 3600 s boundary before printing its verdict — my shell timeout == `DUR`; use ≈ `DUR`+600 s+): chaos **killed + confirmed node-9502 @ t=1841 s, leader 9501 survived + absorbed**; **abandoned=0 rawViolations=0 on every progress line for the full 3600 s**; 4 spurious elections (~4/hr; term3/term4 13 ms split-brain **proven safe** — §8.3.2); compactions 650/281/92 (966 dropping 512); **GC exonerated** (max pause 14.3 ms, 0 Full GC, 0 pauses > 50 ms — §8.3.1) |
+| Ramp: 7200 s A/B vs the 095559 baseline | next (3600 s step done, substantively clean — §8.3) |
 
 Commits (all on `finish`): RC1–RC7 = `3fc4bf4` (11 files, +634/−131); RC8/RC9 + GC
 logging = `7e68be4` (5 files, +118/−7).
@@ -349,8 +415,10 @@ This document: committed as `65c8dc1`.
 ## Deferred (standing decisions)
 
 H2 durable-store recovery; S7 slow-leader knob; roadmap Phases 5/6; election-timeout
-revisit — rate is now 1 spurious election per 15 min (`174947`, §8.1); revisit only if
-the ramp reproduces it, with `gc.log` now available to attribute the stall (candidate
-softening: pre-append tail ack); Leader null-snapshot-supplier below-start-point edge
-case. (The "source of the 40024–40126 snapshot boundaries" question is resolved by
-§8.2 — no longer deferred.)
+revisit — **now the primary lever** for the residual spurious elections (GC is
+exonerated, §8.3.1, so the stall is a scheduling/IO effect, not stop-the-world GC):
+rate is 1 per 15 min (`174947`, §8.1) / ≈ 4 per hr (`183335`, §8.3); revisit only if
+the 7200 s A/B reproduces it (candidate softening: wider randomized spread;
+pre-append tail ack). Leader null-snapshot-supplier below-start-point edge case.
+(The "source of the 40024–40126 snapshot boundaries" question is resolved by §8.2 —
+no longer deferred.)
