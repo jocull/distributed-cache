@@ -378,10 +378,11 @@ correctness fix.
 | 900 s soak, CHAOS=1 (`162804`) | **Bars met** (abandoned=0 rawViolations=0, p50=0.8/p99=3.8 ms, agg=178.7 ops/s) — **but NOT a valid chaos validation**: kill never fired (RC9) and 3 spurious elections (RC8) — both fixed, and proven fixed in the re-run below |
 | **Re-run 900 s, CHAOS=1 (post RC8/RC9) — `out/soak-20261203-174947/`** | **SOAK PASS (rc=0) — first valid chaos validation (§8)**: exactly one kill, **confirmed dead** in chaos.log (node-9503 @ t=469 s; leader node-9502 survived) and absorbed — abandoned=0 rawViolations=0, p50=0.7/p99=3.0 ms, agg=179.0 ops/s, soft SLO MET; 1 spurious election (vs 3 in `162804` — residual jitter-vs-floor race, §8.1); 259 compactions each dropping 512 (vs 125,415) |
 | **Ramp step 1: 3600 s, CHAOS=1 (post RC8/RC9) — `out/soak-20261203-183335/`** | **substantively clean, NOT a ceremonial PASS** (driver SIGTERM'd at the 3600 s boundary before printing its verdict — my shell timeout == `DUR`; use ≈ `DUR`+600 s+): chaos **killed + confirmed node-9502 @ t=1841 s, leader 9501 survived + absorbed**; **abandoned=0 rawViolations=0 on every progress line for the full 3600 s**; 4 spurious elections (~4/hr; term3/term4 13 ms split-brain **proven safe** — §8.3.2); compactions 650/281/92 (966 dropping 512); **GC exonerated** (max pause 14.3 ms, 0 Full GC, 0 pauses > 50 ms — §8.3.1) |
-| Ramp: 7200 s A/B vs the 095559 baseline | next (3600 s step done, substantively clean — §8.3) |
+| **Ramp: 7200 s A/B vs the `095559` baseline — `out/soak-20261203-210202/`** | **Product PASS — every bar met, verified from the artifacts** (the driver exited 2, but that is a *harness* artifact — triage note 8 — not a product failure): full 2 h (`elapsed=PT2H0.307s`); **abandoned=0 rawViolations=0** vs baseline `095559` abandoned=103 / FAIL — *the RC fixes close the abandoned-ops failure under an equivalent chaos kill*; bench **rc=0** (proven: `BenchReport` printed ⇒ `return EXIT_OK` = 0, no exception escaped `driver.run()`); chaos **killed node-9501 @ t=3648 s, leader node-9503 survived + absorbed** (confirmed dead); p50=0.7/p99=1.9 ms, agg=179.2 ops/s, soft SLO MET; **0 Full GC** on all nodes (max young pause 626 ms @ 1 g, ample headroom; node-9502 had 2 humongous); terms monotonic to term 8 (spurious elections, no consistency impact); no leaked JVMs/ports |
 
 Commits (all on `finish`): RC1–RC7 = `3fc4bf4` (11 files, +634/−131); RC8/RC9 + GC
-logging = `7e68be4` (5 files, +118/−7).
+logging = `7e68be4` (5 files, +118/−7); node-heap parameterization (`XMX`, default
+512 m) = `9c19243` (1 file, +9/−3).
 
 This document: committed as `de47835` (updated after the 3600 s ramp step, §8.3).
 
@@ -411,6 +412,15 @@ This document: committed as `de47835` (updated after the 3600 s ramp step, §8.3
    committed point keeps advancing at 200 ops/s) — the burst ends when it catches up
    (§8.2). Gauge an episode by the count of "transferring … bytes of snapshot"
    trigger lines on the leader.
+8. **Do not edit a bash script while it is running.** Bash re-reads the script from
+   disk by byte offset as it executes; a long blocking command (the 2 h `client
+   bench`) parks the read offset, and any insert/delete *before* that point (the `XMX`
+   commit `9c19243`) shifts it — when the command returns, bash re-parses the *new*
+   bytes at the *old* offset and dies mid-token (the 7200 s A/B's
+   `line 279: syntax error`, exit 2). The product had already passed (verified from
+   `bench.out`); the `EXIT` trap still tore the nodes down. Launch a soak from a
+   throwaway copy (`cp bin/soak.sh /tmp/soak-run.sh && bash /tmp/soak-run.sh`) or
+   freeze the script for the run's duration.
 
 ## Deferred (standing decisions)
 
@@ -419,6 +429,9 @@ revisit — **now the primary lever** for the residual spurious elections (GC is
 exonerated, §8.3.1, so the stall is a scheduling/IO effect, not stop-the-world GC):
 rate is 1 per 15 min (`174947`, §8.1) / ≈ 4 per hr (`183335`, §8.3); revisit only if
 the 7200 s A/B reproduces it (candidate softening: wider randomized spread;
-pre-append tail ack). Leader null-snapshot-supplier below-start-point edge case.
+pre-append tail ack). **7200 s A/B status (`210202`): the spurious elections recur
+(terms → 8, ≈ 4/hr) but are proven *harmless* — abandoned=0 rawViolations=0, soft SLO
+MET — so this stays a deferred stability nice-to-have, not a fix for a failure.**
+Leader null-snapshot-supplier below-start-point edge case.
 (The "source of the 40024–40126 snapshot boundaries" question is resolved by §8.2 —
 no longer deferred.)
