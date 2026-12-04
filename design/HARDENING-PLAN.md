@@ -256,7 +256,7 @@ being product faults:
    bracketing the kill (last 5 pre, first 5 post-bound), so the next overlap miss
    reads itself instead of forensics.
 
-**Witness re-anchored to progress (2026-12-04).** The widened `kill + 1 s` post-side
+**Witness re-anchored to progress (2026-12-04, `d2d3256`).** The widened `kill + 1 s` post-side
 was still unsound: two more otherwise-fully-green rounds (LK-r2/r3: abandoned=0,
 rawViolations=0, rc=0) red'd on the overlap bar because the first post-bound heartbeat
 still showed 0 delta. Root cause, from the heartbeat dumps: a read issued before the
@@ -363,7 +363,7 @@ fault was recorded (a silent no-op would be a false negative), and hard-asserts
 over the two survivors, new leader ≤ 5 s, the verifier's convergence/direction bars;
 mutation red (the bar fires on the injected loss); full suite green; commit.
 
-**Landed (2026-12-04).** `CommittedValueLossChaosTest` — Test 1 (chaos-green): the S0
+**Landed (2026-12-04, `d2d3256`).** `CommittedValueLossChaosTest` — Test 1 (chaos-green): the S0
 shape (30 s, 300 ops/s, mix 6:2:1:1) on `keySpace=1, threads=1`, the leader hard-stopped
 at 0.60 of the run, the new-leader ≤ 5 s bar measured on the chaos thread mid-run, the
 run's bars (zero abandoned / impossible / committed-value losses) plus the verifier's
@@ -412,7 +412,7 @@ client prints to stdout (ClientMain:279) for `abandoned=0 rawViolations=0`. Smok
 `DUR=60 bash bin/soak.sh` → SOAK PASS (60 s run: `abandoned=0 rawViolations=0`,
 p99 12.8 ms, 178.9 ops/s).
 
-**Verdict extended (2026-12-04, hardening P7).** The verdict now also extracts
+**Verdict extended (2026-12-04, `d2d3256`, hardening P7).** The verdict now also extracts
 `committedValueLoss=` from the `BenchReport` line and requires 0 — a missing
 field is a failure ("no parseable BenchReport"), so a regression that drops the
 field cannot pass the gate. The PASS line reads
