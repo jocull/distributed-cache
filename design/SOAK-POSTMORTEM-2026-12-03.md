@@ -384,7 +384,7 @@ Commits (all on `finish`): RC1–RC7 = `3fc4bf4` (11 files, +634/−131); RC8/RC
 logging = `7e68be4` (5 files, +118/−7); node-heap parameterization (`XMX`, default
 512 m) = `9c19243` (1 file, +9/−3).
 
-This document: committed as `de47835` (updated after the 3600 s ramp step, §8.3).
+This document: committed as `87e565d` (updated after the 7200 s A/B, Validation + triage note 8).
 
 ## Triage notes for the next post-mortem
 
