@@ -383,7 +383,7 @@ correctness fix.
 Commits (all on `finish`): RC1–RC7 = `3fc4bf4` (11 files, +634/−131); RC8/RC9 + GC
 logging = `7e68be4` (5 files, +118/−7).
 
-This document: committed as `65c8dc1`.
+This document: committed as `de47835` (updated after the 3600 s ramp step, §8.3).
 
 ## Triage notes for the next post-mortem
 
