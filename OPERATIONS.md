@@ -4,11 +4,62 @@ Status: this is a **reference to what exists in committed code today**. Where an
 signed off but not yet landed, it is marked **SPECCED, NOT LANDED** — do not copy-paste those
 commands. Every claim is cited to a file (line numbers as of the last committed state).
 
+**Non-goal, read first: no authentication.** v1 has **no authentication, no TLS, no
+per-client identity** — the wire is plaintext over TCP by construction, and running a cluster
+on an untrusted network is out of scope. The decision is recorded in
+`design/REMOTE-CLIENT-B-CLIENT-RPC.md:222` ("Decision (2026-11-25): no auth in v1") and
+carried as a deferral in `design/REMOTE-CLIENT-D-PROCESS-BOUNDARY.md:353` and
+`NETWORKING.md:279`. A future auth layer would sit in front of the wire contract
+(`src/main/proto/wire.proto`), not inside it.
+
 ## 1. Start a cluster of ≥ 3 nodes
 
-**Today, the only way to start a cluster is in-JVM**: `com.github.jocull.raftcache.Main` builds
-an *N*-node cluster over real loopback sockets inside one process (`Main.java:37` — `main` at
-`Main.java:56`), runs a smoke test, then shuts down. Offline build + run:
+**Primary path: a multi-OS-process cluster** — each node is its own long-lived JVM
+(`NodeMain`), clients connect over real sockets. All four stages of the D track LANDED
+2026-12-01 (`design/REMOTE-CLIENT-D-PROCESS-BOUNDARY.md` §4; `SCOPE.md:63`).
+
+- **`bin/demo3nodes.sh` — the verified end-to-end demo.** Builds, starts 3 `NodeMain`
+  processes on `PORT_BASE` (default 9101 → nodes :9101/:9102/:9103, `bin/demo3nodes.sh:25-28`),
+  runs an external-client journey (put/get byte-equal, expire→absent, delete→absent), **kills
+  the current leader** and verifies the surviving quorum accepts + serves writes, runs a seeded
+  bench, then tears down and releases the ports. One line:
+
+  ```sh
+  bin/demo3nodes.sh                  # or PORT_BASE=9201 bin/demo3nodes.sh to shift the ports
+  ```
+
+- **Manual cluster — three long-lived processes**, one `NodeMain` per node
+  (`--port N --peers "h:p,h:p" --id node-N`, `bin/demo3nodes.sh:100-101` is the exact
+  invocation):
+
+  ```sh
+  mvn -o -B compile
+  mvn -o -B dependency:build-classpath -Dmdep.outputFile=target/cp.txt
+  CP="target/classes:$(cat target/cp.txt)"
+  java -cp "$CP" com.github.jocull.raftcache.NodeMain --port 9101 --peers "127.0.0.1:9102,127.0.0.1:9103" --id node-9101 &
+  java -cp "$CP" com.github.jocull.raftcache.NodeMain --port 9102 --peers "127.0.0.1:9101,127.0.0.1:9103" --id node-9102 &
+  java -cp "$CP" com.github.jocull.raftcache.NodeMain --port 9103 --peers "127.0.0.1:9101,127.0.0.1:9102" --id node-9103 &
+  ```
+
+  `NodeMain` is a service, not a demo: it stays up, and exits 2 on a config error (usage on
+  stderr) or a bind failure, 1 on a runtime fault (`NodeMain.java:98`, `:356-357`).
+
+- **One-shot external client CLI (`ClientMain`)** against a running cluster — exact usage line
+  at `ClientMain.java:86-88`; verbs `put | get | delete | expire | bench`
+  (`ClientMain.java:40-51`); exit 0 = resolved, 1 = the verb failed or the `--timeout` budget
+  expired, 2 = config error (`ClientMain.java:61-68`):
+
+  ```sh
+  java -cp "$CP" com.github.jocull.raftcache.ClientMain \
+       --servers "127.0.0.1:9101,127.0.0.1:9102,127.0.0.1:9103" put k hello
+  java -cp "$CP" com.github.jocull.raftcache.ClientMain \
+       --servers "127.0.0.1:9101,127.0.0.1:9102,127.0.0.1:9103" get k
+  ```
+
+**In-JVM one-shot demo** (a demonstration run, not a service — it exits when the smoke test
+finishes): `com.github.jocull.raftcache.Main` builds an *N*-node cluster over real loopback
+sockets inside one process (`Main.java:37` — `main` at `Main.java:56`), runs a smoke test, then
+shuts down. Offline build + run:
 
 ```sh
 mvn -o -B compile
@@ -18,28 +69,22 @@ java -cp "$CP" com.github.jocull.raftcache.Main 3     # N ≥ 1; omit the arg fo
 ```
 
 What a run does, in order (`Main.java:107-120`): per-node scaffolding on real sockets with
-ephemeral ports (phase 1, `Main.java:126-134`), mutual dials from the announced topology
+ephemeral ports (phase 1, `Main.java:127-138`), mutual dials from the announced topology
 (Phase 2), leader election (Phase 3), quorum convergence (Phase 4 — `buildCluster` ends at
 `Main.java:165`); then `awaitLeader()` confirms a LEADER state (`Main.java:171-185`), `smoke()`
 exercises put/get round-trips against the `DistributedCache` facade (`Main.java:191-217`), and
-`finally { shutdown(); }` tears the cluster down (`Main.java:245-257`). It is a **demonstration
-run, not a service**: it exits when the smoke test finishes.
-
-SPECCED, NOT LANDED (2026-11-29): a multi-OS-process cluster via `NodeMain --port N --peers
-...` plus a `ClientMain` one-shot CLI, with a `bin/demo3nodes.sh` failover demo — signed off in
-`design/REMOTE-CLIENT-D-PROCESS-BOUNDARY.md` §4 (stages 1–4), §5 (verified classpath + run
-commands), and §5.4 (demo contract). The class names are not in the source tree yet; the exact
-run commands from §5.2 will be valid once Stage 2–4 land.
+`finally { shutdown(); }` tears the cluster down (`Main.java:245-257`).
 
 ## 2. Connect a client (read / write / other ops)
 
 Two client surfaces — pick the one that matches your process model:
 
-- `com.github.jocull.raftcache.lib.cache.RemoteCacheClient` — out-of-process-shaped, connects
-  over real sockets from *anywhere* (`RemoteCacheClient.java:132-163`).
+- `com.github.jocull.raftcache.lib.cache.RemoteCacheClient` — out-of-process, connects over
+  real sockets from *anywhere* (class at `RemoteCacheClient.java:99`; constructors
+  `RemoteCacheClient.java:134-165`).
 - `com.github.jocull.raftcache.lib.cache.DistributedCache` — in-JVM facade wired to `RaftNode`
-  instances directly (`DistributedCache.java:54-68`), exposed over the wire simultaneously
-  (`DistributedCache.java:46-52`).
+  instances directly (class at `DistributedCache.java:58`, constructor `:63`), with the same
+  commit path exposed over the wire for remote clients (`DistributedCache.java:50-56`).
 
 ```java
 import com.github.jocull.raftcache.lib.cache.RemoteCacheClient;
@@ -54,32 +99,47 @@ var client = new RemoteCacheClient(List.of(
         new NodeAddress("127.0.0.1:9102"),
         new NodeAddress("127.0.0.1:9103")));
 
-// verbs (RemoteCacheClient.java:179-230)
+// verbs (RemoteCacheClient.java:181-230 — put :181, delete :195, expire :207, get :220)
 CompletableFuture<Void> put    = client.put("k", Map.of("f", new byte[] { 1, 2, 3 }));
 CompletableFuture<Optional<...>> get = client.get("k");   // served by any live node; absent/expired → Optional.empty(), not an error
 CompletableFuture<Void> delete = client.delete("k");
 CompletableFuture<Void> expire = client.expire("k", java.time.Duration.ofSeconds(10));
 
-// close is idempotent (RemoteCacheClient.java:455-472); post-close verbs throw IllegalStateException
+// close is idempotent (RemoteCacheClient.java:588-605); post-close verbs throw IllegalStateException
 client.close();
 ```
 
-Semantics (`RemoteCacheClient.java:179-230`):
+Semantics (`RemoteCacheClient.java:181-230`):
 
 - **Write** — routed to the current leader; the future completes only after Raft **commit** by
-  a majority **and apply** to the state machine (apply-then-acknowledge, `RemoteCacheClient.java:169-177`,
-  `DistributedCache.java:27-32`). A completed `put` is read-your-own-write-safe.
-- **Read** — served from the answering node's *local* committed-log view (`DistributedCache.java:34-37`);
-  it may lag a very recent commit by milliseconds (`DistributedCache.java:36-37`).
+  a majority **and apply** to the state machine (apply-then-acknowledge,
+  `RemoteCacheClient.java:171-180`, `DistributedCache.java:27-36`). A completed `put` is
+  read-your-own-write-safe.
+- **Read** — served from the answering node's *local* committed-log view
+  (`DistributedCache.java:38-41`); it may lag a very recent commit by milliseconds
+  (`DistributedCache.java:40-41`).
 - **Retry safety** — `put` is last-writer-wins; `delete`/`expire` on an absent key is a no-op and
-  still completes normally (`RemoteCacheClient.java:189-205`, `SCOPE.md:578`). All four verbs are
+  still completes normally (`RemoteCacheClient.java:191-200`, `SCOPE.md:565`). All four verbs are
   therefore **safe to retry blindly** on failure.
-- **Timeout** — each verb has a per-request budget (default 10 s, `RemoteCacheClient.java:103`);
-  a silent peer fails the request with `java.util.concurrent.TimeoutException` as the *terminal*
-  cause (carried under an unchecked wrapper, `RemoteCacheClient.java:136-144`, `427-434`) rather
-  than hanging.
+- **Timeout** — each verb has a per-request budget (default 10 s, `RemoteCacheClient.java:103`;
+  budget-taking constructor `RemoteCacheClient.java:147`); it is applied per hop on the sender
+  path via `orTimeout` (`RemoteCacheClient.java:468`), so a silent peer fails the request with
+  `java.util.concurrent.TimeoutException` as the *terminal* cause (carried under an unchecked
+  wrapper — `RemoteCacheClient.java:555-580`) rather than hanging.
 - **Leader tracking** — discovery probes bootstrap nodes, follows the redirect hint, and never
-  dials the same node twice in one verb call (anti-loop, `RemoteCacheClient.java:243-349`).
+  dials the same node twice in one verb call (anti-loop, `RemoteCacheClient.java:251-352`; the
+  hint fast-path is `attemptWrite` at `RemoteCacheClient.java:415-418`).
+
+### Non-Java / wire-protocol clients
+
+The wire contract is **language-neutral**: raw TCP (no HTTP, no gRPC) with a 4-byte
+big-endian length prefix framing one protobuf message per frame — the IDL is the shared
+contract for non-JVM clients (`NETWORKING.md`). The cache operations are the protobuf messages
+at `src/main/proto/wire.proto:245-281`, reachable through the request oneof at
+`wire.proto:375-380` (frozen field numbers — do not renumber). The in-repo codegen target is
+Java, and the jar ships the IDL itself (`wire.proto` inside `target/raftcache-0.1-SNAPSHOT.jar`),
+so a client in any protobuf-capable language can speak to a cluster off the IDL plus the
+length-prefix framing described in `NETWORKING.md`.
 
 ## 3. Add / remove a node while running
 
@@ -98,7 +158,7 @@ re-deriving topology from the log on restart rather than trusting a stale in-mem
 How you drive it today: through the `RaftNode` API, in-JVM:
 
 ```java
-// on the current leader (same call surface as DistributedCache.put, DistributedCache.java:96-105)
+// on the current leader (same call surface as DistributedCache.put, DistributedCache.java:92-109)
 leader.submit(new ClusterJoinRequest()
         .setNodeId(newNodeId)
         .setNodeAddress(newAddress)
@@ -109,17 +169,18 @@ Evidence: `src/test/java/.../MembershipStage2Test.java:71-90` — cluster grows 
 following correctly and topology re-derived from the log; `MembershipStage3Test.java:100-116` —
 quorum loss / leader-alone behavior on 3-node clusters.
 
-SPECCED, NOT LANDED: no CLI verb for join/leave yet — the D track will surface membership and
-the client through `NodeMain`/`ClientMain` once its stages land. Until then, treat membership
-changes as a **programmatic, in-JVM** capability (tests can already exercise it; end-to-end
-process-level add/remove is future work).
+SPECCED, NOT LANDED: there is **no CLI verb for join/leave**. The D track landed the client
+CLI (`ClientMain` — `put | get | delete | expire | bench`, `ClientMain.java:40-51`) but
+deliberately did not surface membership; treat membership changes as a **programmatic, in-JVM**
+capability (tests can already exercise it; an end-to-end process-level add/remove is future
+work).
 
 ## 4. Keep the app + cluster responsive during leadership changes
 
 ### What you can rely on
 
 - **Writes ack only after commit + apply.** No ack that was ever sent back can be lost — an
-  acknowledged write means a majority already holds it (`DistributedCache.java:27-32`). If the
+  acknowledged write means a majority already holds it (`DistributedCache.java:27-36`). If the
   *request* was not answered, the commit may or may not have happened — but the verbs are
   idempotent, so retrying is safe (§2).
 - **1 of 3 nodes down: everything still works.** With a quorum pair, the surviving nodes elect a
@@ -127,11 +188,11 @@ process-level add/remove is future work).
   `RemoteCacheClientTest.java:253,293,386` — interrupting the current leader and verifying the
   client's put/get still resolve after re-discovery).
 - **Reads are unaffected by a leader change** — they come from each node's local committed view
-  (`DistributedCache.java:34-37`); only leader-dependent ops (writes) stall for the election
+  (`DistributedCache.java:38-41`); only leader-dependent ops (writes) stall for the election
   window.
 - **The client self-recovers.** On a `NoLeaderException` the client re-probes the bootstrap set
-  (`RemoteCacheClient.java:243-274`). A redirected or dead leader is followed to the hinted node
-  (`RemoteCacheClient.java:304-349`) without a full re-discovery.
+  (`RemoteCacheClient.java:251-278`). A redirected or dead leader is followed to the hinted node
+  (`attemptWrite`, `RemoteCacheClient.java:403-443`) without a full re-discovery.
 
 ### What to retry, and when
 
@@ -139,12 +200,12 @@ process-level add/remove is future work).
 |---|---|---|
 | No leader found | `NoLeaderException` (typed, `lib/cache/NoLeaderException.java:13`) | **Retry** — the client re-discovers on the next verb call |
 | Peer silent past budget | `TimeoutException` | **Retry** with backoff — the op may have committed (safe: idempotent verbs) |
-| Client closed | `IllegalStateException` | **Do not retry** — `close()` was called (`RemoteCacheClient.java:455-472`, `RemoteCacheClientTest.java:256-258`) |
+| Client closed | `IllegalStateException` | **Do not retry** — `close()` was called (`RemoteCacheClient.java:588-605`, `RemoteCacheClientTest.java:256-258`) |
 | Bad argument | `IllegalArgumentException` | **Do not retry** — programmer error |
 
 Recommended caller policy: small bounded retry with jitter (e.g. ≤ 3 attempts, back starting at
-~100 ms), **only** on `NoLeaderException` / `TimeoutException`. `CompletableFuture` failures are
-wrapped in `RuntimeException` (`RemoteCacheClient.java:435-444` — `unwrap`), so inspect the
+~100 ms), **only** on `NoLeaderException` / `TimeoutException`. `CompletableFuture` failures
+are wrapped in `RuntimeException` (`RemoteCacheClient.java:571-580` — `unwrap`), so inspect the
 cause.
 
 ### Hard boundary — read this before claiming "durable"
@@ -152,11 +213,11 @@ cause.
 The Raft log is **in-memory**. A node crash loses its unreplicated log tail and everything it
 never re-replicated; recovery of a fresh incarnation is "catch up from the surviving quorum,"
 not "reload from disk" (`NETWORKING.md:174-186`). **Disk durability is deferred by design**
-(`SCOPE.md:563-568`; `design/REMOTE-CLIENT-D-PROCESS-BOUNDARY.md:353` states it plainly: *durability
+(`SCOPE.md:571-576`; `design/REMOTE-CLIENT-D-PROCESS-BOUNDARY.md:353` states it plainly: *durability
 anywhere in this repo means Raft-committed durability, not disk durability*). A node's state
 can be reconstructed from a snapshot + replay — `InMemorySnapshotStore` is the default and
 `FileSnapshotStore` (at `lib/raft/FileSnapshotStore.java`) can be installed per node via
-`RaftNode.setSnapshotStore` (`RaftNode.java:123`) — but that is about **log compaction / state
+`RaftNode.setSnapshotStore` (`RaftNode.java:134`) — but that is about **log compaction / state
 recovery across elections**, not about surviving a full cluster loss. A quorum loss (majority
 down) is unrecoverable in software: the minority cannot elect a leader, and a restarted majority
 will re-form only if its on-disk state (snapshot + applied state) is complete — which today
