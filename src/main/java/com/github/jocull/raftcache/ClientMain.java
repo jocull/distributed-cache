@@ -363,9 +363,10 @@ public final class ClientMain {
      * Splits a {@code --servers} value on commas and validates each entry as
      * {@code host:port} (the same shape check {@code SocketChannelMiddleware.openChannel}
      * applies to dial targets). Order preserved; empty entries and malformed entries are
-     * {@link ConfigException} (→ exit 2).
+     * {@link ConfigException} (→ exit 2). Package-private and shared by {@link RedisCliMain}
+     * — one ServerList parser for both CLIs (REDIS-CLI §3).
      */
-    private static List<NodeAddress> parseServers(String serversRaw) throws ConfigException {
+    static List<NodeAddress> parseServers(String serversRaw) throws ConfigException {
         final List<NodeAddress> servers = new ArrayList<>();
         for (String entry : serversRaw.split(",", -1)) {
             final String trimmed = entry.trim();

@@ -231,6 +231,30 @@ public final class RemoteCacheClient implements AutoCloseable {
         });
     }
 
+    /**
+     * A state probe at a NAMED node (REDIS-CLI §5): the same {@code StateRequest} the client
+     * already sends privately during discovery, exposed for diagnostics. A state probe is
+     * role-agnostic on the node side — every raft role answers from its own view — so no
+     * leader is needed and {@link NoLeaderException} can never surface from this verb.
+     * Bounded by the same per-request budget as the other verbs (B §4.6): a silent peer
+     * fails the future with the typed {@link java.util.concurrent.TimeoutException}.
+     *
+     * @param target the node to probe — a bootstrap entry, or a node reported in another
+     *               probe's {@code cluster} view (the widening the CLUSTER verbs use)
+     */
+    public CompletableFuture<StateResponse> state(NodeAddress target) {
+        Objects.requireNonNull(target, "target must not be null");
+        return sendTo(target, new StateRequest()).handle((response, failure) -> {
+            if (failure != null) {
+                throw unwrap(failure);
+            }
+            if (response instanceof StateResponse reply) {
+                return reply;
+            }
+            throw new IllegalStateException("state probe answered with " + response.getClass().getSimpleName());
+        });
+    }
+
     // ---------------------------------------------------------------------------
     // Discovery & write machinery
     // ---------------------------------------------------------------------------
