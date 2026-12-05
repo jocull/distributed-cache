@@ -32,8 +32,13 @@ public final class OutProcessVerifier {
     /** Bounded node-log tails inside the dump. */
     private static final int LOG_TAIL_LINES = 30;
 
-    /** Bounded stdout/stderr per transcript row. */
-    private static final int TRANSCRIPT_FIELD_CAP = 2_000;
+    /**
+     * Bounded stdout/stderr per transcript row. The bound must be large enough that a
+     * once-per-run forensic line (e.g. the driver's "impossible value" WARN, which fires
+     * mid-run beneath ~60 heartbeat lines) survives the dump — a forensics file that
+     * truncates the one line it exists to preserve is a harness bug.
+     */
+    private static final int TRANSCRIPT_FIELD_CAP = 20_000;
 
     private final Path dumpDir;
 

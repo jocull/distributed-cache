@@ -198,8 +198,24 @@ public final class WorkloadDriver {
          * §5 "impossible value".
          */
         default void onRawViolation(String key, byte[] observed) {
-            log.warn("WorkloadDriver: impossible value observed for key {} ({} bytes)",
-                    key, observed.length);
+            // The hex is forensics, not noise: a well-formed value of THIS run's format is
+            // hex(ownerKey) ‖ seq ‖ seed, so the prefix directly identifies the key the value
+            // was really written for — the one line discriminates cross-key delivery (prefix
+            // is another k-<n>), a foreign value (prefix is a non-derivable hex string), and
+            // byte corruption (no hex prefix at all). Values are small (≤ 2·len(key)+32 ASCII
+            // for a same-keyspace value), so logging them whole is cheap.
+            log.warn("WorkloadDriver: impossible value observed for key {} ({} bytes, hex={})",
+                    key, observed.length, hexOf(observed));
+        }
+
+        /** Lowercase hex of a byte array (two digits per byte) — the {@code onRawViolation} forensic. */
+        private static String hexOf(byte[] bytes) {
+            final StringBuilder sb = new StringBuilder(bytes.length * 2);
+            for (byte b : bytes) {
+                sb.append(Character.forDigit((b >> 4) & 0xF, 16));
+                sb.append(Character.forDigit(b & 0xF, 16));
+            }
+            return sb.toString();
         }
 
         /**
