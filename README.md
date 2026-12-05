@@ -54,6 +54,22 @@ A manual multi-process cluster (three long-lived `NodeMain` processes) and the e
 `ClientMain` one-shot CLI (`put | get | delete | expire | bench`) are in
 `OPERATIONS.md` §1.
 
+**2b. Operate it with the redis-cli-shaped CLI** — `bin/redis-cli.sh` speaks the
+`redis-cli` command names and reply grammar over this cache's wire verbs
+(`PING`, `ECHO`, `SET`, `GET`, `DEL`, `EXPIRE`, `INFO`, `CLUSTER INFO`, `CLUSTER NODES`,
+`BENCH`, `HELP`; `QUIT`/`EXIT` in the REPL):
+
+```sh
+bin/redis-cli.sh --servers 127.0.0.1:9101,127.0.0.1:9102,127.0.0.1:9103 SET greet hello
+bin/redis-cli.sh --servers 127.0.0.1:9101,127.0.0.1:9102,127.0.0.1:9103 GET greet
+bin/redis-cli.sh --servers 127.0.0.1:9101,127.0.0.1:9102,127.0.0.1:9103 CLUSTER NODES
+bin/redis-cli.sh --servers 127.0.0.1:9101,127.0.0.1:9102,127.0.0.1:9103   # no command → interactive REPL
+```
+
+One-shot mode: stdout carries the command's data only (log output goes to stderr),
+exit codes `0` ok / `1` verb failed / `2` config error / `3` key absent. Design and
+the deliberate divergences from real `redis-cli`: `design/REDIS-CLI.md`.
+
 **3. Connect from your own service (Java)** — `RemoteCacheClient` is the external
 client surface; any bootstrap subset works (discovery fills in the rest):
 
