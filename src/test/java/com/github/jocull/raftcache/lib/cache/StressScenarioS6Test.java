@@ -8,6 +8,7 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.List;
 import java.util.Random;
 import java.util.concurrent.CopyOnWriteArrayList;
@@ -60,7 +61,7 @@ class StressScenarioS6Test {
 
     private static final long WAIT_SECONDS = 30;
 
-    /** Fixed seed for the per-round victim picks — deterministic chaos (§4), same sequence every run. */
+    /** Fixed seed for the victim permutation — deterministic chaos (§4), same kill order every run. */
     private static final long VICTIM_SEED = 0x5E6D_0003L;
 
     /**
@@ -101,14 +102,20 @@ class StressScenarioS6Test {
         try (StressCluster cluster = new StressCluster()) {
             cluster.awaitLeader("S6: no leader elected before the soak", WAIT_SECONDS, TimeUnit.SECONDS);
 
-            // One victim per round, picked by the seeded RNG (deterministic). Every round ends
-            // in a restart, so all three slots are up at the start of each round — any slot is
-            // a legal victim, leader included (killing the leader is the hardest case; the
-            // seeded sequence exercises a mix).
-            final Random victims = new Random(VICTIM_SEED);
+            // One victim per round, a seeded PERMUTATION of the slots (deterministic):
+            // every node is killed and reborn exactly once, so the churn spans leader and
+            // follower victims (whichever node the election made leader at the moment of the
+            // kill) rather than re-picking one slot every round (the old seeded nextInt
+            // sequence degenerated to a single slot for the default R = 3). Every round ends
+            // in a restart, so all slots are up at the start of each round.
+            final List<Integer> slots = new ArrayList<>();
+            for (int s = 0; s < cluster.nodeCount(); s++) {
+                slots.add(s);
+            }
+            Collections.shuffle(slots, new Random(VICTIM_SEED));
             final int[] victimSlots = new int[repeats];
             for (int r = 0; r < repeats; r++) {
-                victimSlots[r] = victims.nextInt(cluster.nodeCount());
+                victimSlots[r] = slots.get(r % slots.size());
             }
 
             // The churn script: kill at killFractions[r], restart at restartFractions[r], per
