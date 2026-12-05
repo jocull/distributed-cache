@@ -94,7 +94,12 @@ import java.util.concurrent.TimeoutException;
  * failed-then-retried write re-applies the same key→value and converges (documented beneficial
  * property). Reads are <b>local-serving</b>: served from whatever node answers — the leader
  * when one is known (read-your-own-write preference), otherwise a bootstrap node — and an
- * absent (or expired) key is a miss, not an error.
+ * absent (or expired) key is a miss, not an error. A read the leader never answers (a silent
+ * partition, a hung process) does not pin the client to it: the failed hop abandons the
+ * leadership claim (and drops the cached side when it timed out), and the same call rotates
+ * to the next known candidate — leader first, then bootstrap order, each node at most once
+ * (B §3.5 anti-loop) — surfacing the last hop's typed failure only when every candidate has
+ * failed (2026-12-05).
  */
 public final class RemoteCacheClient implements AutoCloseable {
     private static final Logger LOGGER = LoggerFactory.getLogger(RemoteCacheClient.class);
@@ -214,21 +219,94 @@ public final class RemoteCacheClient implements AutoCloseable {
 
     /**
      * Reads {@code key}. Local-serving (B §4.3): served from whichever node answers — the
-     * leader when one is known (read-your-own-write preference), otherwise the first
-     * bootstrap node. An absent or already-expired key is an EMPTY optional, not an error.
+     * confirmed leader when one is known (read-your-own-write preference), otherwise the
+     * bootstrap nodes. An absent or already-expired key is an EMPTY optional, not an error.
+     *
+     * <p>Leader-failure recovery (2026-12-05): a read the confirmed leader never answers —
+     * a silent partition, a hung process — must not PIN the client to that node. On a failed
+     * hop the leadership claim is abandoned (and, when the hop timed out, the cached side
+     * is dropped — the request went out and never came back, so the side or the peer behind
+     * it is suspect: the same hygiene as the write path), and the SAME call rotates to the
+     * next known candidate — the confirmed leader first, then the bootstrap order, each node
+     * at most once (the B §3.5 anti-loop bound). Only when every candidate has failed does
+     * the call surface the last hop's TYPED failure; a subsequent call re-discovers.
      */
     public CompletableFuture<Optional<KeyDataOutput>> get(String key) {
         if (key == null) {
             throw new IllegalArgumentException("key must not be null");
         }
-        final NodeAddress target = currentLeader.get() != null ? currentLeader.get() : bootstrap.get(0);
-        return sendTo(target, new CacheReadRequest(key)).handle((response, failure) -> {
-            if (failure != null) {
-                throw unwrap(failure);
+        checkOpen();
+        final List<NodeAddress> candidates = new ArrayList<>(bootstrap.size());
+        final NodeAddress leader = currentLeader.get();
+        if (leader != null) {
+            candidates.add(leader);
+        }
+        for (final NodeAddress candidate : bootstrap) {
+            if (!candidates.contains(candidate)) {
+                candidates.add(candidate);
             }
-            final CacheReadResponse reply = (CacheReadResponse) response;
-            return reply.isFound() ? Optional.ofNullable(reply.getValue()) : Optional.empty();
-        });
+        }
+        return attemptRead(key, candidates, new HashSet<>(), null);
+    }
+
+    /**
+     * One hop of {@link #get(String)}: send the read to the next not-yet-tried candidate and
+     * return its decoded reply; on a failed hop abandon the leadership claim, drop the
+     * cached side when the hop timed out, and rotate to the next candidate — or surface
+     * {@code lastFailure} as the typed terminal error when none remain.
+     *
+     * <p>Composed, never parked: each hop completes the rotation on whichever thread its
+     * reply (or timeout relay) lands on — the same non-blocking discipline as
+     * {@link #attemptWrite(Request, NodeAddress, Set)}.
+     */
+    private CompletableFuture<Optional<KeyDataOutput>> attemptRead(String key,
+                                                                   List<NodeAddress> candidates,
+                                                                   Set<NodeAddress> tried,
+                                                                   RuntimeException lastFailure) {
+        final NodeAddress target = nextUntried(candidates, tried);
+        if (target == null) {
+            // Every known candidate failed (an empty candidate set is impossible by
+            // construction — bootstrap is non-empty): surface the last hop's TYPED failure
+            // so the caller sees the real cause (timeout, refused dial, …), not a generic one.
+            return CompletableFuture.failedFuture(lastFailure != null
+                    ? lastFailure
+                    : new NoLeaderException("No candidate node to serve the read — retry"));
+        }
+        final CompletableFuture<Response> sent;
+        try {
+            sent = sendTo(target, new CacheReadRequest(key));
+        } catch (RuntimeException dialFailure) {
+            // A refused dial is a SYNCHRONOUS failure (a hard-killed node): sendTo has already
+            // abandoned the leadership claim. Rotate to the next candidate; only when none
+            // remain does the typed dial failure surface.
+            LOGGER.debug("Read of {} to {} failed the dial ({}); rotating to the next candidate",
+                    key, target, dialFailure.toString());
+            return attemptRead(key, candidates, tried, dialFailure);
+        }
+        return sent.handle((response, failure) -> {
+            if (failure == null) {
+                final CacheReadResponse reply = (CacheReadResponse) response;
+                return CompletableFuture.<Optional<KeyDataOutput>>completedFuture(
+                        reply.isFound() ? Optional.ofNullable(reply.getValue()) : Optional.empty());
+            }
+            abandonLeaderIf(target);
+            if (terminalCause(failure) instanceof TimeoutException) {
+                dropSide(target);
+            }
+            LOGGER.debug("Read of {} from {} failed ({}); rotating to the next candidate",
+                    key, target, failure.toString());
+            return attemptRead(key, candidates, tried, unwrap(failure));
+        }).thenCompose(stage -> stage);
+    }
+
+    /** The first candidate this verb call has not yet tried (marking it as tried), or {@code null}. */
+    private static NodeAddress nextUntried(List<NodeAddress> candidates, Set<NodeAddress> tried) {
+        for (final NodeAddress candidate : candidates) {
+            if (tried.add(candidate)) {
+                return candidate;
+            }
+        }
+        return null;
     }
 
     /**

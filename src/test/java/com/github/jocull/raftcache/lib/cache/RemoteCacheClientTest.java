@@ -41,9 +41,13 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
  *   <li>t8 — the no-leader window fails with the typed, retryable {@link NoLeaderException}
  *       and recovers once the cluster heals;</li>
  *   <li>t9 — the per-request timeout (B §4.6) surfaces a silent peer as a typed
- *       {@link TimeoutException} at the terminal cause, not a hang;</li>
+ *       {@link TimeoutException} at the terminal cause, not a hang — and the same client
+ *       commits once the cluster heals (typed, RETRYABLE error);</li>
  *   <li>t10 — write durability: completed put ⇒ committed, applied and readable
- *       cluster-wide (read-your-own-write at completion).</li>
+ *       cluster-wide (read-your-own-write at completion);</li>
+ *   <li>t11 — read recovery: a sealed (silent) leader death re-elects, and the next read
+ *       succeeds within a SINGLE call, wherever the dead node sits in the bootstrap order
+ *       (leader-failure rotation, 2026-12-05).</li>
  * </ul>
  */
 class RemoteCacheClientTest {
@@ -374,7 +378,9 @@ class RemoteCacheClientTest {
     /**
      * B §4.6: the leader was confirmed, then sealed — the write reaches it and is never
      * answered. The per-request budget must trip and surface as the <em>terminal</em>
-     * {@link TimeoutException} cause (checked exceptions travel in the cause chain).
+     * {@link TimeoutException} cause (checked exceptions travel in the cause chain). The
+     * typed timeout is RETRYABLE, not terminal: once the cluster heals, the SAME client
+     * must commit — the abandoned claim re-discovers and the dropped side dials fresh.
      */
     @Test
     void t9_unresponsiveLeaderSurfacesTypedTimeoutAtTerminalCause() {
@@ -390,6 +396,13 @@ class RemoteCacheClientTest {
                     "a silent peer must surface the typed TimeoutException, was: " + describeChain(silent));
             assertEquals(TimeoutException.class, terminalCause(silent).getClass(),
                     "the terminal cause must BE the TimeoutException, was: " + describeChain(silent));
+
+            // Recovery: heal the cluster — the same client must commit its next write
+            // (the timeout-driven abandonment re-discovers the fresh leader; see
+            // {@link #putEventually}: the contract is a typed, RETRYABLE error).
+            kit.restore(leaderIdx);
+            kit.awaitSingleLeader("No single leader after restore", WAIT, UNIT);
+            putEventually(client, "cold", 8, 250L);
             client.close();
         }
     }
@@ -427,6 +440,50 @@ class RemoteCacheClientTest {
                     assertArrayEquals(FIELD_VALUE, view.get("field"), "node " + i + " must hold the same value bytes");
                 }
             }
+        }
+    }
+
+    // ---------------------------------------------------------------------------
+    // t11 — read recovery: a silent-leader death must not pin reads to the dead node
+    // ---------------------------------------------------------------------------
+
+    /**
+     * The read path's leader-failure contract (2026-12-05): the confirmed leader is sealed
+     * (silent — the connection stands, but the frame is never routed) and the cluster
+     * re-elects. The next {@code get} must SUCCEED IN A SINGLE CALL, wherever the dead node
+     * sits in the bootstrap order: its hop times out (bounded by the per-request budget),
+     * abandons the stale claim, and the same call rotates to a live candidate that serves
+     * the key from its local view. Without the rotation the client re-targets the silent
+     * leader on EVERY read — and when the dead node is the bootstrap's first entry (the
+     * common operator pattern: list the primary first), reads time out against it forever,
+     * even though the cluster has a healthy new leader.
+     */
+    @Test
+    void t11_readRecoversFromSilentLeaderDeathWithinOneCall() {
+        try (ClusterKit kit = new ClusterKit()) {
+            final RaftNode oldLeader = kit.awaitLeader("No leader up after cluster build", WAIT, UNIT);
+            final int leaderIdx = kit.indexOf(oldLeader);
+            final int oldTerm = oldLeader.getCurrentTermIndex().join().getTerm();
+
+            final RemoteCacheClient client = new RemoteCacheClient(allAddresses(kit), Duration.ofSeconds(2L));
+            client.put("warm", data()).join();            // confirms the (old) leader and dials it
+            assertArrayEquals(FIELD_VALUE, client.get("warm").join().orElseThrow().getData().get("field"),
+                    "read-your-own-write must hold before the failure");
+            // Converge first, so a local-serving read from ANY surviving node is a deterministic hit:
+            kit.awaitAppliedAll(kit.cache(leaderIdx).getLastAppliedIndex(), "warm put must converge", WAIT, UNIT);
+
+            kit.interrupt(leaderIdx);                      // the confirmed leader goes silent
+            kit.awaitNewLeader(oldLeader, oldTerm, "No fresh leader after partition", WAIT, UNIT);
+
+            // THE read recovery: one call must find a live node and serve the key — not
+            // time out against the silent leader (the old single-target behavior).
+            final KeyDataOutput recovered = client.get("warm").join().orElseThrow();
+            assertEquals(Set.of("field"), recovered.getData().keySet(), "recovered read: same data keys");
+            assertArrayEquals(FIELD_VALUE, recovered.getData().get("field"), "recovered read: same value bytes");
+
+            // And the follow-up read stays healthy — the stale claim is gone, no pinning:
+            assertTrue(client.get("warm").join().isPresent(), "the follow-up read must stay served");
+            client.close();
         }
     }
 }

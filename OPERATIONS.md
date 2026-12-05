@@ -80,8 +80,8 @@ exercises put/get round-trips against the `DistributedCache` facade (`Main.java:
 Two client surfaces — pick the one that matches your process model:
 
 - `com.github.jocull.raftcache.lib.cache.RemoteCacheClient` — out-of-process, connects over
-  real sockets from *anywhere* (class at `RemoteCacheClient.java:99`; constructors
-  `RemoteCacheClient.java:134-165`).
+  real sockets from *anywhere* (class at `RemoteCacheClient.java:104`; constructors
+  `RemoteCacheClient.java:139-170`).
 - `com.github.jocull.raftcache.lib.cache.DistributedCache` — in-JVM facade wired to `RaftNode`
   instances directly (class at `DistributedCache.java:58`, constructor `:63`), with the same
   commit path exposed over the wire for remote clients (`DistributedCache.java:50-56`).
@@ -99,36 +99,42 @@ var client = new RemoteCacheClient(List.of(
         new NodeAddress("127.0.0.1:9102"),
         new NodeAddress("127.0.0.1:9103")));
 
-// verbs (RemoteCacheClient.java:181-230 — put :181, delete :195, expire :207, get :220)
+// verbs (RemoteCacheClient.java:186-250 — put :186, delete :200, expire :212, get :234)
 CompletableFuture<Void> put    = client.put("k", Map.of("f", new byte[] { 1, 2, 3 }));
 CompletableFuture<Optional<...>> get = client.get("k");   // served by any live node; absent/expired → Optional.empty(), not an error
 CompletableFuture<Void> delete = client.delete("k");
 CompletableFuture<Void> expire = client.expire("k", java.time.Duration.ofSeconds(10));
 
-// close is idempotent (RemoteCacheClient.java:588-605); post-close verbs throw IllegalStateException
+// close is idempotent (RemoteCacheClient.java:685-707); post-close verbs throw IllegalStateException
 client.close();
 ```
 
-Semantics (`RemoteCacheClient.java:181-230`):
+Semantics (`RemoteCacheClient.java:186-250`):
 
 - **Write** — routed to the current leader; the future completes only after Raft **commit** by
   a majority **and apply** to the state machine (apply-then-acknowledge,
-  `RemoteCacheClient.java:171-180`, `DistributedCache.java:27-36`). A completed `put` is
+  `RemoteCacheClient.java:176-185`, `DistributedCache.java:27-36`). A completed `put` is
   read-your-own-write-safe.
 - **Read** — served from the answering node's *local* committed-log view
   (`DistributedCache.java:38-41`); it may lag a very recent commit by milliseconds
   (`DistributedCache.java:40-41`).
 - **Retry safety** — `put` is last-writer-wins; `delete`/`expire` on an absent key is a no-op and
-  still completes normally (`RemoteCacheClient.java:191-200`, `SCOPE.md:565`). All four verbs are
+  still completes normally (`RemoteCacheClient.java:200-217`, `SCOPE.md:565`). All four verbs are
   therefore **safe to retry blindly** on failure.
-- **Timeout** — each verb has a per-request budget (default 10 s, `RemoteCacheClient.java:103`;
-  budget-taking constructor `RemoteCacheClient.java:147`); it is applied per hop on the sender
-  path via `orTimeout` (`RemoteCacheClient.java:468`), so a silent peer fails the request with
+- **Timeout** — each verb has a per-request budget (default 10 s, `RemoteCacheClient.java:108`;
+  budget-taking constructor `RemoteCacheClient.java:152`); it is applied per hop on the sender
+  path via `orTimeout` (`RemoteCacheClient.java:570`), so a silent peer fails the request with
   `java.util.concurrent.TimeoutException` as the *terminal* cause (carried under an unchecked
-  wrapper — `RemoteCacheClient.java:555-580`) rather than hanging.
+  wrapper — `RemoteCacheClient.java:653-679`) rather than hanging.
 - **Leader tracking** — discovery probes bootstrap nodes, follows the redirect hint, and never
-  dials the same node twice in one verb call (anti-loop, `RemoteCacheClient.java:251-352`; the
-  hint fast-path is `attemptWrite` at `RemoteCacheClient.java:415-418`).
+  dials the same node twice in one verb call (anti-loop, `RemoteCacheClient.java:353-479`; the
+  hint fast-path is `attemptWrite` at `RemoteCacheClient.java:517-521`).
+- **Leader-failure recovery** — a failed hop abandons the leadership claim (and drops the cached
+  side when it timed out), and the *same* verb call rotates to the next candidate — leader first,
+  then bootstrap order, each node at most once — instead of pinning the client to a dead or
+  silent node (writes: `RemoteCacheClient.java:505-542`; reads: `RemoteCacheClient.java:220-310`;
+  exercised by `RemoteCacheClientTest.java:386,462`). A failed call is typed and retryable; a
+  subsequent call re-discovers.
 
 ### Non-Java / wire-protocol clients
 
@@ -185,14 +191,21 @@ work).
   idempotent, so retrying is safe (§2).
 - **1 of 3 nodes down: everything still works.** With a quorum pair, the surviving nodes elect a
   new leader and keep committing (N4 in `NETWORKING.md:202-204`; exercised by
-  `RemoteCacheClientTest.java:253,293,386` — interrupting the current leader and verifying the
-  client's put/get still resolve after re-discovery).
+  `RemoteCacheClientTest.java:257,297,392` — interrupting the current leader and verifying the
+  client's put/get still resolve after re-discovery; the read path specifically by
+  `RemoteCacheClientTest.java:462` — a sealed leader death re-elects and the *next* read is
+  served by a live node within one call).
 - **Reads are unaffected by a leader change** — they come from each node's local committed view
   (`DistributedCache.java:38-41`); only leader-dependent ops (writes) stall for the election
   window.
 - **The client self-recovers.** On a `NoLeaderException` the client re-probes the bootstrap set
-  (`RemoteCacheClient.java:251-278`). A redirected or dead leader is followed to the hinted node
-  (`attemptWrite`, `RemoteCacheClient.java:403-443`) without a full re-discovery.
+  (`RemoteCacheClient.java:353-380`). A redirected or dead leader is followed to the hinted node
+  (`attemptWrite`, `RemoteCacheClient.java:494-542`) without a full re-discovery. Reads are no
+  exception: a read the confirmed leader never answers (a silent partition, a hung process)
+  abandons the stale claim — and, when it timed out, drops the cached side — and the *same* call
+  rotates to the next live candidate, so a client that pinned a dead primary recovers in one
+  call instead of timing out against it forever (`RemoteCacheClient.java:220-310`,
+  `RemoteCacheClientTest.java:462`).
 
 ### What to retry, and when
 
@@ -200,12 +213,12 @@ work).
 |---|---|---|
 | No leader found | `NoLeaderException` (typed, `lib/cache/NoLeaderException.java:13`) | **Retry** — the client re-discovers on the next verb call |
 | Peer silent past budget | `TimeoutException` | **Retry** with backoff — the op may have committed (safe: idempotent verbs) |
-| Client closed | `IllegalStateException` | **Do not retry** — `close()` was called (`RemoteCacheClient.java:588-605`, `RemoteCacheClientTest.java:256-258`) |
+| Client closed | `IllegalStateException` | **Do not retry** — `close()` was called (`RemoteCacheClient.java:685-707`, `RemoteCacheClientTest.java:268-274`) |
 | Bad argument | `IllegalArgumentException` | **Do not retry** — programmer error |
 
 Recommended caller policy: small bounded retry with jitter (e.g. ≤ 3 attempts, back starting at
 ~100 ms), **only** on `NoLeaderException` / `TimeoutException`. `CompletableFuture` failures
-are wrapped in `RuntimeException` (`RemoteCacheClient.java:571-580` — `unwrap`), so inspect the
+are wrapped in `RuntimeException` (`RemoteCacheClient.java:665-679` — `unwrap`), so inspect the
 cause.
 
 ### Hard boundary — read this before claiming "durable"
