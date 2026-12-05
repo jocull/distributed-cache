@@ -735,15 +735,18 @@ public final class ProcessCluster implements AutoCloseable {
 
     /**
      * The driver's progress heartbeats ({@code WorkloadDriver: progress … get=<n> …}) mined from
-     * the client's <em>live</em> stdout, in log order — the phase-P4 overlap bar counts the
-     * resolved GETs between the last sample at-or-before the kill and the first sample at
-     * least 1 s past it (that gap brackets the kill, so a positive delta is "reads resolved
-     * while the cluster was being killed"). Snapshot cap generous: the live buffer holds the
-     * whole run, and a healthy 30 s bench is far under it even at DEBUG volume.
+     * the client's <em>live</em> log stream — both stdout and stderr, merged in log order (both
+     * stamps are wall-clock, so a timestamp sort is the merge). Under the log-channel contract
+     * ({@code src/main/resources/logback.xml} routes slf4j to stderr, data to stdout) the
+     * heartbeats land on stderr; scanning both keeps this channel-agnostic. The phase-P4 overlap
+     * bar counts the resolved GETs between the last sample at-or-before the kill and the first
+     * sample at least 1 s past it (that gap brackets the kill, so a positive delta is "reads
+     * resolved while the cluster was being killed"). Snapshot cap generous: the live buffer holds
+     * the whole run, and a healthy 30 s bench is far under it even at DEBUG volume.
      */
     public List<ProgressSample> progressSamples(ClientHandle handle) {
         final List<ProgressSample> samples = new ArrayList<>();
-        for (String line : handle.outSnapshot(8_000_000).split("\n", -1)) {
+        for (String line : (handle.outSnapshot(8_000_000) + "\n" + handle.errSnapshot(8_000_000)).split("\n", -1)) {
             final Matcher m = PROGRESS_LINE.matcher(line);
             if (m.find()) {
                 final long ts = timestampOf(line);
@@ -752,31 +755,40 @@ public final class ProcessCluster implements AutoCloseable {
                 }
             }
         }
+        samples.sort(Comparator.comparingLong(ProgressSample::tsMs));
         return samples;
     }
 
     /**
      * Waits until the first {@code HH:mm:ss.SSS} timestamped line appears in the client's live
-     * stdout and returns its ms-since-midnight stamp — the chaos-timing anchor: the bench
-     * client's DEBUG logs begin the moment the driver dispatches (the {@link ClientMain}
-     * bootstrap + first socket open), while the {@code WorkloadDriver} itself logs no start
-     * marker. JVM startup skew is therefore irrelevant: the kill fires relative to what the
-     * client actually logged, not to when its JVM was spawned.
+     * log stream — scanning both stdout and stderr and returning the earliest stamp — the
+     * chaos-timing anchor: the bench client's slf4j logs begin the moment the driver dispatches
+     * (the first {@code WorkloadDriver: progress} heartbeat at ~500 ms, the {@code WorkloadDriver}
+     * itself logs no start marker), so the anchor is the first heartbeat. JVM startup skew is
+     * therefore irrelevant: the kill fires relative to what the client actually logged, not to
+     * when its JVM was spawned. (Under the log-channel contract — {@code logback.xml} routes
+     * slf4j to stderr — the anchor lives on stderr; scanning both streams keeps this
+     * channel-agnostic.)
      *
      * @throws AssertionError if no timestamped line appears within {@code deadlineMillis}
      */
     public long awaitFirstLogTimestamp(ClientHandle handle, long deadlineMillis) {
         final long deadline = System.nanoTime() + deadlineMillis * 1_000_000L;
         while (true) {
-            for (String line : handle.outSnapshot(64_000).split("\n", -1)) {
+            long first = -1;
+            for (String line : (handle.outSnapshot(64_000) + "\n" + handle.errSnapshot(64_000)).split("\n", -1)) {
                 final long ts = timestampOf(line);
-                if (ts >= 0) {
-                    return ts;
+                if (ts >= 0 && (first < 0 || ts < first)) {
+                    first = ts;
                 }
+            }
+            if (first >= 0) {
+                return first;
             }
             if (System.nanoTime() >= deadline) {
                 throw new AssertionError(scenario + ": no timestamped log line from client " + handle.tag
-                        + " within " + deadlineMillis + " ms — stderr: " + handle.errSnapshot(2_000));
+                        + " within " + deadlineMillis + " ms — stdout: " + handle.outSnapshot(2_000)
+                        + " — stderr: " + handle.errSnapshot(2_000));
             }
             sleepMillis(100);
         }

@@ -1,0 +1,29 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!--
+  Log-channel contract for every JVM of this project: user-facing data goes to
+  stdout, log output goes to stderr.
+
+  - design/REDIS-CLI.md §4 (D4) promises one-shot mode "stdout is data only";
+    the same discipline applies to the older ClientMain and to any script
+    consuming either CLI's stdout.
+  - bin/demo3nodes.sh (2>&1) and ProcessCluster (redirectErrorStream(true))
+    already merge stderr into their node logs, so nothing depends on log lines
+    reaching stdout.
+
+  Root level is INFO: "node up: … state=LEADER" and "Became leader of term N"
+  — the lines both demo3nodes.sh and ProcessCluster parse out of node logs —
+  are INFO; the raft heartbeat/vote chatter is DEBUG and would otherwise drown
+  every log (a 30 s bench at 100 ops/s produced >100k DEBUG lines in one run).
+-->
+<configuration>
+    <appender name="CONSOLE" class="ch.qos.logback.core.ConsoleAppender">
+        <target>System.err</target>
+        <encoder>
+            <pattern>%d{HH:mm:ss.SSS} [%thread] %-5level %logger{36} - %msg%n</pattern>
+        </encoder>
+    </appender>
+
+    <root level="INFO">
+        <appender-ref ref="CONSOLE"/>
+    </root>
+</configuration>

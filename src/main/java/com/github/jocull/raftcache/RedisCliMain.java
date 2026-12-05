@@ -1,0 +1,789 @@
+package com.github.jocull.raftcache;
+
+import com.github.jocull.raftcache.lib.cache.RemoteCacheClient;
+import com.github.jocull.raftcache.lib.client.DriverOptions;
+import com.github.jocull.raftcache.lib.client.WorkloadDriver;
+import com.github.jocull.raftcache.lib.communication.KeyDataOutput;
+import com.github.jocull.raftcache.lib.raft.NodeStates;
+import com.github.jocull.raftcache.lib.raft.messages.StateResponse;
+import com.github.jocull.raftcache.lib.raft.messages.TermIndex;
+import com.github.jocull.raftcache.lib.topology.NodeAddress;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
+
+import java.io.BufferedReader;
+import java.io.IOException;
+import java.io.InputStreamReader;
+import java.io.PrintStream;
+import java.nio.charset.StandardCharsets;
+import java.time.Duration;
+import java.util.ArrayList;
+import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
+import java.util.List;
+import java.util.Locale;
+import java.util.Map;
+import java.util.Objects;
+import java.util.Optional;
+import java.util.Set;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.ExecutionException;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
+
+/**
+ * The redis-cli-shaped CLI of REDIS-CLI: the command names and response grammar people
+ * already know from {@code redis-cli} ({@code PING}/{@code SET}/{@code GET}/{@code DEL}/
+ * {@code EXPIRE}/{@code INFO}/{@code CLUSTER …}), over the wire verbs this cache actually
+ * carries ({@code put}/{@code get}/{@code delete}/{@code expire} plus the
+ * {@code StateRequest} probe). Where the shapes differ from the real thing, the divergence
+ * is deliberate and documented (design §4): a {@code GET} miss still exits 3 (the D4
+ * scripting contract), {@code DEL}/{@code EXPIRE} reply {@code (status) OK} (the wire does
+ * not report whether the key existed), {@code ECHO} is client-side, and {@code BENCH} is
+ * the shared {@link WorkloadDriver}.
+ *
+ * <p>Surface (design §3):
+ * <pre>
+ * # one-shot (scripting) — exactly one command per process
+ * RedisCliMain --servers &lt;host:port[,host:port...]&gt; [--timeout &lt;iso8601&gt;] &lt;COMMAND&gt; [args]
+ *
+ * # interactive — no command: reads lines until QUIT/EXIT or EOF
+ * RedisCliMain --servers &lt;host:port[,host:port...]&gt; [--timeout &lt;iso8601&gt;]
+ * </pre>
+ *
+ * <p>Command words are case-insensitive ({@code set} ≡ {@code SET}, as in redis); the
+ * arguments after a command are data — positional and case-sensitive.
+ *
+ * <p>Exit codes (design §4) for one-shot mode; the D4 contract of {@link ClientMain} with
+ * redis-styled wording:
+ * <ul>
+ *   <li><b>0</b> — the command succeeded ({@code GET} hit, {@code PING} pong, a finished
+ *       {@code BENCH} run included).</li>
+ *   <li><b>1</b> — the command failed against the cluster (timeout, refused write, no node
+ *       answering) — retryable, as in D4; context + bootstrap on stderr.</li>
+ *   <li><b>2</b> — configuration error before any command ran: missing/malformed
+ *       {@code --servers}/{@code --timeout}, unknown command, wrong arity, an unparseable
+ *       {@code EXPIRE} seconds, a bench flag the shared parser rejects.</li>
+ *   <li><b>3</b> — key absent ({@code GET} miss; {@code (nil)} on stdout).</li>
+ * </ul>
+ *
+ * <p>In the interactive REPL the same commands run on redis-style lines on stdout and the
+ * session <em>continues</em> on any failure — its exit code is always {@link #EXIT_OK};
+ * scripting is what one-shot mode is for. The prompt ({@code <address>> }) is printed only
+ * on a real terminal ({@code System.console() != null}) so piped sessions stay clean.
+ *
+ * <p>Both modes share one executor and one result model: a command either succeeds (the
+ * result line(s)), reports an absent key, or fails (a config fault, exit 2, or a runtime
+ * fault, exit 1). One {@link RemoteCacheClient} per session, built lazily on the first
+ * command that touches the wire ({@code ECHO}/{@code HELP} never build it) and closed
+ * exactly once. {@code BENCH} drives its own per-thread clients through the shared
+ * {@link WorkloadDriver}, as in D4.
+ */
+public final class RedisCliMain {
+    private static final Logger LOGGER = LoggerFactory.getLogger(RedisCliMain.class);
+
+    /** Exit codes (design §4) — the same scriptable set as {@link ClientMain}. */
+    public static final int EXIT_OK = 0;
+    public static final int EXIT_VERB_FAILED = 1;
+    public static final int EXIT_CONFIG_ERROR = 2;
+    public static final int EXIT_KEY_ABSENT = 3;
+
+    private static final String USAGE =
+            "usage: RedisCliMain --servers <host:port[,host:port...]> [--timeout <iso8601>] [COMMAND [args]]\n"
+                    + "  one-shot commands: PING | ECHO <text> | SET <key> <value> | GET <key> | DEL <key> | "
+                    + "EXPIRE <key> <seconds> | INFO | CLUSTER <info|nodes> | BENCH --duration <n> [bench flags] | HELP\n"
+                    + "  interactive: omit COMMAND — reads lines until QUIT/EXIT or EOF";
+
+    private static final List<String> HELP_LINES = List.of(
+            "Commands (command words are case-insensitive; their arguments are data):",
+            "  PING                    liveness probe at the first answering bootstrap node   (status) PONG",
+            "  ECHO <text>             echo <text> back (client-side, no network)",
+            "  SET <key> <value>       store the value under the key                          (status) OK",
+            "  GET <key>               fetch the key's value; absent -> (nil)  [one-shot: exit 3]",
+            "  DEL <key>               remove the key                                         (status) OK",
+            "  EXPIRE <key> <seconds>  set the key's TTL in seconds                           (status) OK",
+            "  INFO                    this node's state: identifier, role, term, indices, cluster view",
+            "  CLUSTER INFO            cluster summary: known nodes, leader, health",
+            "  CLUSTER NODES           one line per known node: address, role, term, indices",
+            "  BENCH --duration <n>    run the shared workload driver (--rate --mix --seed ...)",
+            "  HELP                    this list",
+            "  QUIT / EXIT             end the session (interactive mode only)");
+
+    private RedisCliMain() {
+    }
+
+    // -----------------------------------------------------------------------
+    // Entry points
+    // -----------------------------------------------------------------------
+
+    /**
+     * Entry point: with a command token, run it one-shot and exit with its code; without,
+     * start the interactive REPL (which always exits {@link #EXIT_OK}).
+     */
+    public static void main(String[] args) {
+        final Invocation invocation;
+        try {
+            invocation = parseInvocation(args);
+        } catch (ConfigError e) {
+            System.err.println("RedisCliMain: " + e.getMessage());
+            System.err.println(USAGE);
+            System.exit(EXIT_CONFIG_ERROR);
+            return;
+        }
+        final Session session = new Session(invocation.bootstrap(), invocation.budget());
+        final int code = invocation.command().isEmpty()
+                ? runRepl(session, new BufferedReader(new InputStreamReader(System.in, StandardCharsets.UTF_8)), System.out)
+                : runOneShot(session, invocation.command());
+        System.exit(code);
+    }
+
+    /**
+     * One-shot entry point: run exactly one command and return the process exit code
+     * (design §4). Never throws for a handled outcome — config errors and runtime faults
+     * are both reported (stderr) and mapped to their code. In-process testing calls this
+     * directly, the way D4 tests call {@link ClientMain#run(String...)}.
+     */
+    public static int run(String... argv) {
+        final Invocation invocation;
+        try {
+            invocation = parseInvocation(argv);
+        } catch (ConfigError e) {
+            return configError(e.getMessage());
+        }
+        if (invocation.command().isEmpty()) {
+            return configError("a command is required in one-shot mode (PING | ECHO | SET | GET | DEL | "
+                    + "EXPIRE | INFO | CLUSTER | BENCH | HELP) — omit it to start the interactive REPL");
+        }
+        return runOneShot(new Session(invocation.bootstrap(), invocation.budget()), invocation.command());
+    }
+
+    /**
+     * Interactive entry point: drive the REPL from {@code in}, print its redis-style lines
+     * on {@code out}, and return the session exit code — always {@link #EXIT_OK} (design
+     * §4: the REPL continues on failure; scripting is one-shot mode's job).
+     *
+     * @param bootstrap the {@code --servers} list (non-empty)
+     * @param timeout   the per-request budget; {@code null} → {@link RemoteCacheClient#DEFAULT_REQUEST_TIMEOUT}
+     */
+    public static int repl(List<NodeAddress> bootstrap, Duration timeout, BufferedReader in, PrintStream out) {
+        Objects.requireNonNull(bootstrap, "bootstrap must not be null");
+        if (bootstrap.isEmpty()) {
+            throw new IllegalArgumentException("bootstrap must name at least one host:port");
+        }
+        final Duration budget = timeout == null ? RemoteCacheClient.DEFAULT_REQUEST_TIMEOUT : timeout;
+        return runRepl(new Session(bootstrap, budget), in, out);
+    }
+
+    // -----------------------------------------------------------------------
+    // Invocation parsing (design §3)
+    // -----------------------------------------------------------------------
+
+    /** The parsed globals plus the remaining command tokens (empty → interactive REPL). */
+    private record Invocation(List<NodeAddress> bootstrap, Duration budget, List<String> command) {
+    }
+
+    /** A configuration fault before any command ran — exit 2, or a reported line in the REPL. */
+    private static final class ConfigError extends RuntimeException {
+        ConfigError(String message) {
+            super(message);
+        }
+    }
+
+    /**
+     * Phase 0 (the same shape as {@link ClientMain#run(String...)}): global flags up to
+     * the first non-flag token, which starts the command. A violation is a
+     * {@link ConfigError} — reported with the usage line, exit 2, nothing dials the
+     * cluster.
+     */
+    private static Invocation parseInvocation(String... argv) {
+        int i = 0;
+        String serversRaw = null;
+        Duration timeout = null;
+        for (; i < argv.length; i++) {
+            final String token = argv[i];
+            if (!token.startsWith("--")) {
+                break; // first non-flag = the command
+            }
+            if (i + 1 >= argv.length) {
+                throw new ConfigError(token + " needs a value");
+            }
+            final String value = argv[i + 1];
+            i++; // consume the value
+            switch (token) {
+                case "--servers":
+                    serversRaw = value;
+                    break;
+                case "--timeout":
+                    try {
+                        timeout = Duration.parse(value);
+                    } catch (RuntimeException e) {
+                        throw new ConfigError("--timeout must be an ISO-8601 duration (e.g. PT15S): " + value);
+                    }
+                    if (timeout.isZero() || timeout.isNegative()) {
+                        throw new ConfigError("--timeout must be positive: " + value);
+                    }
+                    break;
+                default:
+                    throw new ConfigError("unknown flag: " + token);
+            }
+        }
+        if (serversRaw == null) {
+            throw new ConfigError("--servers is required");
+        }
+        final List<NodeAddress> bootstrap;
+        try {
+            bootstrap = ClientMain.parseServers(serversRaw); // the shared ServerList parser (REDIS-CLI §3)
+        } catch (ConfigException e) {
+            throw new ConfigError(e.getMessage());
+        }
+        final Duration budget = timeout == null ? RemoteCacheClient.DEFAULT_REQUEST_TIMEOUT : timeout;
+        final List<String> command = List.of(java.util.Arrays.copyOfRange(argv, i, argv.length));
+        return new Invocation(bootstrap, budget, command);
+    }
+
+    // -----------------------------------------------------------------------
+    // Session — one client per one-shot invocation or REPL, built lazily, closed once
+    // -----------------------------------------------------------------------
+
+    private static final class Session {
+        private final List<NodeAddress> bootstrap;
+        private final Duration budget;
+        private RemoteCacheClient client;
+        private RuntimeException constructionFault;
+
+        Session(List<NodeAddress> bootstrap, Duration budget) {
+            this.bootstrap = List.copyOf(bootstrap);
+            this.budget = budget;
+        }
+
+        List<NodeAddress> bootstrap() {
+            return bootstrap;
+        }
+
+        Duration budget() {
+            return budget;
+        }
+
+        /**
+         * The session's client, built on first wire use. A construction fault (an identity
+         * bind failure, in practice) is remembered so a retry reports the same cause
+         * instead of re-attributing it.
+         */
+        RemoteCacheClient client() {
+            if (constructionFault != null) {
+                throw constructionFault;
+            }
+            if (client == null) {
+                try {
+                    client = new RemoteCacheClient(bootstrap, budget);
+                } catch (RuntimeException e) {
+                    constructionFault = e;
+                    throw e;
+                }
+            }
+            return client;
+        }
+
+        void close() {
+            if (client != null) {
+                client.close(); // idempotent; the session ends here
+            }
+        }
+    }
+
+    // -----------------------------------------------------------------------
+    // The executor — one result model for both modes
+    // -----------------------------------------------------------------------
+
+    private enum Kind {
+        OK, NIL, CONFIG, ERROR
+    }
+
+    /**
+     * One command's outcome: {@code OK} with its result line(s); {@code NIL} (a {@code GET}
+     * miss — {@code (nil)} on stdout, exit 3 in one-shot); or a fault — {@code CONFIG}
+     * (exit 2: before any command ran) vs. {@code ERROR} (exit 1: retryable).
+     */
+    private record Outcome(Kind kind, List<String> lines, String message) {
+        static Outcome ok(List<String> lines) {
+            return new Outcome(Kind.OK, List.copyOf(lines), null);
+        }
+
+        static Outcome nil() {
+            return new Outcome(Kind.NIL, List.of(), null);
+        }
+
+        static Outcome config(String message) {
+            return new Outcome(Kind.CONFIG, List.of(), message);
+        }
+
+        static Outcome error(String message) {
+            return new Outcome(Kind.ERROR, List.of(), message);
+        }
+    }
+
+    /**
+     * One-shot mode (design §4): the result line(s) on stdout — the data channel only —
+     * faults on stderr with context; the exit code carries the contract.
+     */
+    private static int runOneShot(Session session, List<String> tokens) {
+        // Deliberately not final: javac 25 rejects `final` locals assigned in both
+        // try and catch (definite-assignment regression), and both branches assign.
+        Outcome outcome;
+        try {
+            outcome = execute(session, tokens);
+        } catch (RuntimeException e) {
+            // A client-construction fault or an unmodelled executor fault: a runtime
+            // failure (exit 1, retryable), never a config one.
+            outcome = Outcome.error(e.getClass().getSimpleName() + ": " + e.getMessage());
+        } finally {
+            session.close();
+        }
+        if (outcome.kind() == Kind.OK) {
+            outcome.lines().forEach(line -> System.out.println(line));
+            return EXIT_OK;
+        }
+        if (outcome.kind() == Kind.NIL) {
+            System.out.println("(nil)");
+            return EXIT_KEY_ABSENT;
+        }
+        if (outcome.kind() == Kind.CONFIG) {
+            return configError(outcome.message());
+        }
+        return verbFailed(tokens.get(0), session.bootstrap(), outcome.message());
+    }
+
+    /**
+     * Interactive mode (design §4): redis-style results on stdout, the session CONTINUES
+     * on any fault (reported as a {@code (error)} line), and it always exits
+     * {@link #EXIT_OK}. The prompt is printed only on a real terminal so piped sessions
+     * and captured output stay clean.
+     */
+    private static int runRepl(Session session, BufferedReader in, PrintStream out) {
+        final String prompt = session.bootstrap().get(0).getAddress() + "> ";
+        final boolean terminal = System.console() != null;
+        try {
+            while (true) {
+                if (terminal) {
+                    out.print(prompt);
+                    out.flush();
+                }
+                final String line;
+                try {
+                    line = in.readLine();
+                } catch (IOException e) {
+                    out.println("(error) stdin read failed: " + e.getMessage());
+                    break;
+                }
+                if (line == null) {
+                    break; // EOF / Ctrl-D ends the session
+                }
+                final List<String> tokens;
+                try {
+                    tokens = tokenize(line);
+                } catch (IllegalArgumentException bad) {
+                    out.println("(error) " + bad.getMessage());
+                    continue;
+                }
+                if (tokens.isEmpty()) {
+                    continue;
+                }
+                final String command = tokens.get(0).toUpperCase(Locale.ROOT);
+                if (command.equals("QUIT") || command.equals("EXIT")) {
+                    break; // REPL-only verbs (design §2)
+                }
+                final Outcome outcome;
+                try {
+                    outcome = execute(session, tokens);
+                } catch (RuntimeException e) {
+                    out.println("(error) " + e.getClass().getSimpleName() + ": " + e.getMessage());
+                    continue; // a fault is data in a session — keep going
+                }
+                switch (outcome.kind()) {
+                    case OK -> outcome.lines().forEach(out::println);
+                    case NIL -> out.println("(nil)");
+                    case CONFIG, ERROR -> out.println("(error) " + outcome.message());
+                    default -> {
+                        // unreachable: Kind is closed and every case above is covered
+                    }
+                }
+            }
+        } finally {
+            session.close();
+        }
+        return EXIT_OK;
+    }
+
+    /**
+     * The shared executor (design §2). Local commands ({@code HELP}/{@code ECHO}) never
+     * touch the wire; {@code BENCH} drives its own per-thread clients through the shared
+     * {@link WorkloadDriver}; the rest run on the session's client, each join budgeted to
+     * the per-request timeout. Command words are case-insensitive; arguments are data.
+     */
+    private static Outcome execute(Session session, List<String> tokens) {
+        final String command = tokens.get(0).toUpperCase(Locale.ROOT);
+        final List<String> args = List.copyOf(tokens.subList(1, tokens.size()));
+
+        switch (command) {
+            case "HELP":
+                return Outcome.ok(HELP_LINES);
+            case "ECHO":
+                // Client-side (design §4.3): the session liveness check — arguments are
+                // joined, so REPL typing `ECHO hello world` reads back exactly what was typed.
+                if (args.isEmpty()) {
+                    return Outcome.config("ECHO needs: <text>");
+                }
+                return Outcome.ok(List.of(String.join(" ", args)));
+            case "PING":
+                firstPong(session); // throws if no bootstrap node answers
+                return Outcome.ok(List.of("(status) PONG"));
+            case "SET":
+                if (args.size() != 2) {
+                    return Outcome.config("SET needs: <key> <value>");
+                }
+                await(session.client().put(args.get(0), Map.of("value", args.get(1).getBytes(StandardCharsets.UTF_8))),
+                        session, "SET");
+                return Outcome.ok(List.of("(status) OK"));
+            case "GET":
+                if (args.size() != 1) {
+                    return Outcome.config("GET needs: <key>");
+                }
+                final Optional<KeyDataOutput> view = await(session.client().get(args.get(0)), session, "GET");
+                if (view.isEmpty()) {
+                    return Outcome.nil(); // -> (nil), exit 3 in one-shot (design §4.1)
+                }
+                final Map<String, byte[]> data = view.get().getData();
+                if (data.size() == 1) {
+                    // The convention field ("value"): redis serves the value bare.
+                    return Outcome.ok(List.of(ClientMain.renderValue(data.values().iterator().next())));
+                }
+                // A multi-field view (written by another client): name the fields.
+                final List<String> lines = new ArrayList<>(data.size());
+                for (final Map.Entry<String, byte[]> field : data.entrySet()) {
+                    lines.add(field.getKey() + ": " + ClientMain.renderValue(field.getValue()));
+                }
+                return Outcome.ok(lines);
+            case "DEL":
+                if (args.size() != 1) {
+                    return Outcome.config("DEL needs: <key>");
+                }
+                // (status) OK, not an integer: the wire verb is a silent no-op on an
+                // absent key that still completes normally — the cache does not report
+                // whether the key existed (design §4.2).
+                await(session.client().delete(args.get(0)), session, "DEL");
+                return Outcome.ok(List.of("(status) OK"));
+            case "EXPIRE":
+                if (args.size() != 2) {
+                    return Outcome.config("EXPIRE needs: <key> <seconds>");
+                }
+                final long seconds;
+                try {
+                    seconds = Long.parseLong(args.get(1));
+                } catch (NumberFormatException e) {
+                    return Outcome.config("EXPIRE seconds must be an integer: " + args.get(1));
+                }
+                if (seconds < 0) {
+                    return Outcome.config("EXPIRE seconds must be non-negative: " + args.get(1));
+                }
+                await(session.client().expire(args.get(0), Duration.ofSeconds(seconds)), session, "EXPIRE");
+                return Outcome.ok(List.of("(status) OK"));
+            case "INFO":
+                return Outcome.ok(renderInfo(firstPong(session)));
+            case "CLUSTER": {
+                if (args.size() != 1) {
+                    return Outcome.config("CLUSTER needs: <info|nodes>");
+                }
+                final String sub = args.get(0).toUpperCase(Locale.ROOT);
+                final List<Probe> probes = probeAll(session); // design §2 fan-out
+                switch (sub) {
+                    case "INFO":
+                        return Outcome.ok(renderClusterInfo(probes));
+                    case "NODES":
+                        return Outcome.ok(renderClusterNodes(probes));
+                    default:
+                        return Outcome.config("CLUSTER needs: <info|nodes> (got: " + args.get(0) + ")");
+                }
+            }
+            case "BENCH":
+                return runBench(session, args);
+            case "QUIT":
+            case "EXIT":
+                return Outcome.config("QUIT/EXIT end the interactive session only — in one-shot mode the process exits after the command");
+            default:
+                return Outcome.config("unknown command: " + tokens.get(0) + " (HELP lists the commands)");
+        }
+    }
+
+    // -----------------------------------------------------------------------
+    // Diagnostics — the state probe and its renderings (design §2/§5)
+    // -----------------------------------------------------------------------
+
+    /**
+     * {@code PING}/{@code INFO} target (design §2): probe every bootstrap node in
+     * parallel and return the FIRST success in bootstrap order — "the first bootstrap
+     * node that answers". A state probe is role-agnostic on the node side, so no leader
+     * is needed and no discovery loop can hold the join. If none answers, the last
+     * failure propagates as the command's fault.
+     */
+    private static StateResponse firstPong(Session session) {
+        final List<CompletableFuture<StateResponse>> probes = new ArrayList<>(session.bootstrap().size());
+        for (final NodeAddress node : session.bootstrap()) {
+            probes.add(session.client().state(node));
+        }
+        RuntimeException last = null;
+        for (final CompletableFuture<StateResponse> probe : probes) {
+            try {
+                return await(probe, session, "PING");
+            } catch (RuntimeException e) {
+                last = e;
+            }
+        }
+        throw last;
+    }
+
+    /** One node and the probe result there (absent when the node did not answer). */
+    private record Probe(NodeAddress address, Optional<StateResponse> state) {
+    }
+
+    /**
+     * The {@code CLUSTER} fan-out (design §2): the node set is the union of
+     * {@code --servers} and the {@code cluster} views the first wave reports (the same
+     * widening discovery does internally). Each node is probed once, in parallel, bounded
+     * by the per-request budget; a node that does not answer is rendered
+     * {@code state: ? (unreachable)} — diagnostics report, they do not abstain.
+     */
+    private static List<Probe> probeAll(Session session) {
+        final Set<NodeAddress> seen = new LinkedHashSet<>(session.bootstrap());
+        final List<Probe> results = new ArrayList<>(session.bootstrap().size());
+        collect(session, session.bootstrap(), results);
+
+        final List<NodeAddress> widened = new ArrayList<>();
+        for (final Probe probe : results) {
+            probe.state().ifPresent(reply -> {
+                for (final NodeAddress candidate : reply.getCluster()) {
+                    if (seen.add(candidate)) {
+                        widened.add(candidate);
+                    }
+                }
+            });
+        }
+        if (!widened.isEmpty()) {
+            collect(session, widened, results);
+        }
+        return results;
+    }
+
+    private static void collect(Session session, List<NodeAddress> targets, List<Probe> results) {
+        final Map<NodeAddress, CompletableFuture<StateResponse>> pending = new LinkedHashMap<>();
+        for (final NodeAddress target : targets) {
+            pending.put(target, session.client().state(target));
+        }
+        for (final Map.Entry<NodeAddress, CompletableFuture<StateResponse>> entry : pending.entrySet()) {
+            // (not final — same javac-25 definite-assignment quirk as in runOneShot)
+            Optional<StateResponse> state;
+            try {
+                state = Optional.of(await(entry.getValue(), session, "CLUSTER"));
+            } catch (RuntimeException unreachable) {
+                state = Optional.empty(); // report the gap, do not fail the command
+            }
+            results.add(new Probe(entry.getKey(), state));
+        }
+    }
+
+    /**
+     * {@code INFO} (design §2): the redis {@code # section} block, describing the probed
+     * node from its own view.
+     */
+    private static List<String> renderInfo(StateResponse reply) {
+        final List<String> lines = new ArrayList<>();
+        lines.add("# node");
+        lines.add("identifier: " + reply.getIdentifier().getId());
+        lines.add("address: " + reply.getIdentifier().getNodeAddress().getAddress());
+        lines.add("state: " + reply.getState());
+        lines.add("term: " + reply.getTerm());
+        lines.add("current_index: " + renderTermIndex(reply.getCurrentTermIndex()));
+        lines.add("committed_index: " + renderTermIndex(reply.getCommittedTermIndex()));
+        lines.add("cluster_size: " + reply.getCluster().size());
+        lines.add("cluster: " + addresses(reply.getCluster()));
+        return lines;
+    }
+
+    /**
+     * {@code CLUSTER INFO} (design §2): the redis summary lines — known nodes, leader,
+     * health. The health rule is honest for this system: the cache is a single logical
+     * key space, so it is {@code ok} exactly when one and only one probed node reports
+     * leadership. (There is deliberately no {@code cluster_size} line: in redis it is a
+     * shard count, and this cache has no shards — the per-node {@code INFO} view already
+     * reports the member count where it is real data.)
+     */
+    private static List<String> renderClusterInfo(List<Probe> probes) {
+        final List<StateResponse> states = new ArrayList<>();
+        for (final Probe probe : probes) {
+            probe.state().ifPresent(states::add);
+        }
+        final long leaders = states.stream().filter(r -> r.getState() == NodeStates.LEADER).count();
+        final List<String> lines = new ArrayList<>();
+        lines.add("cluster_known_nodes: " + probes.size());
+        lines.add("cluster_state: " + (leaders == 1 ? "ok" : "fail"));
+        for (final StateResponse reply : states) {
+            if (reply.getState() == NodeStates.LEADER) {
+                lines.add("cluster_leader: " + reply.getIdentifier().getNodeAddress().getAddress()
+                        + " (term " + reply.getTerm() + ")");
+            }
+        }
+        return lines;
+    }
+
+    /**
+     * {@code CLUSTER NODES} (design §2): one line per known node — address, role, term,
+     * indices — a node that did not answer rendered {@code state: ? (unreachable)}.
+     */
+    private static List<String> renderClusterNodes(List<Probe> probes) {
+        final List<String> lines = new ArrayList<>(probes.size());
+        for (final Probe probe : probes) {
+            if (probe.state().isEmpty()) {
+                lines.add(probe.address().getAddress() + " state: ? (unreachable)");
+                continue;
+            }
+            final StateResponse reply = probe.state().get();
+            lines.add(probe.address().getAddress() + " " + reply.getState()
+                    + " term=" + reply.getTerm()
+                    + " current_index=" + renderTermIndex(reply.getCurrentTermIndex())
+                    + " committed_index=" + renderTermIndex(reply.getCommittedTermIndex()));
+        }
+        return lines;
+    }
+
+    // -----------------------------------------------------------------------
+    // bench — the shared WorkloadDriver (harness parity, as in D4)
+    // -----------------------------------------------------------------------
+
+    private static Outcome runBench(Session session, List<String> args) {
+        final DriverOptions options;
+        try {
+            options = DriverOptions.fromFlags(args.toArray(new String[0]));
+        } catch (IllegalArgumentException e) {
+            // The shared parser rejects unknown flags / malformed values / a missing
+            // --duration: all configuration, all before a client is built → exit 2.
+            return Outcome.config(e.getMessage());
+        }
+        try {
+            final WorkloadDriver driver = new WorkloadDriver(session.bootstrap(), options, WorkloadDriver.Listener.NOOP);
+            final WorkloadDriver.RunReport report = driver.run();
+            return Outcome.ok(List.of("BenchReport " + report));
+        } catch (RuntimeException e) {
+            // The driver reports workload outcomes as counts; a fault escaping it is a
+            // runtime failure → exit 1 with context.
+            return Outcome.error(e.getClass().getSimpleName() + ": " + e.getMessage());
+        }
+    }
+
+    // -----------------------------------------------------------------------
+    // Helpers
+    // -----------------------------------------------------------------------
+
+    /**
+     * Joins the command's future under the session's per-request budget: on expiry the
+     * future is cancelled and the failure surfaces like any command fault (one-shot must
+     * always terminate; a session must keep moving). Unwraps the future's cause so a
+     * node-side failure keeps its own type and message in the report.
+     */
+    private static <T> T await(CompletableFuture<T> future, Session session, String command) {
+        final Duration budget = session.budget();
+        try {
+            return future.get(budget.toMillis(), TimeUnit.MILLISECONDS);
+        } catch (TimeoutException e) {
+            future.cancel(true);
+            throw new IllegalStateException(
+                    command + " did not complete within " + budget + " (the per-request budget)", e);
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            throw new IllegalStateException(command + " interrupted", e);
+        } catch (ExecutionException e) {
+            final Throwable cause = e.getCause() == null ? e : e.getCause();
+            if (cause instanceof RuntimeException re) {
+                throw re;
+            }
+            throw new IllegalStateException(cause);
+        }
+    }
+
+    /**
+     * Splits one REPL line on whitespace; single- or double-quoted tokens group the
+     * characters in between (no escape sequences — a corner case the cache does not
+     * special-case either). A blank line gives an empty list; an unterminated quote is an
+     * {@link IllegalArgumentException} (reported; the session continues).
+     */
+    static List<String> tokenize(String line) {
+        final List<String> tokens = new ArrayList<>();
+        final StringBuilder current = new StringBuilder();
+        char quote = 0;
+        boolean started = false;
+        for (int i = 0; i < line.length(); i++) {
+            final char c = line.charAt(i);
+            if (quote != 0) {
+                if (c == quote) {
+                    quote = 0;
+                } else {
+                    current.append(c);
+                }
+            } else if (c == '\'' || c == '"') {
+                quote = c;
+                started = true;
+            } else if (Character.isWhitespace(c)) {
+                if (started) {
+                    tokens.add(current.toString());
+                    current.setLength(0);
+                    started = false;
+                }
+            } else {
+                current.append(c);
+                started = true;
+            }
+        }
+        if (quote != 0) {
+            throw new IllegalArgumentException("unterminated quote in line: " + line);
+        }
+        if (started) {
+            tokens.add(current.toString());
+        }
+        return tokens;
+    }
+
+    /** A {@code TermIndex} as {@code term/index} (redis-style compact index). */
+    private static String renderTermIndex(TermIndex index) {
+        if (index == null) {
+            return "?";
+        }
+        return index.getTerm() + "/" + index.getIndex();
+    }
+
+    private static String addresses(List<NodeAddress> cluster) {
+        final StringBuilder sb = new StringBuilder();
+        for (int i = 0; i < cluster.size(); i++) {
+            if (i > 0) {
+                sb.append(',');
+            }
+            sb.append(cluster.get(i).getAddress());
+        }
+        return sb.toString();
+    }
+
+    // -----------------------------------------------------------------------
+    // Reporting (stderr only in one-shot — stdout stays the command's data channel)
+    // -----------------------------------------------------------------------
+
+    private static int configError(String detail) {
+        System.err.println("RedisCliMain: " + detail);
+        System.err.println(USAGE);
+        return EXIT_CONFIG_ERROR;
+    }
+
+    private static int verbFailed(String command, List<NodeAddress> bootstrap, String context) {
+        LOGGER.error("RedisCliMain: command {} failed: {} (servers={}); retryable — re-run the invocation",
+                command, context, bootstrap);
+        System.err.println("RedisCliMain: command " + command + " failed: " + context);
+        System.err.println("RedisCliMain: servers=" + bootstrap);
+        return EXIT_VERB_FAILED;
+    }
+}
