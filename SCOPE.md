@@ -764,6 +764,21 @@ which stay the detailed record.
     - **Status: done.** The trigger — a first non-JVM client — is what started this, and B's six
       new message types (B §3.1) are born straight into this codec and the IDL.
 
+ 12. **Authentication / identity & TLS — explicit non-goal for v1** *(recorded 2026-12-05 —
+     this was a decision, not a gap; making it visible here so it is never silently dropped)* —
+     No credentials, no TLS, no per-client identity: the wire is raw plaintext TCP (4-byte-BE
+     length frame + one protobuf message per frame), and loopback-only deployment is a
+     **convention, not an enforcement** — a cluster on an untrusted network is out of scope.
+     Decision record: `design/REMOTE-CLIENT-B-CLIENT-RPC.md:222` ("Decision (2026-11-25): no
+     auth in v1"), carried as a deferral in `design/REMOTE-CLIENT-D-PROCESS-BOUNDARY.md:353`
+     ("No credentials in the handshake; raw TCP. Fine for localhost v1; a `Handshake` extension
+     is the natural seam") and as an out-of-scope line in `NETWORKING.md:279` ("TLS /
+     authentication. Out of scope; loopback IT only."). Where a future auth layer would attach:
+     the `Handshake` extension is the recorded seam (`REMOTE-CLIENT-B-CLIENT-RPC.md:224`) —
+     **in front of the wire contract, not inside it**; the cache-op IDL
+     (`src/main/proto/wire.proto:245-281`, oneof entries `wire.proto:375-380`) is unchanged by
+     any auth design.
+
 ## Test evidence
 
 Counts are `mvn -B test` totals over the whole module. `RaftNodeTest` is parameterized (5
