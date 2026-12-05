@@ -10,6 +10,7 @@ import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
@@ -34,8 +35,9 @@ import java.util.concurrent.TimeUnit;
  *       restart(slot)} at fixed fractions of the run's duration — deterministic by
  *       construction (§4: phase fractions, never wall-clock) — with the rounds spread from
  *       just past the ramp (0.12) to the burst window (0.93 / 0.97), so "hold steady" is
- *       the gaps between rounds; the victim slot of each round is a seeded-RNG pick (a mix
- *       of leader and follower victims — killing the leader is the hardest case);</li>
+ *       the gaps between rounds; the victim of each round is a seeded permutation of the
+ *       three slots, so every node is killed and reborn exactly once (a mix of leader and
+ *       follower victims — leader-kill is the hardest case, covered head-on by H1);</li>
  *   <li><b>after each round</b> (measured right after the {@code restart}, while the soak is
  *       still flowing): the cluster is back to a leader and there is at most one leader per
  *       term — the round's latched record-don't-throw outcome (a faulting round must never
@@ -76,7 +78,7 @@ class OutProcessS6Test {
     /** R = 3 rounds — fixed in the OOP matrix (the in-JVM suite's {@code -Dstress.repeat} valve is that suite's). */
     private static final int ROUNDS = 3;
 
-    /** Fixed seed for the per-round victim picks — deterministic chaos (§4), same sequence every run. */
+    /** Fixed seed for the victim permutation — deterministic chaos (§4), same kill order every run. */
     private static final long VICTIM_SEED = 0x5E6D_0003L;
 
     /**
@@ -151,14 +153,16 @@ class OutProcessS6Test {
             }
 
             if (driverStart >= 0) {
-                // One victim per round, picked by the seeded RNG (deterministic). Every round
-                // ends in a restart, so all three slots are up at the start of each round —
-                // any slot is a legal victim, leader included.
-                final List<Integer> slots = List.of(PORT_A, PORT_B, PORT_C);
-                final Random victims = new Random(VICTIM_SEED);
+                // One victim per round, a seeded PERMUTATION of the three slots (deterministic):
+                // every node is killed and reborn exactly once, so the churn spans leader and
+                // follower victims (whichever node the election made leader at the moment of the
+                // kill) rather than re-picking one slot every round. Every round ends in a
+                // restart, so all three slots are up at the start of each round.
+                final List<Integer> slots = new ArrayList<>(List.of(PORT_A, PORT_B, PORT_C));
+                Collections.shuffle(slots, new Random(VICTIM_SEED));
                 final List<RoundBars> bars = new ArrayList<>();
                 for (int r = 0; r < ROUNDS; r++) {
-                    final int victim = slots.get(victims.nextInt(slots.size()));
+                    final int victim = slots.get(r % slots.size());
                     final int round = r + 1;
 
                     // -- Kill: SIGKILL (unclean — bypasses the shutdown hook; the rebirth on
