@@ -1,47 +1,134 @@
 What is this?
-================
+===============
 
-A crazy experiment to see if I can throw together a distributed data map with a few goals:
+A distributed data map with a few goals:
 
 - Very simple API
   - It will only support a few operations to get and set data
   - Ability to expire data out of the map to a consistent store (synchronously)
 - Safe and consistent data handling
   - Strongly consistent reads
-  - Writes that completely succeed or completely fail - no acknowledged writes lost even in node failure
+  - Writes that completely succeed or completely fail — no acknowledged writes lost even in node failure
   - Synchronous replication for failover consistency ([Raft protocol](https://raft.github.io/))
 - Code kept as simple, understandable, and maintainable as possible
   - Clear locking where necessary
   - Immutable data structures wherever possible
-    - Data that doesn't change is safer and more understandable
-    - Prefer on-heap memory to support frequent allocation and replacement of immutable structures
-    - Let the garbage collector do what it does best
-      - Be aware that G1 GC may not do well with [humongous object allocations](https://dzone.com/articles/whats-wrong-with-big-objects-in-java)
-      - Possibly experiment with [ZGC](https://wiki.openjdk.org/display/zgc/Main) if pause times or large objects become problematic
+  - Let the garbage collector do what it does best
 - Mesh network clustering
   - Simple topology discovery mechanisms
   - Support replications, failovers, rebalancing partitions
 
-But will it blend?
-=====================
+What exists today
+=================
 
-All of these are stretch goals and are probably crazy. I have no idea if I'll ever finish this.
+Phases 1–4 of the development plan below are **landed and green**: a Raft core over
+real sockets, a single-shard cache state machine, a wire protocol (protobuf,
+`src/main/proto/wire.proto`), a `put`/`get`/`delete`/`expire` client API, dynamic
+membership (join/leave as replicated log entries), snapshots/log-compaction, and a
+chaos + soak test bar (558 tests, 0 failures — see `design/HARDENING-PLAN.md`).
+
+Quick start
+===========
+
+Requirements: JDK 17+ (any newer works), Maven. All builds below run offline (`-o`);
+the project needs no network to build.
+
+**1. Build**
+
+```sh
+mvn -o -B package            # → target/raftcache-0.1-SNAPSHOT.jar
+mvn -o -B test               # the full suite (long: soak + chaos included)
+```
+
+**2. Start a live 3-node cluster and use it from an external client** — one command
+(`bin/demo3nodes.sh`): builds, starts three `NodeMain` processes on ports 9101–9103,
+runs a `put`/`get`/`expire`/`delete` journey against it, **kills the leader** and
+verifies the surviving quorum still accepts and serves writes, runs a seeded bench,
+and tears down cleanly:
+
+```sh
+bin/demo3nodes.sh                  # or PORT_BASE=9201 bin/demo3nodes.sh
+```
+
+A manual multi-process cluster (three long-lived `NodeMain` processes) and the exact
+`ClientMain` one-shot CLI (`put | get | delete | expire | bench`) are in
+`OPERATIONS.md` §1.
+
+**3. Connect from your own service (Java)** — `RemoteCacheClient` is the external
+client surface; any bootstrap subset works (discovery fills in the rest):
+
+```java
+var client = new com.github.jocull.raftcache.lib.cache.RemoteCacheClient(
+        List.of(new NodeAddress("127.0.0.1:9101"),
+                new NodeAddress("127.0.0.1:9102"),
+                new NodeAddress("127.0.0.1:9103")));
+
+client.put("k", Map.of("f", new byte[] { 1, 2, 3 })).get();   // commits + applies before completing
+client.get("k");                                              // Optional; absent/expired → empty, not an error
+client.delete("k").get();
+client.expire("k", Duration.ofSeconds(10)).get();
+client.close();                                                // idempotent
+```
+
+All four verbs are idempotent, so a failed call is **safe to retry blindly**; a silent
+peer surfaces as a typed `TimeoutException`, never a hang (default budget 10 s).
+Semantics, retry table, and the failure boundary are in `OPERATIONS.md` §2 and §4.
+
+**Non-Java clients** — the wire is raw TCP + 4-byte big-endian length prefix + one
+protobuf message per frame (not gRPC, not HTTP), and the IDL is the shared contract:
+the cache operations live at `src/main/proto/wire.proto:245-281` (frozen field
+numbers). The jar ships `wire.proto`; framing details are in `NETWORKING.md`.
+
+Guarantees and the hard boundary
+================================
+
+- **Apply-then-ack**: an acknowledged write is committed by a majority *and* applied —
+  read-your-own-write holds, and no acknowledged write is ever lost.
+- **1 of 3 nodes down, everything works**: the surviving quorum elects a new leader
+  and keeps committing; reads are served from each node's local committed view.
+- **Durability is Raft-committed, not disk**: the log is in-memory. A node crash
+  loses its unreplicated tail; a *quorum* loss is unrecoverable in software. This is
+  a deliberate deferral, not a gap — `OPERATIONS.md` §4 states the boundary.
+
+Non-goals (deliberate, for this branch)
+========================================
+
+- **No authentication, no TLS, no per-client identity.** The wire is plaintext; run
+  the cluster only on a trusted network. Decision record:
+  `design/REMOTE-CLIENT-B-CLIENT-RPC.md:222`.
+- **No disk durability** — durability means Raft-committed durability
+  (`design/REMOTE-CLIENT-D-PROCESS-BOUNDARY.md:353`).
+- **Single shard.** Phases 5–6 (partitioning, live repartitioning) are not started.
+- **Membership is programmatic** (replicated log entries, driven in-JVM); there is no
+  join/leave CLI verb yet.
+
+Consuming the artifact
+=======================
+
+`com.github.jocull:raftcache:0.1-SNAPSHOT` is **not published** to any remote
+repository (no `distributionManagement` in `pom.xml`). Take the jar from this repo
+(`mvn -o -B package`) or `mvn -o -B install` it into your local repository. The
+`spring-boot-starter-parent` BOM is used for version pinning only — no Spring
+context is involved.
+
+Where to read next
+==================
+
+- `OPERATIONS.md` — start a cluster, connect a client, retry/failure semantics (the ops reference)
+- `SCOPE.md` — the signed-off scope, decisions log, and test-evidence tallies
+- `NETWORKING.md` — the wire protocol, its invariants, and the non-JVM client contract
+- `design/` — the design record: client track (A/B/C/D), stress & chaos (S0–S6, H1),
+  the hardening plan, and the soak post-mortem
 
 Development phases
 =====================
 
-1. Basic Raft protocol
-   - Mock networks for simplicity and ease of testing
-   - Serialization work avoided with simple message classes for development
-   - Tests to create latency, failure scenarios, debug and grow API
-2. Basic state machine, fed by Raft protocol
-    - A simple hash map, fed and maintained by Raft logs
-3. Node communication over network
-    - Serialization work, protocol, message design, connection durability, etc
-4. Non-partitioned distributed cache
-    - A simple single shard implementation
+1. ~~Basic Raft protocol~~ — done (mock networks first, then real sockets)
+2. ~~Basic state machine, fed by Raft protocol~~ — done (a simple hash map, fed and maintained by Raft logs)
+3. ~~Node communication over network~~ — done (protobuf wire protocol, connection durability)
+4. ~~Non-partitioned distributed cache~~ — done (a simple single shard implementation)
 5. Partitioned distributed cache without the ability to repartition
-    - An expansion of the above where sharding is now supported
-    - Avoids any work to live repartition the data because it's complicated
+     - An expansion of the above where sharding is now supported
+     - Avoids any work to live repartition the data because it's complicated
 6. Partitioned distributed cache with the ability to repartition
-    - Complete the above with the ability to finally add and remove shards from the cluster
+     - Complete the above with the ability to finally add and remove shards from the cluster
