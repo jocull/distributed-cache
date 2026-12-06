@@ -17,7 +17,7 @@
 ## 1. The problem (one paragraph)
 
 Today the only way to use the cache is the in-process facade
-`src/main/java/com/github/jocull/raftcache/lib/cache/DistributedCache.java`
+`raftcache-server/src/main/java/com/github/jocull/raftcache/lib/cache/DistributedCache.java`
 (`put` / `delete` / `expire` / `get`). It requires live `RaftNode` Java objects in the **same
 JVM** and — for writes — that the caller is co-located with the leader
 (`RaftNode#submit` refuses anything but a leader). The Phase 3 network work delivered a real

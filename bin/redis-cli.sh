@@ -26,14 +26,19 @@ command -v mvn  >/dev/null 2>&1 || { echo "FAIL: mvn not found on PATH"  >&2; ex
 
 # Build once; reuse target/classes on later invocations (the REPL would pay for
 # a rebuild on every start otherwise).
-if [ ! -d target/classes/com/github ]; then
+if [ ! -d raftcache-cli/target/classes/com/github ]; then
   mvn -o -B compile >/dev/null 2>&1 || mvn -B compile
 fi
 
 DEPS=""
-if mvn -o -B -q dependency:build-classpath -Dmdep.outputFile=target/cp.txt >/dev/null 2>&1 \
-   && [ -s target/cp.txt ]; then
-  DEPS="$(cat target/cp.txt)"
+if mvn -o -B -q dependency:build-classpath -Dmdep.outputFile=target/cp.txt \
+     -pl raftcache-core,raftcache-client,raftcache-cli >/dev/null 2>&1 \
+   && [ -s raftcache-core/target/cp.txt ] \
+   && [ -s raftcache-client/target/cp.txt ] \
+   && [ -s raftcache-cli/target/cp.txt ]; then
+  for m in raftcache-core raftcache-client raftcache-cli; do
+    DEPS="${DEPS:+$DEPS:}$(cat "$m/target/cp.txt")"
+  done
 else
   # the complete src/main runtime closure, hardcoded (same fallback as demo3nodes.sh)
   echo "note: dependency:build-classpath unavailable — using the six-jar closure" >&2
@@ -45,4 +50,5 @@ else
   DEPS="$DEPS:$HOME/.m2/repository/commons-codec/commons-codec/1.15/commons-codec-1.15.jar"
 fi
 
-exec java -cp "target/classes:$DEPS" com.github.jocull.raftcache.RedisCliMain "$@"
+exec java -cp "raftcache-cli/target/classes:raftcache-client/target/classes:raftcache-core/target/classes:$DEPS" \
+  com.github.jocull.raftcache.RedisCliMain "$@"

@@ -10,7 +10,15 @@ on an untrusted network is out of scope. The decision is recorded in
 `design/REMOTE-CLIENT-B-CLIENT-RPC.md:222` ("Decision (2026-11-25): no auth in v1") and
 carried as a deferral in `design/REMOTE-CLIENT-D-PROCESS-BOUNDARY.md:353` and
 `NETWORKING.md:279`. A future auth layer would sit in front of the wire contract
-(`src/main/proto/wire.proto`), not inside it.
+(`raftcache-core/src/main/proto/wire.proto`), not inside it.
+
+**Layout (2026-12-06):** the build is four Maven modules under the `raftcache` root
+(`design/MULTI-MODULE-SPLIT.md`): `raftcache-core` (topology, wire codec, `wire.proto`,
+middleware), `raftcache-client` (`RemoteCacheClient`), `raftcache-server` (the node:
+`NodeMain`, `RaftNode`, cache, events), `raftcache-cli` (the front doors: `ClientMain`,
+`RedisCliMain`). `mvn` runs from the root and builds all four; anything that assembles a
+`java -cp` by hand must now name the modules' `target/classes` directories — the commands
+below do.
 
 ## 1. Start a cluster of ≥ 3 nodes
 
@@ -34,8 +42,9 @@ carried as a deferral in `design/REMOTE-CLIENT-D-PROCESS-BOUNDARY.md:353` and
 
   ```sh
   mvn -o -B compile
-  mvn -o -B dependency:build-classpath -Dmdep.outputFile=target/cp.txt
-  CP="target/classes:$(cat target/cp.txt)"
+  mvn -o -B dependency:build-classpath -Dmdep.outputFile=target/cp.txt \
+       -pl raftcache-core,raftcache-client,raftcache-server
+  CP="raftcache-core/target/classes:raftcache-client/target/classes:raftcache-server/target/classes:raftcache-cli/target/classes:$(paste -sd: raftcache-core/target/cp.txt raftcache-client/target/cp.txt raftcache-server/target/cp.txt)"
   java -cp "$CP" com.github.jocull.raftcache.NodeMain --port 9101 --peers "127.0.0.1:9102,127.0.0.1:9103" --id node-9101 &
   java -cp "$CP" com.github.jocull.raftcache.NodeMain --port 9102 --peers "127.0.0.1:9101,127.0.0.1:9103" --id node-9102 &
   java -cp "$CP" com.github.jocull.raftcache.NodeMain --port 9103 --peers "127.0.0.1:9101,127.0.0.1:9102" --id node-9103 &
@@ -63,8 +72,9 @@ shuts down. Offline build + run:
 
 ```sh
 mvn -o -B compile
-mvn -o -B dependency:build-classpath -Dmdep.outputFile=target/cp.txt
-CP="target/classes:$(cat target/cp.txt)"
+mvn -o -B dependency:build-classpath -Dmdep.outputFile=target/cp.txt \
+     -pl raftcache-core,raftcache-client,raftcache-server
+CP="raftcache-core/target/classes:raftcache-client/target/classes:raftcache-server/target/classes:$(paste -sd: raftcache-core/target/cp.txt raftcache-client/target/cp.txt raftcache-server/target/cp.txt)"
 java -cp "$CP" com.github.jocull.raftcache.Main 3     # N ≥ 1; omit the arg for the default of 3 (Main.java:40, 271-280)
 ```
 
@@ -141,9 +151,10 @@ Semantics (`RemoteCacheClient.java:186-250`):
 The wire contract is **language-neutral**: raw TCP (no HTTP, no gRPC) with a 4-byte
 big-endian length prefix framing one protobuf message per frame — the IDL is the shared
 contract for non-JVM clients (`NETWORKING.md`). The cache operations are the protobuf messages
-at `src/main/proto/wire.proto:245-281`, reachable through the request oneof at
+at `raftcache-core/src/main/proto/wire.proto:245-281`, reachable through the request oneof at
 `wire.proto:375-380` (frozen field numbers — do not renumber). The in-repo codegen target is
-Java, and the jar ships the IDL itself (`wire.proto` inside `target/raftcache-0.1-SNAPSHOT.jar`),
+Java, and the core artifact ships the IDL itself (`wire.proto` inside
+`raftcache-core/target/raftcache-core-0.1-SNAPSHOT.jar`),
 so a client in any protobuf-capable language can speak to a cluster off the IDL plus the
 length-prefix framing described in `NETWORKING.md`.
 
@@ -151,7 +162,7 @@ length-prefix framing described in `NETWORKING.md`.
 
 The membership protocol is **implemented and green** (MEMBERSHIP, done 2026-11-28): a join or
 leave is an ordinary replicated log entry (`ClusterJoinRequest`, wire variant 21 —
-`src/main/proto/wire.proto:384`; RaftLog variant 6 — `wire.proto:122`). The entry carries a
+`raftcache-core/src/main/proto/wire.proto:384`; RaftLog variant 6 — `wire.proto:122`). The entry carries a
 `nodeId`, a `nodeAddress`, and `ClusterOperation.JOIN | LEAVE`
 (`proto/raft/communication/ClusterJoinRequest.java`).
 
@@ -171,7 +182,7 @@ leader.submit(new ClusterJoinRequest()
         .setOperation(ClusterOperation.JOIN));   // or LEAVE
 ```
 
-Evidence: `src/test/java/.../MembershipStage2Test.java:71-90` — cluster grows 3→4 with quorum
+Evidence: `raftcache-server/src/test/java/com/github/jocull/raftcache/MembershipStage2Test.java:71-90` — cluster grows 3→4 with quorum
 following correctly and topology re-derived from the log; `MembershipStage3Test.java:100-116` —
 quorum loss / leader-alone behavior on 3-node clusters.
 

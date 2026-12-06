@@ -231,7 +231,8 @@ public final class ProcessCluster implements AutoCloseable {
             return cp;
         }
         // The demo's §5.1 offline fallback: the complete src/main runtime closure, hardcoded,
-        // under this machine's local repository — plus the already-built target/classes.
+        // under this machine's local repository — plus the four modules' target/classes
+        // (the working directory is raftcache-server, so the sibling modules are ../…).
         final String home = System.getProperty("user.home");
         final List<String> jars = List.of(
                 "ch/qos/logback/logback-classic/1.2.3/logback-classic-1.2.3.jar",
@@ -249,7 +250,12 @@ public final class ProcessCluster implements AutoCloseable {
             }
         }
         LOGGER.warn("{}: surefire classpath unusable for spawned JVMs — using the §5.1 six-jar closure", scenario);
-        return "target/classes:" + jars.stream().map(j -> Path.of(home, ".m2", "repository", j).toString())
+        final String classes = String.join(File.pathSeparator,
+                "target/classes",
+                "../raftcache-core/target/classes",
+                "../raftcache-client/target/classes",
+                "../raftcache-cli/target/classes");
+        return classes + File.pathSeparator + jars.stream().map(j -> Path.of(home, ".m2", "repository", j).toString())
                 .collect(Collectors.joining(File.pathSeparator));
     }
 

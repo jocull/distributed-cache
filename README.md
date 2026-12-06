@@ -23,7 +23,7 @@ What exists today
 
 Phases 1–4 of the development plan below are **landed and green**: a Raft core over
 real sockets, a single-shard cache state machine, a wire protocol (protobuf,
-`src/main/proto/wire.proto`), a `put`/`get`/`delete`/`expire` client API, dynamic
+`raftcache-core/src/main/proto/wire.proto`), a `put`/`get`/`delete`/`expire` client API, dynamic
 membership (join/leave as replicated log entries), snapshots/log-compaction, and a
 chaos + soak test bar (558 tests, 0 failures — see `design/HARDENING-PLAN.md`).
 
@@ -36,7 +36,7 @@ the project needs no network to build.
 **1. Build**
 
 ```sh
-mvn -o -B package            # → target/raftcache-0.1-SNAPSHOT.jar
+mvn -o -B package            # → 4 jars in raftcache-{core,client,server,cli}/target/
 mvn -o -B test               # the full suite (long: soak + chaos included)
 ```
 
@@ -92,7 +92,7 @@ Semantics, retry table, and the failure boundary are in `OPERATIONS.md` §2 and 
 
 **Non-Java clients** — the wire is raw TCP + 4-byte big-endian length prefix + one
 protobuf message per frame (not gRPC, not HTTP), and the IDL is the shared contract:
-the cache operations live at `src/main/proto/wire.proto:245-281` (frozen field
+the cache operations live at `raftcache-core/src/main/proto/wire.proto:245-281` (frozen field
 numbers). The jar ships `wire.proto`; framing details are in `NETWORKING.md`.
 
 Guarantees and the hard boundary
@@ -121,11 +121,21 @@ Non-goals (deliberate, for this branch)
 Consuming the artifact
 =======================
 
-`com.github.jocull:raftcache:0.1-SNAPSHOT` is **not published** to any remote
-repository (no `distributionManagement` in `pom.xml`). Take the jar from this repo
-(`mvn -o -B package`) or `mvn -o -B install` it into your local repository. The
-`spring-boot-starter-parent` BOM is used for version pinning only — no Spring
-context is involved.
+`com.github.jocull:raftcache-*:0.1-SNAPSHOT` is **not published** to any remote
+repository (no `distributionManagement` in the root `pom.xml`). The build produces
+four artifacts (split 2026-12-06, `design/MULTI-MODULE-SPLIT.md`):
+
+| Artifact | What it carries |
+|---|---|
+| `raftcache-core` | topology, wire codec, the `wire.proto` IDL, middleware |
+| `raftcache-client` | `RemoteCacheClient` — the client API (depends on `raftcache-core`) |
+| `raftcache-server` | the node: `NodeMain`, `RaftNode`, the cache, events, `Main` |
+| `raftcache-cli` | the front doors: `ClientMain` (one-shot verbs), `RedisCliMain` (REPL) |
+
+Take the jars from this repo (`mvn -o -B package`) or `mvn -o -B install` them into
+your local repository. Consuming the client API is unchanged: depend on the single
+artifact `raftcache-client` and `raftcache-core` arrives transitively — that
+single-dependency story is the point of the split.
 
 Where to read next
 ==================

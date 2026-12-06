@@ -75,9 +75,14 @@ if ! mvn -o -B compile >"$DIR/mvn-compile.log" 2>&1; then
   fail_step "mvn -o -B compile (see $DIR/mvn-compile.log)"
 fi
 DEPS=""
-if mvn -o -B dependency:build-classpath -Dmdep.outputFile=target/cp.txt >"$DIR/mvn-cp.log" 2>&1 \
-   && [ -s target/cp.txt ]; then
-  DEPS="$(cat target/cp.txt)"
+if mvn -o -B dependency:build-classpath -Dmdep.outputFile=target/cp.txt \
+     -pl raftcache-core,raftcache-client,raftcache-server >"$DIR/mvn-cp.log" 2>&1 \
+   && [ -s raftcache-core/target/cp.txt ] \
+   && [ -s raftcache-client/target/cp.txt ] \
+   && [ -s raftcache-server/target/cp.txt ]; then
+  for m in raftcache-core raftcache-client raftcache-server; do
+    DEPS="${DEPS:+$DEPS:}$(cat "$m/target/cp.txt")"
+  done
 else
   # §5.1 fallback: the complete src/main runtime closure, hardcoded.
   echo "note: dependency:build-classpath unavailable — using the §5.1 six-jar closure" >&2
@@ -88,7 +93,7 @@ else
   DEPS="$DEPS:$HOME/.m2/repository/com/google/protobuf/protobuf-java/4.35.0/protobuf-java-4.35.0.jar"
   DEPS="$DEPS:$HOME/.m2/repository/commons-codec/commons-codec/1.15/commons-codec-1.15.jar"
 fi
-CP="target/classes:$DEPS"
+CP="raftcache-core/target/classes:raftcache-client/target/classes:raftcache-server/target/classes:raftcache-cli/target/classes:$DEPS"
 pass_step "build + classpath"
 
 # ---------------------------------------------------------------------------
