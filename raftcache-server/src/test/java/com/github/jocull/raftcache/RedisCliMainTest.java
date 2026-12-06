@@ -1,5 +1,10 @@
 package com.github.jocull.raftcache;
 
+import com.github.jocull.raftcache.lib.raft.NodeStates;
+import com.github.jocull.raftcache.lib.raft.messages.Request;
+import com.github.jocull.raftcache.lib.raft.messages.StateResponse;
+import com.github.jocull.raftcache.lib.raft.messages.TermIndex;
+import com.github.jocull.raftcache.lib.topology.NodeAddress;
 import org.junit.jupiter.api.AfterAll;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
@@ -19,6 +24,7 @@ import java.time.Duration;
 import java.util.ArrayList;
 import java.util.LinkedHashSet;
 import java.util.List;
+import java.util.Optional;
 import java.util.jar.JarFile;
 import java.util.jar.Manifest;
 import java.util.concurrent.TimeUnit;
@@ -265,6 +271,80 @@ class RedisCliMainTest {
     }
 
     @Test
+    void dedupeMembersCollapsesTwoSpellingsOfOneNode() {
+        // The compose host-REPL bug: the SAME physical member reached under two spellings —
+        // the published-port bootstrap (127.0.0.1:9101) and the node's advertised identity
+        // (node1:9101). Both answers carry the node's self-identity, so they are ONE known
+        // node, not two; counting them as two inflated cluster_known_nodes to 6 and
+        // double-counted the leader, flipping a healthy cluster to cluster_state: fail.
+        final List<RedisCliMain.Probe> probes = List.of(
+                new RedisCliMain.Probe(new NodeAddress("127.0.0.1:9101"),
+                        Optional.of(stateReply("node1:9101", NodeStates.LEADER))),
+                new RedisCliMain.Probe(new NodeAddress("node1:9101"),
+                        Optional.of(stateReply("node1:9101", NodeStates.LEADER))),
+                new RedisCliMain.Probe(new NodeAddress("node2:9102"),
+                        Optional.of(stateReply("node2:9102", NodeStates.FOLLOWER))));
+
+        final List<RedisCliMain.Probe> members = RedisCliMain.dedupeMembers(probes);
+        assertEquals(2, members.size(),
+                "two spellings of one member must collapse to one known node; was: " + members);
+        final List<String> identities = members.stream()
+                .map(p -> RedisCliMain.memberKey(p.state().get()))
+                .toList();
+        assertEquals(List.of("node1:9101", "node2:9102"), identities,
+                "the surviving members are the distinct self-identities; was: " + identities);
+    }
+
+    @Test
+    void dedupeMembersKeepsAnUnreachableMemberOnce() {
+        // A probe that never answers has no self-identity to collapse against, so it is
+        // kept under its dialed address — still reported, but exactly once.
+        final List<RedisCliMain.Probe> probes = List.of(
+                new RedisCliMain.Probe(new NodeAddress("127.0.0.1:9101"),
+                        Optional.of(stateReply("node1:9101", NodeStates.LEADER))),
+                new RedisCliMain.Probe(new NodeAddress("127.0.0.1:9199"), Optional.empty()));
+
+        final List<RedisCliMain.Probe> members = RedisCliMain.dedupeMembers(probes);
+        assertEquals(2, members.size(),
+                "an unreachable member is still reported, once; was: " + members);
+    }
+
+    @Test
+    void dedupeMembersCollapsesTwoSpellingsOfAStoppedMember() {
+        // The compose stop-node case: node1 is DOWN, so it cannot report its own identity.
+        // It is probed under TWO spellings — the bootstrap spelling (127.0.0.1:9101) and the
+        // advertised spelling (node1:9101) that a live peer's cluster view names it by.
+        // Both spellings must collapse to ONE known node, reported under the canonical name
+        // the cluster itself uses, not double-counted.
+        final List<RedisCliMain.Probe> probes = List.of(
+                new RedisCliMain.Probe(new NodeAddress("127.0.0.1:9101"), Optional.empty()),
+                new RedisCliMain.Probe(new NodeAddress("node2:9102"),
+                        Optional.of(stateReplyWithView("node2:9102", NodeStates.LEADER,
+                                List.of("node1:9101", "node2:9102")))),
+                new RedisCliMain.Probe(new NodeAddress("node1:9101"), Optional.empty()));
+
+        final List<RedisCliMain.Probe> members = RedisCliMain.dedupeMembers(probes);
+        assertEquals(2, members.size(),
+                "two spellings of one stopped member must collapse to one known node; was: " + members);
+        final List<String> addresses = members.stream().map(p -> p.address().getAddress()).toList();
+        assertTrue(addresses.contains("node1:9101"),
+                "the stopped member is reported under its canonical name; was: " + addresses);
+        assertEquals(1, count(addresses.toString(), "9101"),
+                "node1 appears exactly once; was: " + addresses);
+    }
+
+    private static StateResponse stateReply(String selfIdentity, NodeStates state) {
+        return new StateResponse(new Request(), "id", new NodeAddress(selfIdentity), state, 1,
+                new TermIndex(1, 0), new TermIndex(1, 0), List.of(new NodeAddress(selfIdentity)));
+    }
+
+    private static StateResponse stateReplyWithView(String selfIdentity, NodeStates state, List<String> clusterView) {
+        return new StateResponse(new Request(), "id", new NodeAddress(selfIdentity), state, 1,
+                new TermIndex(1, 0), new TermIndex(1, 0),
+                clusterView.stream().map(NodeAddress::new).toList());
+    }
+
+    @Test
     void deadBootstrapExits1WithExceptionContext() {
         // Nothing listens on 127.0.0.1:9999 — the probe must fail (not hang), exit 1,
         // with the failure context and the bootstrap list on stderr.
@@ -275,6 +355,36 @@ class RedisCliMainTest {
                 "expected the bootstrap list on stderr; was: " + ping.stderr);
         assertTrue(ping.stderr.contains("failed"),
                 "expected the failure context on stderr; was: " + ping.stderr);
+    }
+
+    @Test
+    void clusterWithADeadMemberStillReportsAHealthyCluster() {
+        // Regression: a dead bootstrap member used to abort the WHOLE CLUSTER fan-out.
+        // A dial can fail EAGERLY (the transport throws before a future exists), and that
+        // throw escaped the per-node "report the gap, do not abstain" path — so one stopped
+        // member turned a healthy 2-of-3 cluster into `command CLUSTER failed: Could not
+        // connect to …` (rc=1). The contract is the opposite: an unreachable node is
+        // rendered, not fatal, and the rest of the cluster is reported as-is.
+        final String withDead = "127.0.0.1:9999," + servers; // one dead + all three healthy
+
+        final Result summary = run("--servers", withDead, "CLUSTER", "INFO");
+        assertEquals(0, summary.exit, () -> "CLUSTER INFO must not fail on a dead member; "
+                + "stdout: " + summary.stdout + "; stderr: " + summary.stderr);
+        assertTrue(summary.stdout.contains("cluster_known_nodes: 4"),
+                "one dead + three healthy = four known nodes; was: " + summary.stdout);
+        assertTrue(summary.stdout.contains("cluster_state: ok"),
+                "a cluster with exactly one leader is healthy; was: " + summary.stdout);
+        assertEquals(1, count(summary.stdout, "cluster_leader: "),
+                "exactly one leader; was: " + summary.stdout);
+
+        final Result nodes = run("--servers", withDead, "CLUSTER", "NODES");
+        assertEquals(0, nodes.exit, () -> "CLUSTER NODES must not fail on a dead member; "
+                + "stdout: " + nodes.stdout + "; stderr: " + nodes.stderr);
+        final String[] lines = nodes.stdout.stripTrailing().split("\n");
+        assertEquals(4, lines.length,
+                "one line per known node, the dead one included; was: " + nodes.stdout);
+        assertEquals(1, count(nodes.stdout, "(unreachable)"),
+                "the dead member is reported unreachable, once; was: " + nodes.stdout);
     }
 
     @Test
@@ -393,6 +503,17 @@ class RedisCliMainTest {
         }
         fail("no line starting with '" + prefix + "' in: " + text);
         return null;
+    }
+
+    /** Number of (non-overlapping) occurrences of {@code needle} in {@code haystack}. */
+    private static int count(String haystack, String needle) {
+        int count = 0;
+        int idx = 0;
+        while ((idx = haystack.indexOf(needle, idx)) != -1) {
+            count++;
+            idx += needle.length();
+        }
+        return count;
     }
 
     /**

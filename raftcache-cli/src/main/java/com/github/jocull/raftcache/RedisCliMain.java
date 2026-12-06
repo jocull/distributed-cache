@@ -542,26 +542,46 @@ public final class RedisCliMain {
     }
 
     /** One node and the probe result there (absent when the node did not answer). */
-    private record Probe(NodeAddress address, Optional<StateResponse> state) {
+    record Probe(NodeAddress address, Optional<StateResponse> state) {
     }
 
     /**
      * The {@code CLUSTER} fan-out (design §2): the node set is the union of
      * {@code --servers} and the {@code cluster} views the first wave reports (the same
-     * widening discovery does internally). Each node is probed once, in parallel, bounded
-     * by the per-request budget; a node that does not answer is rendered
+     * widening discovery does internally). Each <em>member</em> is probed once, in
+     * parallel, bounded by the per-request budget; a node that does not answer is rendered
      * {@code state: ? (unreachable)} — diagnostics report, they do not abstain.
+     *
+     * <p>Members are deduped by <em>identity</em>, not by the address they were dialed by.
+     * A node reached through a published port ({@code 127.0.0.1:9101}) and the same node
+     * reported under its advertised identity ({@code node1:9101}) are ONE known node: the
+     * first wave learns each member's self-identity, so the widening round skips members
+     * already probed under a different spelling, and {@link #dedupeMembers} collapses any
+     * that survive. Counting the two spellings as two nodes would inflate
+     * {@code cluster_known_nodes} and double-count the leader — flipping a healthy 3-node
+     * cluster to {@code cluster_state: fail}.
      */
     private static List<Probe> probeAll(Session session) {
-        final Set<NodeAddress> seen = new LinkedHashSet<>(session.bootstrap());
         final List<Probe> results = new ArrayList<>(session.bootstrap().size());
         collect(session, session.bootstrap(), results);
 
+        // The members the first wave actually reached, keyed by self-identity — invariant
+        // to the spelling each was dialed by.
+        final Set<String> covered = new LinkedHashSet<>();
+        for (final Probe probe : results) {
+            probe.state().ifPresent(reply -> covered.add(memberKey(reply)));
+        }
+
+        // Widen: members named in any cluster view that no probe yet covered.
         final List<NodeAddress> widened = new ArrayList<>();
+        final Set<NodeAddress> widenedSeen = new LinkedHashSet<>();
         for (final Probe probe : results) {
             probe.state().ifPresent(reply -> {
                 for (final NodeAddress candidate : reply.getCluster()) {
-                    if (seen.add(candidate)) {
+                    if (covered.contains(candidate.getAddress())) {
+                        continue; // already probed this member, under another spelling
+                    }
+                    if (widenedSeen.add(candidate)) {
                         widened.add(candidate);
                     }
                 }
@@ -570,13 +590,104 @@ public final class RedisCliMain {
         if (!widened.isEmpty()) {
             collect(session, widened, results);
         }
-        return results;
+        return dedupeMembers(results);
+    }
+
+    /**
+     * The canonical key of a responding member: its self-identity address. A node's
+     * self-identity is invariant to the spelling it was dialed by, so two probes that
+     * reached the same member — one through {@code 127.0.0.1:9101}, one reported as
+     * {@code node1:9101} — share this key and collapse to a single known node.
+     */
+    static String memberKey(StateResponse reply) {
+        return reply.getIdentifier().getNodeAddress().getAddress();
+    }
+
+    /**
+     * Collapse probes that name the same member into one probe, preserving first-seen
+     * order. A member that <em>answered</em> is keyed by its self-identity, so two
+     * spellings of it (dialed by {@code 127.0.0.1:9101}, reporting {@code node1:9101})
+     * collapse to one. A member that did <em>not</em> answer has no self-identity of its
+     * own — but its peers name it in their cluster views, so its spelling is normalized
+     * against the cluster's authoritative membership (matched by port) and it too is
+     * reported once, under the canonical name. Without that, a stopped member reached
+     * under two spellings (its bootstrap spelling and the advertised spelling the widening
+     * round learns from a live peer) would be double-counted, inflating
+     * {@code cluster_known_nodes}.
+     */
+    static List<Probe> dedupeMembers(List<Probe> probes) {
+        final Map<String, String> portToIdentity = canonicalIdentitiesByPort(probes);
+        final Map<String, Probe> byMember = new LinkedHashMap<>();
+        for (final Probe probe : probes) {
+            if (probe.state().isPresent()) {
+                byMember.putIfAbsent(memberKey(probe.state().get()), probe);
+                continue;
+            }
+            final String canonical = portToIdentity.get(portOf(probe.address().getAddress()));
+            final String key = "unreachable:" + (canonical != null ? canonical : probe.address().getAddress());
+            // Present the stopped member under its canonical name (matching the live members),
+            // not the spelling it happened to be dialed by.
+            final Probe stored = canonical != null && !canonical.equals(probe.address().getAddress())
+                    ? new Probe(new NodeAddress(canonical), probe.state())
+                    : probe;
+            byMember.putIfAbsent(key, stored);
+        }
+        return new ArrayList<>(byMember.values());
+    }
+
+    /**
+     * The cluster's authoritative membership as the responding members report it: every
+     * member identity named in any cluster view (plus each responder's own identity), keyed
+     * by port. A well-formed cluster gives each member a distinct port, so the port is a
+     * spelling-invariant key.
+     */
+    private static Map<String, String> canonicalIdentitiesByPort(List<Probe> probes) {
+        final Map<String, String> portToIdentity = new LinkedHashMap<>();
+        for (final Probe probe : probes) {
+            if (probe.state().isEmpty()) {
+                continue;
+            }
+            final StateResponse reply = probe.state().get();
+            portToIdentity.putIfAbsent(portOf(reply.getIdentifier().getNodeAddress().getAddress()),
+                    reply.getIdentifier().getNodeAddress().getAddress());
+            for (final NodeAddress member : reply.getCluster()) {
+                portToIdentity.putIfAbsent(portOf(member.getAddress()), member.getAddress());
+            }
+        }
+        return portToIdentity;
+    }
+
+    /** The {@code :port} component of a {@code host:port} address (the whole address if it has none). */
+    private static String portOf(String address) {
+        final int idx = address.lastIndexOf(':');
+        return idx >= 0 ? address.substring(idx + 1) : address;
+    }
+
+    /**
+     * The address to show for a probe: the member's self-identity when it answered (the
+     * canonical name, matching the {@code cluster_leader} line), else the spelling it was
+     * dialed by (an unreachable member is known only by the name we tried).
+     */
+    static String displayAddress(Probe probe) {
+        return probe.state()
+                .map(reply -> reply.getIdentifier().getNodeAddress().getAddress())
+                .orElse(probe.address().getAddress());
     }
 
     private static void collect(Session session, List<NodeAddress> targets, List<Probe> results) {
         final Map<NodeAddress, CompletableFuture<StateResponse>> pending = new LinkedHashMap<>();
         for (final NodeAddress target : targets) {
-            pending.put(target, session.client().state(target));
+            // A dead member must not abort the fan-out. A dial can fail EAGERLY — the
+            // transport throws before a future exists — so it is folded into a failed
+            // future here and handled exactly like any other unreachable node below:
+            // reported as a gap, not abstained (design §2 "diagnostics report, they do
+            // not abstain"). Without this, one stopped node turned a healthy 2-of-3
+            // cluster into `command CLUSTER failed: Could not connect to …`.
+            try {
+                pending.put(target, session.client().state(target));
+            } catch (RuntimeException dialFailure) {
+                pending.put(target, CompletableFuture.failedFuture(dialFailure));
+            }
         }
         for (final Map.Entry<NodeAddress, CompletableFuture<StateResponse>> entry : pending.entrySet()) {
             // (not final — same javac-25 definite-assignment quirk as in runOneShot)
@@ -642,11 +753,11 @@ public final class RedisCliMain {
         final List<String> lines = new ArrayList<>(probes.size());
         for (final Probe probe : probes) {
             if (probe.state().isEmpty()) {
-                lines.add(probe.address().getAddress() + " state: ? (unreachable)");
+                lines.add(displayAddress(probe) + " state: ? (unreachable)");
                 continue;
             }
             final StateResponse reply = probe.state().get();
-            lines.add(probe.address().getAddress() + " " + reply.getState()
+            lines.add(displayAddress(probe) + " " + reply.getState()
                     + " term=" + reply.getTerm()
                     + " current_index=" + renderTermIndex(reply.getCurrentTermIndex())
                     + " committed_index=" + renderTermIndex(reply.getCommittedTermIndex()));
