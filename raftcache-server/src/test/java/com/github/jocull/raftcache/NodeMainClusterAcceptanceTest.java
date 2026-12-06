@@ -218,8 +218,10 @@ class NodeMainClusterAcceptanceTest {
             peers.add(new NodeAddress(HOST + ":" + PORTS[j]));
         }
         // Same package as NodeConfig: the package-private constructor is available. The
-        // production path is parse(); the test needs the explicit peer list per node.
-        return new NodeConfig(HOST, PORTS[i], peers, "node-" + PORTS[i]);
+        // production path is parse(); the test needs the explicit peer list per node. The
+        // advertised address defaults to the bind address — this test's vantage.
+        return new NodeConfig(HOST, PORTS[i], new NodeAddress(HOST + ":" + PORTS[i]),
+                peers, "node-" + PORTS[i]);
     }
 
     private static List<NodeAddress> allAddresses() {

@@ -574,26 +574,73 @@ public final class RemoteCacheClient implements AutoCloseable {
     /**
      * The dialed side to {@code target}, dialing once per address (handshake then receiver
      * install — {@code openChannel} returns only after the peer's receiver exists, framing-
-     * safe both ways). Dials are single-flighted <em>per address</em> (a second concurrent
-     * dial to the same address reuses the first's result), while dials to DIFFERENT addresses
-     * run in parallel — a hung dial to one peer can no longer serialize, or park, dials to
-     * its siblings.
+     * safe both ways). Dials are single-flighted <em>per dialable form</em> (a second
+     * concurrent dial to the same form reuses the first's result), while dials to DIFFERENT
+     * forms run in parallel — a hung dial to one peer can no longer serialize, or park,
+     * dials to its siblings.
      */
     private ChannelMiddleware.ChannelSide sideTo(NodeAddress target) {
         Objects.requireNonNull(target, "target must not be null");
-        final ChannelMiddleware.ChannelSide existing = channels.get(target);
+        final NodeAddress dialable = dialableForm(target);
+        final ChannelMiddleware.ChannelSide existing = channels.get(dialable);
         if (existing != null) {
             return existing;
         }
-        synchronized (dialLock(target)) {
-            final ChannelMiddleware.ChannelSide current = channels.get(target);
+        synchronized (dialLock(dialable)) {
+            final ChannelMiddleware.ChannelSide current = channels.get(dialable);
             if (current != null) {
                 return current;
             }
-            final ChannelMiddleware.ChannelSide dialed = channelFactory.openChannel(clientAddress, target);
+            final ChannelMiddleware.ChannelSide dialed = channelFactory.openChannel(clientAddress, dialable);
             dialed.setReceiver(this::onInbound);
-            channels.put(target, dialed);
+            channels.put(dialable, dialed);
             return dialed;
+        }
+    }
+
+    /**
+     * The dialable form of {@code target}: the bootstrap entry on the same <em>port</em>,
+     * when one exists — otherwise {@code target} as-is. Why the remap: the identities this
+     * client learns from the cluster (the leader it recorded during discovery, the NOT_LEADER
+     * redirect hint) are the node's ADVERTISED names — a container name such as
+     * {@code node1:9101} on a compose network, say. A client without the node's vantage
+     * (the host-side CLI reaching it through a published port) cannot resolve that name, but
+     * its bootstrap entry on the same port is the same cluster member, reachable from here:
+     * the transport routes on the port, and identity is the node's business, not the
+     * transport's. A client that <em>does</em> share the node's vantage (an in-container CLI
+     * whose bootstrap already names the nodes) is unaffected: the remap picks the same
+     * string the identity already is. The channel cache and the dial lock are keyed by the
+     * dialable form, so a cluster member keeps at most one live side per client no matter
+     * what name it was reported under.
+     */
+    private NodeAddress dialableForm(NodeAddress target) {
+        final Integer targetPort = portOf(target);
+        if (targetPort == null) {
+            return target;
+        }
+        for (final NodeAddress entry : bootstrap) {
+            if (targetPort.equals(portOf(entry))) {
+                return entry;
+            }
+        }
+        return target;
+    }
+
+    /** The port of a {@code host:port} address, or null when it cannot be parsed as such. */
+    private static Integer portOf(NodeAddress address) {
+        final String raw = address.getAddress();
+        final int sep = raw.lastIndexOf(':');
+        if (sep <= 0 || sep == raw.length() - 1) {
+            return null;
+        }
+        final String portPart = raw.substring(sep + 1).trim();
+        if (portPart.isEmpty()) {
+            return null;
+        }
+        try {
+            return Integer.parseInt(portPart);
+        } catch (NumberFormatException e) {
+            return null;
         }
     }
 
@@ -634,7 +681,7 @@ public final class RemoteCacheClient implements AutoCloseable {
      * dropped — the removal already stands.
      */
     private void dropSide(NodeAddress target) {
-        final ChannelMiddleware.ChannelSide side = channels.remove(target);
+        final ChannelMiddleware.ChannelSide side = channels.remove(dialableForm(target));
         if (side != null) {
             try {
                 side.close();

@@ -180,7 +180,11 @@ public final class NodeMain {
         }
         discovery = new InMemoryTopologyDiscovery();
         manager = new RaftManager(discovery, middleware);
-        node = manager.newNode(config.id(), middleware.getAddress());
+        // The node's identity is the ADVERTISED address (config.address()), not the bound
+        // one: it is what the node reports in handshakes, topology views and leader
+        // hints, so it must be dialable by its peers and clients from their vantage
+        // (e.g. the container name node1:9101 on the compose network).
+        node = manager.newNode(config.id(), config.address());
 
         // Phase 2 (Main.java:140-149) — peers from the D2 flags; self is already excluded
         // at parse time (skipped with a WARN), and the node is registered on its own

@@ -15,13 +15,22 @@ import java.util.Set;
  *
  * <p>Surface:
  * <pre>
- * NodeMain --port &lt;port&gt; [--peers &lt;host:port[,host:port...]&gt;] [--id &lt;name&gt;]
+ * NodeMain --port &lt;port&gt; [--host &lt;host&gt;] [--address &lt;host:port&gt;]
+ *          [--peers &lt;host:port[,host:port...]&gt;] [--id &lt;name&gt;]
  * </pre>
  *
  * <p>Parse rules (a violation is a {@link ConfigException} — exit 2, usage line on
  * stderr, before anything is bound):
  * <ul>
  *   <li>{@code --port} integer 1–65535; <b>required</b>.</li>
+ *   <li>{@code --host} bind host; defaults to {@link #DEFAULT_HOST} (loopback) when absent.
+ *       The bound host is where the node LISTENS — a node that must be reached from another
+ *       machine (e.g. another container) binds {@code 0.0.0.0}.</li>
+ *   <li>{@code --address} the node's <em>advertised identity</em> (what it reports in
+ *       handshakes, topology views and leader hints); defaults to the bind address
+ *       {@code <host>:<port>}. It must be {@code host:port} on this node's own
+ *       {@code --port}. A node addressed by a name its bind host cannot be (its container
+ *       name, a public hostname) advertises that: {@code --address node1:9101}.</li>
  *   <li>{@code --peers} comma-separated {@code host:port} list; each entry must parse as
  *       {@code host:port} (the same shape check {@code SocketChannelMiddleware.openChannel}
  *       applies to dial targets). A self-entry (an entry equal to this node's own wire
@@ -31,32 +40,37 @@ import java.util.Set;
  *   <li>Unknown flag, missing value, or unparsable number → {@link ConfigException}.</li>
  * </ul>
  *
- * <p>{@code host()} defaults to {@link #DEFAULT_HOST} — D2 has no {@code --host} flag, and
- * {@link NodeMain} wires {@code new SocketChannelMiddleware(host, port)} in phase 1.
+ * <p>{@code host()} defaults to {@link #DEFAULT_HOST} when {@code --host} is not given, and
+ * {@link NodeMain} wires {@code new SocketChannelMiddleware(host, port)} in phase 1;
+ * {@code address()} defaults to the bind address and is what
+ * {@link NodeMain} registers the node under in phase 2.
  */
 public final class NodeConfig {
     private static final Logger LOGGER = LoggerFactory.getLogger(NodeConfig.class);
 
-    /** Loopback default host: D2 exposes no {@code --host} flag, so a node binds here. */
+    /** Loopback default: the bind host when {@code --host} is not given. */
     public static final String DEFAULT_HOST = "127.0.0.1";
 
     /** The exit-2 usage line — the message of every {@link ConfigException}. */
     public static final String USAGE =
-            "usage: NodeMain --port <1..65535> [--peers <host:port[,host:port...]>] [--id <name>]";
+            "usage: NodeMain --port <1..65535> [--host <host>] [--address <host:port>] "
+                    + "[--peers <host:port[,host:port...]>] [--id <name>]";
 
     private final String host;
     private final int port;
+    private final NodeAddress address;
     private final List<NodeAddress> peers;
     private final String id;
 
-    NodeConfig(String host, int port, List<NodeAddress> peers, String id) {
+    NodeConfig(String host, int port, NodeAddress address, List<NodeAddress> peers, String id) {
         this.host = host;
         this.port = port;
+        this.address = address;
         this.peers = peers;
         this.id = id;
     }
 
-    /** This node's bound wire address (host:port) — what remote nodes dial. */
+    /** This node's bind host — where it listens (dialable only from the listener's own vantage). */
     public String host() {
         return host;
     }
@@ -64,6 +78,15 @@ public final class NodeConfig {
     /** The bound TCP port (1–65535). */
     public int port() {
         return port;
+    }
+
+    /**
+     * This node's advertised identity (its handshake identity — what it reports in topology
+     * views and leader hints): defaults to the bind address {@code host():port()}, or the
+     * {@code --address} value. Always on this node's own {@link #port()}.
+     */
+    public NodeAddress address() {
+        return address;
     }
 
     /**
@@ -87,6 +110,8 @@ public final class NodeConfig {
      */
     public static NodeConfig parse(List<String> args) throws ConfigException {
         String portRaw = null;
+        String hostRaw = null;
+        String addressRaw = null;
         String peersRaw = null;
         String idRaw = null;
 
@@ -107,6 +132,12 @@ public final class NodeConfig {
             switch (flag) {
                 case "--port":
                     portRaw = value;
+                    break;
+                case "--host":
+                    hostRaw = value;
+                    break;
+                case "--address":
+                    addressRaw = value;
                     break;
                 case "--peers":
                     peersRaw = value;
@@ -146,7 +177,48 @@ public final class NodeConfig {
             id = idRaw.trim();
         }
 
-        return new NodeConfig(DEFAULT_HOST, port, peers, id);
+        final String host = hostRaw == null ? DEFAULT_HOST : hostRaw;
+
+        // Advertised identity: --address when given, else the bind address host:port.
+        // It must be host:port on this node's own --port (the node only listens there),
+        // so an un-dialable or mis-routed identity is rejected at config time.
+        final NodeAddress address;
+        if (addressRaw == null) {
+            address = new NodeAddress(host + ":" + port);
+        } else {
+            address = parseAddress(addressRaw, port);
+        }
+
+        return new NodeConfig(host, port, address, peers, id);
+    }
+
+    /**
+     * Validates a {@code --address} value as {@code host:port} with the port equal to this
+     * node's own {@code --port} (the identity must be reachable on the port the node binds)
+     * and returns it as a {@link NodeAddress}.
+     */
+    private static NodeAddress parseAddress(String addressRaw, int ownPort)
+            throws ConfigException {
+        final String trimmed = addressRaw.trim();
+        final int sep = trimmed.lastIndexOf(':');
+        if (sep <= 0 || sep == trimmed.length() - 1) {
+            throw new ConfigException(USAGE); // no host, no port, or both
+        }
+        final String hostPart = trimmed.substring(0, sep).trim();
+        final String portPart = trimmed.substring(sep + 1).trim();
+        if (hostPart.isEmpty() || portPart.isEmpty()) {
+            throw new ConfigException(USAGE);
+        }
+        final int advertisedPort;
+        try {
+            advertisedPort = Integer.parseInt(portPart);
+        } catch (NumberFormatException e) {
+            throw new ConfigException(USAGE);
+        }
+        if (advertisedPort != ownPort) {
+            throw new ConfigException(USAGE); // identity must be reachable on --port
+        }
+        return new NodeAddress(hostPart + ":" + ownPort);
     }
 
     /**

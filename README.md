@@ -70,6 +70,22 @@ One-shot mode: stdout carries the command's data only (log output goes to stderr
 exit codes `0` ok / `1` verb failed / `2` config error / `3` key absent. Design and
 the deliberate divergences from real `redis-cli`: `design/REDIS-CLI.md`.
 
+**2c. Run the cluster as a Docker Compose stack** — three node containers on a
+shared network (host ports 9101–9103) plus an in-network `cli` service:
+
+```sh
+bin/docker-image.sh                        # offline build + docker build
+docker compose up -d
+docker compose run --rm cli --servers node1:9101,node2:9102,node3:9103 PING
+docker compose run --rm cli --servers node1:9101,node2:9102,node3:9103 SET greet hello
+docker compose stop node2 && \
+  docker compose run --rm cli --servers node1:9101,node2:9102,node3:9103 SET after-failover survived
+docker compose down
+```
+
+Step-by-step guide, REPL, failover walkthrough, and the compose plumbing:
+`DOCKER.md`.
+
 **3. Connect from your own service (Java)** — `RemoteCacheClient` is the external
 client surface; any bootstrap subset works (discovery fills in the rest):
 
@@ -141,6 +157,7 @@ Where to read next
 ==================
 
 - `OPERATIONS.md` — start a cluster, connect a client, retry/failure semantics (the ops reference)
+- `DOCKER.md` — the cluster as a Docker Compose stack: build, up, CLI from host or container, failover, teardown
 - `SCOPE.md` — the signed-off scope, decisions log, and test-evidence tallies
 - `NETWORKING.md` — the wire protocol, its invariants, and the non-JVM client contract
 - `design/` — the design record: client track (A/B/C/D), stress & chaos (S0–S6, H1),

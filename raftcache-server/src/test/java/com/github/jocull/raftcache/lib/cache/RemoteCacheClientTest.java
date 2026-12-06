@@ -47,7 +47,12 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
  *       cluster-wide (read-your-own-write at completion);</li>
  *   <li>t11 — read recovery: a sealed (silent) leader death re-elects, and the next read
  *       succeeds within a SINGLE call, wherever the dead node sits in the bootstrap order
- *       (leader-failure rotation, 2026-12-05).</li>
+ *       (leader-failure rotation, 2026-12-05);</li>
+ *   <li>t12 — vantage split: the client's bootstrap names every member under a DIFFERENT
+ *       host string than the node advertises (the docker-compose shape: identity
+ *       {@code node1:9101}, host-side dial {@code 127.0.0.1:9101}) — discovery, the
+ *       NOT_LEADER redirect, read and write must all land, and each member keeps exactly
+ *       one live side keyed by its dialable form.</li>
  * </ul>
  */
 class RemoteCacheClientTest {
@@ -484,6 +489,76 @@ class RemoteCacheClientTest {
             // And the follow-up read stays healthy — the stale claim is gone, no pinning:
             assertTrue(client.get("warm").join().isPresent(), "the follow-up read must stay served");
             client.close();
+        }
+    }
+
+    // ---------------------------------------------------------------------------
+    // t12 — vantage split: bootstrap names members under a different host than advertised
+    // ---------------------------------------------------------------------------
+
+    /**
+     * The docker-compose vantage split in-process: every node advertises itself as
+     * {@code 127.0.0.1:<port>}, but this client's bootstrap reaches the SAME members under a
+     * different, equally-resolvable host ({@code localhost:<port>}). That is the unit-test
+     * shape of {@code identity node1:9101} vs {@code host-dial 127.0.0.1:9101}: two distinct
+     * strings, one member, one port. It must hold the full contract on BOTH sides of the wire:
+     * <ul>
+     *   <li>server side — every handshake the client opens names {@code localhost:<port>},
+     *       which no node's identity matches; the registry's <em>port</em> fallback must
+     *       resolve the target to the node that owns that port (the socket already arrived
+     *       at the process listening there),</li>
+     *   <li>client side — discovery and the NOT_LEADER hint report the leader under its
+     *       ADVERTISED string ({@code 127.0.0.1:<port>}); the client must follow it in
+     *       dialable form (its bootstrap entry on the same port) so the redirect hop lands,
+     *       and each member keeps exactly ONE live side keyed by the dialable form.</li>
+     * </ul>
+     * Without either half the client either dials an identity it cannot resolve or the
+     * server closes the handshake as an unknown target — the compose cluster is unusable.
+     */
+    @Test
+    void t12_servesWhenIdentityAndBootstrapNameMembersDifferently() {
+        try (ClusterKit kit = new ClusterKit()) {
+            kit.awaitLeader("No leader up after cluster build", WAIT, UNIT);
+            // Same members, different name: re-express each node's port under localhost.
+            final List<NodeAddress> aliased = new ArrayList<>(kit.nodeCount());
+            for (int i = 0; i < kit.nodeCount(); i++) {
+                aliased.add(new NodeAddress("localhost:" + portOf(kit.node(i))));
+            }
+            try (RemoteCacheClient client = new RemoteCacheClient(aliased)) {
+                // The write must land — discovery, NOT_LEADER redirect and commit all cross
+                // the string mismatch — and read-your-own-write must hold on the same client.
+                client.put("alias", data()).join();
+                final KeyDataOutput hit = client.get("alias").join().orElseThrow();
+                assertEquals(Set.of("field"), hit.getData().keySet(), "aliased read: same data keys");
+                assertArrayEquals(FIELD_VALUE, hit.getData().get("field"), "aliased read: same value bytes");
+
+                // Remap pin: exactly one live side per member, keyed by the DIALABLE (bootstrap)
+                // form — the raw advertised identity must never be dialed under its own string.
+                assertEquals(Set.copyOf(aliased), channelKeys(client),
+                        "each member keeps exactly one side, keyed by its dialable form");
+            }
+        }
+    }
+
+    // ---------------------------------------------------------------------------
+    // Helpers
+    // ---------------------------------------------------------------------------
+
+    private static int portOf(RaftNode node) {
+        final String address = node.getNodeAddress().getAddress();
+        final int sep = address.lastIndexOf(':');
+        return Integer.parseInt(address.substring(sep + 1));
+    }
+
+    /** The client's live channel cache (private) — its key set is the dialable form it dialed. */
+    private static Set<NodeAddress> channelKeys(RemoteCacheClient client) {
+        try {
+            final java.lang.reflect.Field channels = RemoteCacheClient.class.getDeclaredField("channels");
+            channels.setAccessible(true);
+            final Map<NodeAddress, ?> map = (Map<NodeAddress, ?>) channels.get(client);
+            return Set.copyOf(map.keySet());
+        } catch (ReflectiveOperationException e) {
+            throw new AssertionError("could not read the client's channel cache", e);
         }
     }
 }

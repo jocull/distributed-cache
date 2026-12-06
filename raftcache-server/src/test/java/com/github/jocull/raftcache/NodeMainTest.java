@@ -103,6 +103,44 @@ class NodeMainTest {
     }
 
     @Test
+    void hostDefaultsToLoopbackAndIsOverridable() throws ConfigException {
+        assertEquals("127.0.0.1", NodeMain.parse(List.of("--port", "42904")).host(),
+                "without --host the bind host defaults to loopback");
+        final NodeConfig config = NodeMain.parse(List.of("--port", "42904", "--host", "0.0.0.0"));
+        assertEquals("0.0.0.0", config.host(),
+                "--host selects the bind host (e.g. 0.0.0.0 so other containers can dial in)");
+    }
+
+    @Test
+    void addressDefaultsToTheBindAddressAndIsOverridable() throws ConfigException {
+        final NodeConfig plain = NodeMain.parse(List.of("--port", "42904"));
+        assertEquals(new NodeAddress("127.0.0.1:42904"), plain.address(),
+                "without --address the advertised identity defaults to the bind address host:port");
+        final NodeConfig bound = NodeMain.parse(List.of("--port", "42904", "--host", "0.0.0.0"));
+        assertEquals(new NodeAddress("0.0.0.0:42904"), bound.address(),
+                "the default identity follows the bound host");
+        final NodeConfig named = NodeMain.parse(List.of("--port", "42904", "--host", "0.0.0.0",
+                "--address", "node1:42904"));
+        assertEquals(new NodeAddress("node1:42904"), named.address(),
+                "--address advertises the identity the node reports (its container name, say)");
+        assertEquals("0.0.0.0", named.host(), "the advertised name does not change the bind host");
+    }
+
+    @Test
+    void addressOnAForeignPortIsAConfigError() {
+        assertConfigError(List.of("--port", "42904", "--address", "node1:42905"));
+        assertConfigError(List.of("--port", "42904", "--address", "node1:42906"));
+    }
+
+    @Test
+    void malformedAddressIsAConfigError() {
+        assertConfigError(List.of("--port", "42904", "--address", "node1"));       // no port
+        assertConfigError(List.of("--port", "42904", "--address", ":42904"));     // no host
+        assertConfigError(List.of("--port", "42904", "--address", "node1:"));     // empty port
+        assertConfigError(List.of("--port", "42904", "--address", "node1:port")); // non-numeric port
+    }
+
+    @Test
     void flagsAcceptAnyOrder() throws ConfigException {
         final NodeConfig config = NodeMain.parse(List.of("--id", "beta", "--port", "42903"));
         assertEquals(42903, config.port());
