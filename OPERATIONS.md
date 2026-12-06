@@ -158,6 +158,21 @@ Java, and the core artifact ships the IDL itself (`wire.proto` inside
 so a client in any protobuf-capable language can speak to a cluster off the IDL plus the
 length-prefix framing described in `NETWORKING.md`.
 
+### Running the test suite
+
+`mvn -o -B test` runs the default suite. Since the 4-module split
+(`design/MULTI-MODULE-SPLIT.md` §10), the 12 `OutProcess*` scenario tests are
+`@Tag("oop")`-tagged and **excluded by default** (each spawns real `NodeMain`/
+`ClientMain` JVMs — they take ~10 minutes on this machine): the root pom sets
+surefire's `excludedGroups` to `oop` via a property, so one run with
+
+```sh
+mvn -B test -DexcludedGroups=        # runs the oop-tagged tests too
+```
+
+restores the full pre-split suite. Note: `-Dgroups=oop` does *not* work as the
+opt-in — surefire combines `groups` and `excludedGroups`, so the exclusion wins.
+
 ## 3. Add / remove a node while running
 
 The membership protocol is **implemented and green** (MEMBERSHIP, done 2026-11-28): a join or

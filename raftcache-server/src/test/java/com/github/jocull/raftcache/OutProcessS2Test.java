@@ -1,5 +1,6 @@
 package com.github.jocull.raftcache;
 
+import org.junit.jupiter.api.Tag;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
 import org.slf4j.Logger;
@@ -46,6 +47,7 @@ import java.util.concurrent.TimeUnit;
  *
  * <p>{@code @Timeout(2× budget)} per §7 — a hung scenario fails CI instead of freezing it.
  */
+@Tag("oop")
 class OutProcessS2Test {
     private static final Logger LOGGER = LoggerFactory.getLogger(OutProcessS2Test.class);
 

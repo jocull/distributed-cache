@@ -1,5 +1,6 @@
 package com.github.jocull.raftcache;
 
+import org.junit.jupiter.api.Tag;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.condition.EnabledIfSystemProperty;
 import org.junit.jupiter.api.Timeout;
@@ -46,6 +47,7 @@ import java.util.concurrent.TimeUnit;
  * property).
  */
 @EnabledIfSystemProperty(named = "stress.n", matches = "5")
+@Tag("oop")
 class OutProcessS0FiveTest {
     private static final Logger LOGGER = LoggerFactory.getLogger(OutProcessS0FiveTest.class);
 

@@ -1,5 +1,6 @@
 package com.github.jocull.raftcache;
 
+import org.junit.jupiter.api.Tag;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
 import org.slf4j.Logger;
@@ -52,6 +53,7 @@ import java.util.concurrent.TimeUnit;
  * timeline is slower than the in-JVM twin's: 60 rounds, ~1–2 s per verb, the kill at round
  * 36 (0.60). The nominal run is ≈ 5 min; the timeout is the established 2× envelope.
  */
+@Tag("oop")
 class OutProcessCrossClientRYWTest {
     private static final Logger LOGGER = LoggerFactory.getLogger(OutProcessCrossClientRYWTest.class);
 
