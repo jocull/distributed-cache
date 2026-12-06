@@ -1,6 +1,5 @@
-package com.github.jocull.raftcache.proto.raft.communication;
+package com.github.jocull.raftcache.lib.raft.messages;
 
-import com.github.jocull.raftcache.lib.raft.messages.ClusterOperation;
 import com.github.jocull.raftcache.lib.topology.NodeAddress;
 
 /**

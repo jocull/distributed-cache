@@ -34,7 +34,7 @@ import com.github.jocull.raftcache.lib.raft.middleware.Handshake;
 import com.github.jocull.raftcache.lib.data.DataVersion;
 import com.github.jocull.raftcache.lib.data.Snapshot;
 import com.github.jocull.raftcache.lib.topology.NodeAddress;
-import com.github.jocull.raftcache.proto.raft.communication.ClusterJoinRequest;
+import com.github.jocull.raftcache.lib.raft.messages.ClusterJoinRequest;
 import com.google.protobuf.CodedOutputStream;
 import com.google.protobuf.DescriptorProtos;
 import com.google.protobuf.Descriptors;

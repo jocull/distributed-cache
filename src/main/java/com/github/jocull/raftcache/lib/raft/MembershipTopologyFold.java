@@ -3,9 +3,9 @@ package com.github.jocull.raftcache.lib.raft;
 import com.github.jocull.raftcache.lib.event.EventBus;
 import com.github.jocull.raftcache.lib.event.EventSubscriber;
 import com.github.jocull.raftcache.lib.raft.events.LogsCommitted;
+import com.github.jocull.raftcache.lib.raft.messages.ClusterJoinRequest;
 import com.github.jocull.raftcache.lib.topology.ClusterTopology;
 import com.github.jocull.raftcache.lib.topology.NodeIdentifier;
-import com.github.jocull.raftcache.proto.raft.communication.ClusterJoinRequest;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 

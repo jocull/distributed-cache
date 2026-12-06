@@ -9,10 +9,10 @@ import java.util.Objects;
  * replaces its state machine and log with the contained snapshot.
  *
  * <p>SNAPSHOTS.md stage 3: single-chunk form; {@code offset} and {@code done}
- * are reserved for a chunked send (the {@code InstallSnapshotExample} sketch
- * shape, with the payload typed as a loose {@code Object} — a state-machine
- * snapshot known to the state machine, {@code Serializable} for the wire —
- * mirroring {@link AppendEntries.RaftLog#getEntry()}).
+ * are reserved for a chunked send. The payload is typed as a loose
+ * {@code Object} — a state-machine snapshot known to the state machine,
+ * {@code Serializable} for the wire — mirroring
+ * {@link AppendEntries.RaftLog#getEntry()}.
  *
  * <p>{@code lastIncludedIndex}/{@code lastIncludedTerm} (Raft §7) is exactly the
  * snapshot boundary a follower records as its new start point on acceptance.

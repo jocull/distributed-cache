@@ -9,7 +9,6 @@ import com.github.jocull.raftcache.lib.raft.middleware.Acknowledgement;
 import com.github.jocull.raftcache.lib.raft.middleware.Handshake;
 import com.github.jocull.raftcache.lib.topology.NodeAddress;
 import com.github.jocull.raftcache.lib.raft.messages.proto.WireMessage;
-import com.github.jocull.raftcache.proto.raft.communication.ClusterJoinRequest;
 import com.google.protobuf.ByteString;
 
 import java.time.Duration;

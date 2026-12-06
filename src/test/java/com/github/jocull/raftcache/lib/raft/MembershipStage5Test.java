@@ -5,7 +5,7 @@ import com.github.jocull.raftcache.lib.topology.InMemoryTopologyDiscovery;
 import com.github.jocull.raftcache.lib.topology.NodeAddress;
 import com.github.jocull.raftcache.lib.topology.NodeIdentifier;
 import com.github.jocull.raftcache.lib.raft.messages.ClusterOperation;
-import com.github.jocull.raftcache.proto.raft.communication.ClusterJoinRequest;
+import com.github.jocull.raftcache.lib.raft.messages.ClusterJoinRequest;
 import org.junit.jupiter.api.Test;
 
 import java.util.ArrayList;

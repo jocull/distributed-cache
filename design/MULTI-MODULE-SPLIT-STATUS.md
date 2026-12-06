@@ -7,7 +7,7 @@ progresses. Evidence (commands + results) recorded at the point each gate passes
 |---|---|---|---|---|
 | P0 | Baseline: `RemoteCacheClientTest` + `SocketChannelMiddlewareTest` green pre-change | DONE | `mvn -o -B test -Dtest='RemoteCacheClientTest,SocketChannelMiddlewareTest'` → 18 tests, 0 failures, BUILD SUCCESS (2026-12-05 21:37) | n/a |
 | P1 | Refactor A — `InboundDispatcher` decouples `SocketChannelMiddleware` from `RaftNode` (§4) | DONE | Gate 1 `mvn -o -B -Dtest='SocketChannelMiddleware*Test,MembershipStage*Test,RaftNodeTest' test` → 194 tests, 0 failures, 1 skipped (pre-existing), BUILD SUCCESS (2026-12-06 00:18); Gate 2 `mvn -o -B test -Dtest='RemoteCacheClient*Test,ClientBWireServiceTest'` → 24 tests, 0 failures, BUILD SUCCESS (00:19); extra `RaftNodeRegistryTest` (not matched by §4's exact-name `RaftNodeTest` pattern) → 5 tests, 0 failures (00:19) | see commit below |
-| P2 | Refactor B — `ClusterJoinRequest` move + legacy `proto` deletions (§5, §3) | PENDING | §5 gate green + G3 grep clean | — |
+| P2 | Refactor B — `ClusterJoinRequest` move + legacy `proto` deletions (§5, §3) | DONE | §5 gate `mvn -o -B -Dtest='WireSerializationTest,MembershipStage*Test' test` → 29 tests, 0 failures, BUILD SUCCESS (2026-12-06 00:23); G3 `grep -rn "raftcache\.proto\|InstallSnapshotExample" --include=*.java src` → zero hits; `mvn -o -B -q test-compile` clean (00:24) | see commit below |
 | P3 | Root pom (packaging=pom) + 4 module poms; main-source moves (§7, §2) | PENDING | `mvn -B clean install -DskipTests` 4/4 SUCCESS | — |
 | P4 | Test-tree migration (§6) | PENDING | per-module `mvn -o -B test` all green, 0 failures | — |
 | P5 | Runtime classpaths (§9) + docs | PENDING | `bash -n` all 3 scripts; consumer re-point compiles | — |
@@ -27,3 +27,10 @@ Notes / deviations from spec:
 5. **Intake additions** (house style, not speced): `setInboundDispatcher` NPE `"dispatcher must not be null"`; `RaftNodeRegistry.add` NPE `"raftNode must not be null"` (the old `addNode(null)` pin, moved with the registry it now guards).
 6. **`FakeRaftNode`** test double made public (class + accessors) so `RaftNodeRegistryTest` (package `lib.raft`) can reuse it from `lib.raft.middleware`.
 7. **`RaftNodeRegistryTest`** (new, 5 tests) is not covered by the §4 gate pattern (exact-name `RaftNodeTest`); run and green separately.
+
+**P2 (Refactor B):**
+
+1. **Spec §5 caller list verified complete this time** (unlike §4): the 3 main importers (`WireCodec`, `RaftManager`, `MembershipTopologyFold`) and 6 test importers (`MembershipStage{2..6}Test`, `WireSerializationTest`) were the exact full set — confirmed by `grep -rln "raftcache\.proto" --include=*.java src`.
+2. **`ClusterJoinRequest`** moved via `git mv` (rename preserved), package line → `lib.raft.messages`, dropped its same-package `ClusterOperation` import per §5.
+3. **Deleted** the 6 dead `proto/raft/*` main files + `proto/raft/RaftNodeTest.java` (@Disabled scratch) + `lib/raft/InstallSnapshotExample.java`, per §3. The entire `proto/` main + test tree is gone (only `src/main/proto/wire.proto` remains, which is the protobuf source and stays).
+4. **Stale javadoc fix (house style, not speced):** `InstallSnapshot.java`'s class javadoc referenced the deleted `InstallSnapshotExample` sketch; rewrote the sentence to drop the reference so the §8 P2 gate grep (`…\|InstallSnapshotExample`) comes back clean.

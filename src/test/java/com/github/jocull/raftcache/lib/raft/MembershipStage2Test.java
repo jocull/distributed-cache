@@ -24,7 +24,7 @@ import com.github.jocull.raftcache.lib.raft.messages.StateRequest;
 import com.github.jocull.raftcache.lib.raft.messages.StateResponse;
 import com.github.jocull.raftcache.lib.raft.messages.VoteRequest;
 import com.github.jocull.raftcache.lib.raft.messages.VoteResponse;
-import com.github.jocull.raftcache.proto.raft.communication.ClusterJoinRequest;
+import com.github.jocull.raftcache.lib.raft.messages.ClusterJoinRequest;
 import org.junit.jupiter.api.Test;
 
 import java.time.Instant;
