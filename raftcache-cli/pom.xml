@@ -1,0 +1,37 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<project xmlns="http://maven.apache.org/POM/4.0.0"
+         xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
+         xsi:schemaLocation="http://maven.apache.org/POM/4.0.0 http://maven.apache.org/xsd/maven-4.0.0.xsd">
+    <modelVersion>4.0.0</modelVersion>
+
+    <parent>
+        <groupId>com.github.jocull</groupId>
+        <artifactId>raftcache</artifactId>
+        <version>0.1-SNAPSHOT</version>
+    </parent>
+
+    <!-- The two front doors: ClientMain, RedisCliMain. Their import sets are
+         core + client only — no server class at all — so cli needs no server
+         dependency to compile (server nodes start out-of-process at runtime).
+         No Main-Class manifest: the jar is a plain jar, the CLI mains are
+         launched with an explicit classpath. -->
+    <artifactId>raftcache-cli</artifactId>
+
+    <dependencies>
+        <dependency>
+            <groupId>com.github.jocull</groupId>
+            <artifactId>raftcache-core</artifactId>
+        </dependency>
+        <dependency>
+            <groupId>com.github.jocull</groupId>
+            <artifactId>raftcache-client</artifactId>
+        </dependency>
+
+        <dependency>
+            <groupId>org.junit.jupiter</groupId>
+            <artifactId>junit-jupiter</artifactId>
+            <scope>test</scope>
+        </dependency>
+    </dependencies>
+
+</project>

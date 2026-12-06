@@ -4,108 +4,129 @@
          xsi:schemaLocation="http://maven.apache.org/POM/4.0.0 http://maven.apache.org/xsd/maven-4.0.0.xsd">
     <modelVersion>4.0.0</modelVersion>
 
+    <!-- Aggregator only (packaging=pom): the actual build lives in the four modules below.
+         The GAV com.github.jocull:raftcache:0.1-SNAPSHOT is kept so the install-coordinate
+         history stays continuous. The spring-boot-starter-parent:2.4.0 parent (EOL) is
+         dropped: it was used only for BOM pinning, and its own comment admitted the starter
+         can't even parse this codebase's bytecode (and its 2.5.2 install-plugin pin is
+         exactly what breaks offline installs). -->
     <groupId>com.github.jocull</groupId>
     <artifactId>raftcache</artifactId>
     <version>0.1-SNAPSHOT</version>
+    <packaging>pom</packaging>
 
-    <parent>
-        <groupId>org.springframework.boot</groupId>
-        <artifactId>spring-boot-starter-parent</artifactId>
-        <version>2.4.0</version>
-    </parent>
+    <modules>
+        <module>raftcache-core</module>
+        <module>raftcache-client</module>
+        <module>raftcache-server</module>
+        <module>raftcache-cli</module>
+    </modules>
 
     <properties>
         <!-- Java 17 is the floor: buildable on any 17+ JDK (17, 21, 22, 25, ...), and the
              release=17 compiler setting enforces that the code depends only on APIs present
              in 17, so the bytecode runs unchanged on a 17 runtime. The compiler itself may
              be any newer JDK installed on the build machine. -->
-        <java.version>17</java.version>
         <maven.compiler.release>17</maven.compiler.release>
         <project.build.sourceEncoding>UTF-8</project.build.sourceEncoding>
     </properties>
 
-    <dependencies>
-        <!-- Only the logging half of the old spring-boot-starter: the starter itself
-             (Spring Boot 2.4.0, bundled Spring 5.3.1) cannot parse this project's
-             Java-17-and-up bytecode, so no Spring context can ever start here. The parent
-             BOM still pins the version. -->
-        <dependency>
-            <groupId>ch.qos.logback</groupId>
-            <artifactId>logback-classic</artifactId>
-        </dependency>
-        <dependency>
-            <groupId>org.apache.commons</groupId>
-            <artifactId>commons-lang3</artifactId>
-            <version>3.12.0</version>
-        </dependency>
-        <!-- Wire codec (SCOPE.md Decision #9 successor / Follow-up #11, 2026-11-24,
-             new-dependency gate cleared by the user): the protobuf-java runtime for
-             the generated wire messages in src/main/proto/wire.proto. The .proto file
-             is the compatibility contract; field numbers there are frozen. -->
-        <dependency>
-            <groupId>com.google.protobuf</groupId>
-            <artifactId>protobuf-java</artifactId>
-            <version>4.35.0</version>
-        </dependency>
-        <dependency>
-            <groupId>commons-codec</groupId>
-            <artifactId>commons-codec</artifactId>
-            <version>1.15</version>
-        </dependency>
+    <dependencyManagement>
+        <dependencies>
+            <!-- In-repo modules: children reference these without a version. -->
+            <dependency>
+                <groupId>com.github.jocull</groupId>
+                <artifactId>raftcache-core</artifactId>
+                <version>${project.version}</version>
+            </dependency>
+            <dependency>
+                <groupId>com.github.jocull</groupId>
+                <artifactId>raftcache-client</artifactId>
+                <version>${project.version}</version>
+            </dependency>
+            <dependency>
+                <groupId>com.github.jocull</groupId>
+                <artifactId>raftcache-server</artifactId>
+                <version>${project.version}</version>
+            </dependency>
+            <dependency>
+                <groupId>com.github.jocull</groupId>
+                <artifactId>raftcache-cli</artifactId>
+                <version>${project.version}</version>
+            </dependency>
 
-        <dependency>
-            <groupId>io.github.resilience4j</groupId>
-            <artifactId>resilience4j-retry</artifactId>
-            <version>1.7.1</version>
-            <scope>test</scope>
-        </dependency>
-        <dependency>
-            <groupId>org.junit.jupiter</groupId>
-            <artifactId>junit-jupiter</artifactId>
-            <scope>test</scope>
-        </dependency>
-        <dependency>
-            <groupId>org.mockito</groupId>
-            <artifactId>mockito-core</artifactId>
-            <scope>test</scope>
-        </dependency>
-    </dependencies>
+            <!-- Externals at the versions the single-module build resolved
+                 (dependency:list verified 2026-12-05). -->
+            <dependency>
+                <groupId>ch.qos.logback</groupId>
+                <artifactId>logback-classic</artifactId>
+                <version>1.2.3</version>
+            </dependency>
+            <dependency>
+                <groupId>org.apache.commons</groupId>
+                <artifactId>commons-lang3</artifactId>
+                <version>3.12.0</version>
+            </dependency>
+            <!-- Wire codec (SCOPE.md Decision #9 successor / Follow-up #11, 2026-11-24,
+                 new-dependency gate cleared by the user): the protobuf-java runtime for
+                 the generated wire messages in raftcache-core/src/main/proto/wire.proto.
+                 The .proto file is the compatibility contract; field numbers there are frozen. -->
+            <dependency>
+                <groupId>com.google.protobuf</groupId>
+                <artifactId>protobuf-java</artifactId>
+                <version>4.35.0</version>
+            </dependency>
+            <dependency>
+                <groupId>commons-codec</groupId>
+                <artifactId>commons-codec</artifactId>
+                <version>1.15</version>
+            </dependency>
+            <dependency>
+                <groupId>io.github.resilience4j</groupId>
+                <artifactId>resilience4j-retry</artifactId>
+                <version>1.7.1</version>
+            </dependency>
+            <dependency>
+                <groupId>org.junit.jupiter</groupId>
+                <artifactId>junit-jupiter</artifactId>
+                <version>5.7.0</version>
+            </dependency>
+            <dependency>
+                <groupId>org.mockito</groupId>
+                <artifactId>mockito-core</artifactId>
+                <version>3.6.0</version>
+            </dependency>
+        </dependencies>
+    </dependencyManagement>
 
     <build>
-        <plugins>
-            <!-- Codegen for src/main/proto/*.proto (Follow-up #11). Generates Java
-                 into the com.github.jocull.raftcache.lib.raft.messages.proto package
-                 (set in wire.proto's java_package option) — a separate package from
-                 the hand-written lib/raft/messages POJOs on purpose, so the generated
-                 classes never collide with them; the codec adapter (Step B) maps
-                 POJO <-> generated message at the SocketChannelMiddleware frame seam.
-             -->
-            <plugin>
-                <groupId>org.xolstice.maven.plugins</groupId>
-                <artifactId>protobuf-maven-plugin</artifactId>
-                <version>0.6.1</version>
-                <configuration>
-                    <protocArtifact>com.google.protobuf:protoc:4.35.0:exe:${os.detected.classifier}</protocArtifact>
-                </configuration>
-                <executions>
-                    <execution>
-                        <id>compile-protos</id>
-                        <goals>
-                            <goal>compile</goal>
-                        </goals>
-                    </execution>
-                </executions>
-            </plugin>
-        </plugins>
-        <extensions>
-            <!-- Resolves ${os.detected.classifier} (linux-x86_64 / osx-x86_64 / ...)
-                 for the protoc artifact above, so the build is portable. -->
-            <extension>
-                <groupId>kr.motd.maven</groupId>
-                <artifactId>os-maven-plugin</artifactId>
-                <version>1.7.1</version>
-            </extension>
-        </extensions>
+        <pluginManagement>
+            <plugins>
+                <!-- Replaces the Boot-pinned 3.8.1; release=17 comes from the property
+                     above, set explicitly for clarity. -->
+                <plugin>
+                    <groupId>org.apache.maven.plugins</groupId>
+                    <artifactId>maven-compiler-plugin</artifactId>
+                    <version>3.13.0</version>
+                    <configuration>
+                        <release>17</release>
+                    </configuration>
+                </plugin>
+                <!-- Replaces the Boot-pinned 2.22.2; JUnit 5 native. -->
+                <plugin>
+                    <groupId>org.apache.maven.plugins</groupId>
+                    <artifactId>maven-surefire-plugin</artifactId>
+                    <version>3.2.5</version>
+                </plugin>
+                <!-- Version pin only; the execution + protoc artifact config live in
+                     raftcache-core (the module that owns wire.proto). -->
+                <plugin>
+                    <groupId>org.xolstice.maven.plugins</groupId>
+                    <artifactId>protobuf-maven-plugin</artifactId>
+                    <version>0.6.1</version>
+                </plugin>
+            </plugins>
+        </pluginManagement>
     </build>
 
 </project>

@@ -1,0 +1,50 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<project xmlns="http://maven.apache.org/POM/4.0.0"
+         xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
+         xsi:schemaLocation="http://maven.apache.org/POM/4.0.0 http://maven.apache.org/xsd/maven-4.0.0.xsd">
+    <modelVersion>4.0.0</modelVersion>
+
+    <parent>
+        <groupId>com.github.jocull</groupId>
+        <artifactId>raftcache</artifactId>
+        <version>0.1-SNAPSHOT</version>
+    </parent>
+
+    <!-- The node: Raft core, state machine, in-process cache facade, mains.
+         The test-scoped client dep exists because the cluster-level tests of the
+         client API (RemoteCacheClientTest, StressScenario*, acceptance tests)
+         build a real 3-node socket cluster AND drive RemoteCacheClient — both
+         must be on the test classpath. -->
+    <artifactId>raftcache-server</artifactId>
+
+    <dependencies>
+        <dependency>
+            <groupId>com.github.jocull</groupId>
+            <artifactId>raftcache-core</artifactId>
+        </dependency>
+
+        <dependency>
+            <groupId>com.github.jocull</groupId>
+            <artifactId>raftcache-client</artifactId>
+            <scope>test</scope>
+        </dependency>
+        <dependency>
+            <groupId>org.junit.jupiter</groupId>
+            <artifactId>junit-jupiter</artifactId>
+            <scope>test</scope>
+        </dependency>
+        <!-- Users: RaftLogsTest, SocketChannelMiddlewareIntakeTest. -->
+        <dependency>
+            <groupId>org.mockito</groupId>
+            <artifactId>mockito-core</artifactId>
+            <scope>test</scope>
+        </dependency>
+        <!-- Sole user: lib/raft/RaftNodeTest. -->
+        <dependency>
+            <groupId>io.github.resilience4j</groupId>
+            <artifactId>resilience4j-retry</artifactId>
+            <scope>test</scope>
+        </dependency>
+    </dependencies>
+
+</project>
