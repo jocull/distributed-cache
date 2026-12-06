@@ -1,12 +1,15 @@
 package com.github.jocull.raftcache.lib.raft.middleware;
 
-import com.github.jocull.raftcache.lib.raft.RaftNode;
 import com.github.jocull.raftcache.lib.topology.NodeAddress;
 
 import java.util.function.Consumer;
 
 public interface ChannelMiddleware {
-    ChannelSide openChannel(RaftNode source, NodeAddress targetAddress);
+    /**
+     * Open a channel from {@code source} (the client identity the handshake presents) to
+     * {@code targetAddress} (the peer's wire address).
+     */
+    ChannelSide openChannel(NodeAddress source, NodeAddress targetAddress);
 
     // TODO: Do we really need this interface? It doesn't appear useful yet.
     interface ChannelPair {

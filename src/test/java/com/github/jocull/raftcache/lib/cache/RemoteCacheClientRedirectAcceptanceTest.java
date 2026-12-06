@@ -5,6 +5,7 @@ import com.github.jocull.raftcache.lib.raft.NodeConnectionOutbound;
 import com.github.jocull.raftcache.lib.raft.NodeStates;
 import com.github.jocull.raftcache.lib.raft.RaftLog;
 import com.github.jocull.raftcache.lib.raft.RaftNode;
+import com.github.jocull.raftcache.lib.raft.RaftNodeRegistry;
 import com.github.jocull.raftcache.lib.raft.TermIndex;
 import com.github.jocull.raftcache.lib.raft.middleware.ChannelMiddleware;
 import com.github.jocull.raftcache.lib.raft.middleware.SocketChannelMiddleware;
@@ -184,8 +185,10 @@ class RemoteCacheClientRedirectAcceptanceTest {
             // The node's wire address IS this middleware's bound address — the same
             // identity the client dials and the registry must resolve it by.
             this.address = middleware.getAddress();
-            // Required for the server-side handshake to resolve the dialed address to this node.
-            middleware.addNode(this);
+            // Required for the server-side handshake to resolve the dialed address to this node:
+            // the registry serves as the middleware's inbound dispatcher.
+            final RaftNodeRegistry registry = new RaftNodeRegistry().add(this);
+            middleware.setInboundDispatcher(registry.asDispatcher());
         }
 
         NodeAddress address() {

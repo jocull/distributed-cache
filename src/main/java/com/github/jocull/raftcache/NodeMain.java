@@ -5,6 +5,7 @@ import com.github.jocull.raftcache.lib.data.PartitionMap;
 import com.github.jocull.raftcache.lib.raft.NodeStates;
 import com.github.jocull.raftcache.lib.raft.RaftManager;
 import com.github.jocull.raftcache.lib.raft.RaftNode;
+import com.github.jocull.raftcache.lib.raft.RaftNodeRegistry;
 import com.github.jocull.raftcache.lib.raft.middleware.SocketChannelMiddleware;
 import com.github.jocull.raftcache.lib.topology.InMemoryTopologyDiscovery;
 import com.github.jocull.raftcache.lib.topology.NodeAddress;
@@ -187,7 +188,10 @@ public final class NodeMain {
         for (NodeAddress peer : config.peers()) {
             discovery.addKnownNode(peer);
         }
-        middleware.addNode(node);
+        // Main.java:140-149 — the node's registry is the middleware's inbound dispatcher, so
+        // the server-side handshake resolves the dialed address to this node through it.
+        final RaftNodeRegistry registry = new RaftNodeRegistry().add(node);
+        middleware.setInboundDispatcher(registry.asDispatcher());
 
         // Phase 3 (Main.java:151-156) — same partition-map size constant as Main; this
         // cache replays its own node's committed entries into its own map.

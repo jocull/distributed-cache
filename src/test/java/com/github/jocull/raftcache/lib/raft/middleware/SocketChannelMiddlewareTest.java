@@ -1,7 +1,7 @@
 package com.github.jocull.raftcache.lib.raft.middleware;
 
 import com.github.jocull.raftcache.lib.raft.NodeConnectionOutbound;
-import com.github.jocull.raftcache.lib.raft.RaftNode;
+import com.github.jocull.raftcache.lib.raft.RaftNodeRegistry;
 import com.github.jocull.raftcache.lib.raft.messages.TermIndex;
 import com.github.jocull.raftcache.lib.raft.messages.VoteResponse;
 import com.github.jocull.raftcache.lib.topology.NodeAddress;
@@ -37,6 +37,9 @@ import static org.junit.jupiter.api.Assertions.fail;
  *
  * The fake node (FakeRaftNode) plays only the server-side role the real RaftNodeImpl plays
  * on the accepted side: acceptConnection installs a receiver sink. Everything else is inert.
+ * Since the module split (MULTI-MODULE-SPLIT §4) the middleware no longer holds the node
+ * registry: each test builds a RaftNodeRegistry and wires it in via setInboundDispatcher,
+ * exactly as Main/NodeMain do.
  */
 class SocketChannelMiddlewareTest {
 
@@ -56,11 +59,11 @@ class SocketChannelMiddlewareTest {
             final NodeAddress b = mwB.getAddress();
             final FakeRaftNode nodeA = new FakeRaftNode("nodeA", a);
             final FakeRaftNode nodeB = new FakeRaftNode("nodeB", b);
-            mwA.addNode(nodeA);
-            mwB.addNode(nodeB);
+            wire(mwA, nodeA);
+            wire(mwB, nodeB);
 
             // The side reports the REMOTE node's address (the getRemoteNodeAddress contract).
-            final ChannelMiddleware.ChannelSide sideAB = mwA.openChannel(nodeA, b);
+            final ChannelMiddleware.ChannelSide sideAB = mwA.openChannel(a, b);
             assertEquals(b, sideAB.getAddress(), "ChannelSide must report the remote node's address");
 
             // N1: the ACK (written before acceptConnection) is what unblocked openChannel;
@@ -68,7 +71,7 @@ class SocketChannelMiddlewareTest {
             awaitAcceptedSides(nodeB, 1, "peer's receiver installed after the ACK");
 
             sideAB.setReceiver(nodeA::record); // client side: the node installs its own sink
-            final ChannelMiddleware.ChannelSide sideBA = mwB.openChannel(nodeB, a);
+            final ChannelMiddleware.ChannelSide sideBA = mwB.openChannel(b, a);
             assertEquals(a, sideBA.getAddress(), "ChannelSide must report the remote node's address");
             sideBA.setReceiver(nodeB::record);
 
@@ -104,17 +107,17 @@ class SocketChannelMiddlewareTest {
             final CompletableFuture<?> bDone = new CompletableFuture<>();
             final GatedAcceptNode nodeA = new GatedAcceptNode("nodeA", a, bDone);
             final GatedAcceptNode nodeB = new GatedAcceptNode("nodeB", b, aDone);
-            mwA.addNode(nodeA);
-            mwB.addNode(nodeB);
+            wire(mwA, nodeA);
+            wire(mwB, nodeB);
 
             final ExecutorService pool = Executors.newFixedThreadPool(2);
             try {
                 final Future<?> fa = pool.submit(() -> {
-                    mwA.openChannel(nodeA, b);
+                    mwA.openChannel(a, b);
                     aDone.complete(null);
                 });
                 final Future<?> fb = pool.submit(() -> {
-                    mwB.openChannel(nodeB, a);
+                    mwB.openChannel(b, a);
                     bDone.complete(null);
                 });
                 fa.get(15, TimeUnit.SECONDS);
@@ -135,10 +138,10 @@ class SocketChannelMiddlewareTest {
              final SocketChannelMiddleware mwB = new SocketChannelMiddleware()) {
             final FakeRaftNode nodeA = new FakeRaftNode("nodeA", mwA.getAddress());
             final FakeRaftNode nodeB = new FakeRaftNode("nodeB", mwB.getAddress());
-            mwA.addNode(nodeA);
-            mwB.addNode(nodeB);
+            wire(mwA, nodeA);
+            wire(mwB, nodeB);
 
-            final ChannelMiddleware.ChannelSide sideAB = mwA.openChannel(nodeA, mwB.getAddress());
+            final ChannelMiddleware.ChannelSide sideAB = mwA.openChannel(nodeA.getNodeAddress(), mwB.getAddress());
             sideAB.setReceiver(nodeA::record);
 
             final int count = 1000;
@@ -166,12 +169,12 @@ class SocketChannelMiddlewareTest {
             final NodeAddress b = mwB.getAddress();
             final FakeRaftNode nodeA = new FakeRaftNode("nodeA", a);
             final FakeRaftNode nodeB = new FakeRaftNode("nodeB", b);
-            mwA.addNode(nodeA);
-            mwB.addNode(nodeB);
+            wire(mwA, nodeA);
+            wire(mwB, nodeB);
 
-            final ChannelMiddleware.ChannelSide sideAB = mwA.openChannel(nodeA, b);
+            final ChannelMiddleware.ChannelSide sideAB = mwA.openChannel(a, b);
             sideAB.setReceiver(nodeA::record);
-            final ChannelMiddleware.ChannelSide sideBA = mwB.openChannel(nodeB, a);
+            final ChannelMiddleware.ChannelSide sideBA = mwB.openChannel(b, a);
             sideBA.setReceiver(nodeB::record);
 
             // Baseline: both directions deliver.
@@ -223,10 +226,10 @@ class SocketChannelMiddlewareTest {
         final SocketChannelMiddleware mwB = new SocketChannelMiddleware();
         final FakeRaftNode nodeA = new FakeRaftNode("nodeA", mwA.getAddress());
         final FakeRaftNode nodeB = new FakeRaftNode("nodeB", mwB.getAddress());
-        mwA.addNode(nodeA);
-        mwB.addNode(nodeB);
+        wire(mwA, nodeA);
+        wire(mwB, nodeB);
 
-        final ChannelMiddleware.ChannelSide sideAB = mwA.openChannel(nodeA, mwB.getAddress());
+        final ChannelMiddleware.ChannelSide sideAB = mwA.openChannel(nodeA.getNodeAddress(), mwB.getAddress());
         sideAB.setReceiver(nodeA::record);
         sideAB.send(frame(1));
         awaitFrames(() -> nodeB.received(), new int[]{1}, "pre-close a->b");
@@ -241,7 +244,7 @@ class SocketChannelMiddlewareTest {
 
         // New channels are refused outright.
         assertThrows(IllegalStateException.class,
-                () -> mwA.openChannel(nodeA, mwB.getAddress()),
+                () -> mwA.openChannel(nodeA.getNodeAddress(), mwB.getAddress()),
                 "openChannel on a closed middleware must fail");
 
         // A middleware with no channels closes cleanly, twice.
@@ -251,52 +254,79 @@ class SocketChannelMiddlewareTest {
     }
 
     /*
-     * Dialing a live server socket whose registry no longer knows the handshake target: the
-     * server closes the connection and the client fails the handshake with a clear error
-     * (the wire is still framed -- the server never sends a half-ACK).
+     * Dialing a live server socket whose host has NO dispatcher installed (the "no node
+     * behind this address" shape — a client-only middleware): the server closes the
+     * connection without an ACK and the client fails the handshake with a clear error (the
+     * wire is still framed — the server never sends a half-ACK).
      */
     @Test
-    void openChannelForUnregisteredTargetFails() {
+    void openChannelWithNoDispatcherFailsHandshake() {
+        try (final SocketChannelMiddleware mwA = new SocketChannelMiddleware();
+             final SocketChannelMiddleware mwB = new SocketChannelMiddleware()) {
+            final FakeRaftNode nodeA = new FakeRaftNode("nodeA", mwA.getAddress());
+            wire(mwA, nodeA);
+            // mwB intentionally has no dispatcher installed.
+
+            final IllegalStateException error = assertThrows(IllegalStateException.class,
+                    () -> mwA.openChannel(nodeA.getNodeAddress(), mwB.getAddress()),
+                    "A handshake into a dispatcher-less middleware must fail");
+            assertTrue(error.getMessage().contains("Handshake"),
+                    "Failure should name the failed handshake, was: " + error.getMessage());
+        }
+    }
+
+    /*
+     * Dialing a server socket whose dispatcher knows no node at the handshake target:
+     * the ACK-first ordering (N1) means the dial still COMPLETES — the rejection is the
+     * peer closing the channel right after, which the side reports as dead. No receiver is
+     * installed anywhere (the unknown node's acceptConnection is never reached).
+     */
+    @Test
+    void openChannelToUnknownTargetDiesAfterHandshake() {
         try (final SocketChannelMiddleware mwA = new SocketChannelMiddleware();
              final SocketChannelMiddleware mwB = new SocketChannelMiddleware()) {
             final FakeRaftNode nodeA = new FakeRaftNode("nodeA", mwA.getAddress());
             final FakeRaftNode nodeB = new FakeRaftNode("nodeB", mwB.getAddress());
-            mwA.addNode(nodeA);
-            mwB.addNode(nodeB);
-            assertTrue(mwB.removeNode(nodeB), "registry should report removal of a known node");
+            wire(mwA, nodeA);
+            final RaftNodeRegistry regB = new RaftNodeRegistry().add(nodeB);
+            mwB.setInboundDispatcher(regB.asDispatcher());
+            assertTrue(regB.remove(nodeB), "registry should report removal of a known node");
 
-            final IllegalStateException error = assertThrows(IllegalStateException.class,
-                    () -> mwA.openChannel(nodeA, mwB.getAddress()),
-                    "Handshake for an unregistered target must fail");
-            assertTrue(error.getMessage().contains("Handshake"),
-                    "Failure should name the failed handshake, was: " + error.getMessage());
+            final ChannelMiddleware.ChannelSide sideAB = mwA.openChannel(nodeA.getNodeAddress(), mwB.getAddress());
+            awaitDead(sideAB, "an unknown target must close the channel right after the ACK");
             assertEquals(0, nodeB.getAcceptedSides().size(), "No side may be accepted for an unknown target");
         }
     }
 
     /*
-     * Registry/address contract surface (parity with PassThruMiddleware): duplicate addNode
-     * is rejected, malformed node addresses are rejected up front, nulls fail fast.
+     * Registry/address contract surface (parity with PassThruMiddleware): the node registry
+     * now lives in RaftNodeRegistry (MULTI-MODULE-SPLIT §4) — duplicate add is rejected,
+     * malformed node addresses are rejected up front, nulls fail fast.
      */
     @Test
     void registryAndAddressContract() {
         try (final SocketChannelMiddleware mwA = new SocketChannelMiddleware()) {
             final FakeRaftNode nodeA = new FakeRaftNode("nodeA", mwA.getAddress());
-            mwA.addNode(nodeA);
-            assertTrue(mwA.getRegisteredNodes().containsKey(nodeA.getNodeAddress()));
+            final RaftNodeRegistry regA = new RaftNodeRegistry().add(nodeA);
+            mwA.setInboundDispatcher(regA.asDispatcher());
+            assertEquals(nodeA, regA.get(nodeA.getNodeAddress()),
+                    "The registry must answer the node at its own address");
 
-            assertThrows(IllegalArgumentException.class, () -> mwA.addNode(nodeA),
+            final IllegalArgumentException duplicate = assertThrows(IllegalArgumentException.class,
+                    () -> regA.add(nodeA),
                     "Adding the same node twice must be rejected");
+            assertEquals("Node nodeA already registered!", duplicate.getMessage(),
+                    "The duplicate refusal must name the registered node");
 
             assertThrows(IllegalArgumentException.class,
-                    () -> mwA.openChannel(nodeA, new NodeAddress("host-only-no-port")),
+                    () -> mwA.openChannel(nodeA.getNodeAddress(), new NodeAddress("host-only-no-port")),
                     "A node address without host:port must be rejected before any dial");
 
-            assertThrows(NullPointerException.class, () -> mwA.openChannel((RaftNode) null, nodeA.getNodeAddress()),
-                    "Null source node must be rejected");
-
             assertThrows(NullPointerException.class, () -> mwA.openChannel((NodeAddress) null, nodeA.getNodeAddress()),
-                    "Null client address must be rejected");
+                    "A null client address must be refused before any dial");
+
+            assertThrows(NullPointerException.class, () -> mwA.openChannel(nodeA.getNodeAddress(), (NodeAddress) null),
+                    "A null target address must be refused before any dial");
 
             // Two middlewares bind distinct ephemeral ports on the same loopback host.
             try (final SocketChannelMiddleware mwB = new SocketChannelMiddleware()) {
@@ -308,6 +338,14 @@ class SocketChannelMiddlewareTest {
     }
 
     // -----------------------------------------------------------------------
+
+    /**
+     * Registers {@code node} and wires its registry in as the middleware's inbound
+     * dispatcher — the same wiring Main/NodeMain do in production (MULTI-MODULE-SPLIT §4).
+     */
+    private static void wire(SocketChannelMiddleware middleware, FakeRaftNode node) {
+        middleware.setInboundDispatcher(new RaftNodeRegistry().add(node).asDispatcher());
+    }
 
     /**
      * A {@link FakeRaftNode} whose {@code acceptConnection} blocks until a gate (the peer's
@@ -375,6 +413,18 @@ class SocketChannelMiddlewareTest {
             if (System.currentTimeMillis() > deadline) {
                 fail(what + " — expected " + expected + " accepted side(s) but had "
                         + node.getAcceptedSides().size() + " after 10s");
+            }
+            awaitMillis(5);
+        }
+    }
+
+    /* Polls until the side reports dead (10 s / 5 ms, like awaitFrames): the rejection close
+     * lands on the handler thread a moment after the ACK, so an immediate assertion races. */
+    private static void awaitDead(ChannelMiddleware.ChannelSide side, String what) {
+        final long deadline = System.currentTimeMillis() + 10_000;
+        while (!side.isDead()) {
+            if (System.currentTimeMillis() > deadline) {
+                fail(what + " — the side must report dead within 10s");
             }
             awaitMillis(5);
         }

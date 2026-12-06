@@ -7,6 +7,7 @@ import com.github.jocull.raftcache.lib.event.EventBus;
 import com.github.jocull.raftcache.lib.raft.NodeStates;
 import com.github.jocull.raftcache.lib.raft.RaftManager;
 import com.github.jocull.raftcache.lib.raft.RaftNode;
+import com.github.jocull.raftcache.lib.raft.RaftNodeRegistry;
 import com.github.jocull.raftcache.lib.raft.middleware.SocketChannelMiddleware;
 import com.github.jocull.raftcache.lib.topology.InMemoryTopologyDiscovery;
 import com.github.jocull.raftcache.lib.topology.NodeAddress;
@@ -152,7 +153,10 @@ public class StressCluster implements AutoCloseable {
                     discoveries.get(i).addKnownNode(middlewares.get(j).getAddress());
                 }
             }
-            middlewares.get(i).addNode(nodes.get(i));
+            // The node's registry is its middleware's inbound dispatcher: the server-side
+            // handshake resolves the dialed address to this node through it.
+            final RaftNodeRegistry registry = new RaftNodeRegistry().add(nodes.get(i));
+            middlewares.get(i).setInboundDispatcher(registry.asDispatcher());
         }
 
         // Phase 3 — per-node state machine + facade. Each DistributedCache wires its own
@@ -324,7 +328,9 @@ public class StressCluster implements AutoCloseable {
 
         try {
             final RaftNode nodeNew = managerNew.newNode("node" + (i + 1), middlewareNew.getAddress());
-            middlewareNew.addNode(nodeNew); // required for the server-side handshake to resolve it
+            // required for the server-side handshake to resolve the dialed address to this node
+            final RaftNodeRegistry registryNew = new RaftNodeRegistry().add(nodeNew);
+            middlewareNew.setInboundDispatcher(registryNew.asDispatcher());
 
             // Connect, then start, both joined before any further step (same ritual as build):
             // the fresh node is a started FOLLOWER before the survivors talk to it.

@@ -1,5 +1,6 @@
 package com.github.jocull.raftcache.lib.raft.middleware;
 
+import com.github.jocull.raftcache.lib.raft.RaftNodeRegistry;
 import com.github.jocull.raftcache.lib.raft.messages.TermIndex;
 import com.github.jocull.raftcache.lib.raft.messages.VoteResponse;
 import com.github.jocull.raftcache.lib.topology.NodeAddress;
@@ -76,19 +77,21 @@ class SocketChannelMiddlewareFixedPortTest {
             final NodeAddress b = mwB.getAddress();
             final FakeRaftNode nodeA = new FakeRaftNode("nodeA", a);
             final FakeRaftNode nodeB = new FakeRaftNode("nodeB", b);
-            mwA.addNode(nodeA);
-            mwB.addNode(nodeB);
+            // Since the module split (MULTI-MODULE-SPLIT §4) the node registry lives in
+            // RaftNodeRegistry, wired in as the middleware's inbound dispatcher.
+            mwA.setInboundDispatcher(new RaftNodeRegistry().add(nodeA).asDispatcher());
+            mwB.setInboundDispatcher(new RaftNodeRegistry().add(nodeB).asDispatcher());
 
             // A dials B's fixed address; N1: the dial returns once B has ACKed, and B's
             // receiver install follows right after -- poll for it (same ritual as the
             // ephemeral test: sequential dial order).
-            final ChannelMiddleware.ChannelSide sideAB = mwA.openChannel(nodeA, b);
+            final ChannelMiddleware.ChannelSide sideAB = mwA.openChannel(a, b);
             assertEquals(b, sideAB.getAddress(), "ChannelSide must report the remote node's address");
             awaitAcceptedSides(nodeB, 1, "peer's receiver installed after the ACK");
             sideAB.setReceiver(nodeA::record);
 
             // B dials A's fixed address.
-            final ChannelMiddleware.ChannelSide sideBA = mwB.openChannel(nodeB, a);
+            final ChannelMiddleware.ChannelSide sideBA = mwB.openChannel(b, a);
             assertEquals(a, sideBA.getAddress(), "ChannelSide must report the remote node's address");
             sideBA.setReceiver(nodeB::record);
 

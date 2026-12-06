@@ -278,7 +278,7 @@ class ClientBWireServiceTest {
     private static ClientConnection openClient(ClusterKit kit, RaftNode target) {
         final RaftNode sourceAddress = kit.node(kit.indexOf(target) == 0 ? 1 : 0);
         final SocketChannelMiddleware clientMw = new SocketChannelMiddleware();
-        final ChannelMiddleware.ChannelSide side = clientMw.openChannel(sourceAddress, target.getNodeAddress());
+        final ChannelMiddleware.ChannelSide side = clientMw.openChannel(sourceAddress.getNodeAddress(), target.getNodeAddress());
         return new ClientConnection(side);
     }
 

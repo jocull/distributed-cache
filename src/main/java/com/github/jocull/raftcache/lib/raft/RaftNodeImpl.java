@@ -268,7 +268,7 @@ class RaftNodeImpl implements RaftNode {
         LOGGER.debug("{} Establishing connection to {}", id, remoteAddress.getAddress());
         final NodeConnectionOutbound connection = new NodeConnectionOutboundImpl(
                 fnReceiver -> CompletableFuture.runAsync(() -> fnReceiver.accept(behavior), nodeExecutor),
-                channelMiddleware.openChannel(this, remoteAddress));
+                channelMiddleware.openChannel(nodeAddress, remoteAddress));
         activeConnections.add(connection);
 
         final TermIndex currentTermIndex = logs.getCurrentTermIndex();

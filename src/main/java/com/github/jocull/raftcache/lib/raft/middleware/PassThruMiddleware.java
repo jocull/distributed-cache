@@ -152,12 +152,16 @@ public class PassThruMiddleware implements ChannelMiddleware, AutoCloseable {
     }
 
     @Override
-    public ChannelMiddleware.ChannelSide openChannel(RaftNode source, NodeAddress targetAddress) {
+    public ChannelMiddleware.ChannelSide openChannel(NodeAddress source, NodeAddress targetAddress) {
+        final RaftNode sourceNode = addressRaftNodeMap.get(source);
+        if (sourceNode == null) {
+            throw new IllegalStateException("Source node " + source.getAddress() + " was not registered!");
+        }
         final RaftNode target = addressRaftNodeMap.get(targetAddress);
         if (target == null) {
             throw new IllegalStateException("Target node " + targetAddress.getAddress() + " was not registered!");
         }
-        final PassThruPair pair = new PassThruPair(source, target);
+        final PassThruPair pair = new PassThruPair(sourceNode, target);
 
         target.acceptConnection(pair.getRight()).join(); // Let the connection establish first
         synchronized (connections) {

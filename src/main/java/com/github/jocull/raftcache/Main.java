@@ -5,6 +5,7 @@ import com.github.jocull.raftcache.lib.data.PartitionMap;
 import com.github.jocull.raftcache.lib.raft.NodeStates;
 import com.github.jocull.raftcache.lib.raft.RaftManager;
 import com.github.jocull.raftcache.lib.raft.RaftNode;
+import com.github.jocull.raftcache.lib.raft.RaftNodeRegistry;
 import com.github.jocull.raftcache.lib.raft.middleware.SocketChannelMiddleware;
 import com.github.jocull.raftcache.lib.topology.InMemoryTopologyDiscovery;
 import org.slf4j.Logger;
@@ -145,7 +146,10 @@ public class Main {
                     discoveries.get(i).addKnownNode(middlewares.get(j).getAddress());
                 }
             }
-            middlewares.get(i).addNode(nodes.get(i));
+            // The node's registry is its middleware's inbound dispatcher: the server-side
+            // handshake resolves the dialed address to this node through it.
+            final RaftNodeRegistry registry = new RaftNodeRegistry().add(nodes.get(i));
+            middlewares.get(i).setInboundDispatcher(registry.asDispatcher());
         }
 
         // Phase 3 -- per-node state machine + facade: each cache replays its own node's

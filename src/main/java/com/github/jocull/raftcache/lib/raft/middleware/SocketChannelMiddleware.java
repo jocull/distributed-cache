@@ -1,6 +1,5 @@
 package com.github.jocull.raftcache.lib.raft.middleware;
 
-import com.github.jocull.raftcache.lib.raft.RaftNode;
 import com.github.jocull.raftcache.lib.raft.messages.WireCodec;
 import com.github.jocull.raftcache.lib.topology.NodeAddress;
 import com.google.protobuf.InvalidProtocolBufferException;
@@ -16,9 +15,7 @@ import java.net.ServerSocket;
 import java.net.Socket;
 import java.net.SocketException;
 import java.util.ArrayList;
-import java.util.HashMap;
 import java.util.List;
-import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
 import java.util.concurrent.BlockingQueue;
@@ -35,10 +32,12 @@ import java.util.function.Consumer;
  * {@link PassThruMiddleware} so anything running over PassThru runs unchanged over sockets
  * (invariant N1).
  *
- * <p>One middleware hosts one logical node (the registry is the same {@code addNode} contract
- * as {@link PassThruMiddleware}), so the IT harness builds one middleware per cluster node.
- * The bound {@code host:port} (ephemeral) is the node's wire address, exposed via
- * {@link #getAddress()}; a remote node dials this address through {@link #openChannel}.
+ * <p>One middleware hosts the transport for one logical node: the host installs an
+ * {@link InboundDispatcher} (typically {@code RaftNodeRegistry#asDispatcher()}) that routes
+ * accepted handshakes to the node behind this middleware's bound address, so the middleware
+ * itself never names the raft layer. The bound {@code host:port} (ephemeral) is the node's
+ * wire address, exposed via {@link #getAddress()}; a remote node dials this address through
+ * {@link #openChannel}.
  *
  * <p>Handshake (N1): {@code openChannel} dials, writes a {@link Handshake} frame
  * (client + target node addresses), and blocks until it reads back an {@link Acknowledgement}
@@ -46,12 +45,15 @@ import java.util.function.Consumer;
  * the TCP handshake but never ACKs (frozen accept loop, dying rebind race) fails the dial
  * instead of parking the dialer. The timeout is cleared again before the persistent reader
  * starts, so a live-but-idle channel never times out.
- * The server handler reads the handshake, resolves the target node from its registry, writes
- * the ACK <em>first</em>, and only then runs {@code target.acceptConnection(side)} — which
- * installs the peer's receiver — non-blockingly. A frame the dialer sends before that install
- * lands is buffered by the channel and flushed in order when the receiver is set, so
- * per-channel delivery order still holds; and {@code openChannel} no longer waits on the
- * peer's executor (the old join-before-ACK wedged two simultaneously dialing nodes).
+ * The server handler reads the handshake, writes the ACK <em>first</em>, and only then hands
+ * the channel to the installed {@link InboundDispatcher} (which resolves the target node and
+ * runs {@code acceptConnection(side)} — installing the peer's receiver — non-blockingly). A
+ * middleware with no dispatcher rejects the handshake with a clean close (no ACK), which is
+ * the load-bearing behavior for a dialer probing an address with no node behind it. A frame
+ * the dialer sends before that install lands is buffered by the channel and flushed in order
+ * when the receiver is set, so per-channel delivery order still holds; and {@code openChannel}
+ * no longer waits on the peer's executor (the old join-before-ACK wedged two simultaneously
+ * dialing nodes).
  *
  * <p>Fault injection (N3, PassThru parity): {@link #interrupt(NodeAddress)} seals a logical
  * node: its outbound sides drop {@code send()} at the door, and its inbound sides keep consuming
@@ -129,8 +131,8 @@ public class SocketChannelMiddleware implements ChannelMiddleware, AutoCloseable
     /** The bound host:port — this middleware's (its node's) wire address. */
     private final NodeAddress ownAddress;
     private final Thread acceptorThread;
-    /** Registry keyed by node address, same contract as {@link PassThruMiddleware#addNode}. */
-    private final Map<NodeAddress, RaftNode> addressRaftNodeMap = new HashMap<>();
+    /** Inbound handler for accepted handshakes; null = reject every handshake with a clean close (no ACK). */
+    private volatile InboundDispatcher inboundDispatcher;
     /** Every connection this middleware participates in, on either side. */
     private final Set<Connection> connections = ConcurrentHashMap.newKeySet();
     /** Logical nodes currently sealed (partitioned). Checked on every send/deliver of every side. */
@@ -226,29 +228,19 @@ public class SocketChannelMiddleware implements ChannelMiddleware, AutoCloseable
         return ownAddress;
     }
 
-    public SocketChannelMiddleware addNode(RaftNode raftNode) {
-        Objects.requireNonNull(raftNode, "raftNode must not be null");
-        synchronized (addressRaftNodeMap) {
-            addressRaftNodeMap.compute(raftNode.getNodeAddress(), (k, v) -> {
-                if (v != null) {
-                    throw new IllegalArgumentException("Node " + v.getId() + " already registered!");
-                }
-                return raftNode;
-            });
-        }
-        return this;
-    }
-
-    public boolean removeNode(RaftNode raftNode) {
-        synchronized (addressRaftNodeMap) {
-            return addressRaftNodeMap.remove(raftNode.getNodeAddress()) != null;
-        }
-    }
-
-    public Map<NodeAddress, RaftNode> getRegisteredNodes() {
-        synchronized (addressRaftNodeMap) {
-            return Map.copyOf(addressRaftNodeMap);
-        }
+    /**
+     * Installs the handler for accepted handshakes: each accepted channel is handed to
+     * {@link InboundDispatcher#dispatch}, which resolves the handshake's target and installs
+     * the receiver (or rejects — the middleware then closes the channel). A middleware with no
+     * dispatcher rejects every handshake with a clean close (no ACK), which is the behavior a
+     * client-only (dial-out) middleware must have, and the one that lets a dialer detect
+     * "no node behind this address" as a handshake failure.
+     *
+     * @param dispatcher the dispatcher to install (must not be null)
+     */
+    public void setInboundDispatcher(InboundDispatcher dispatcher) {
+        Objects.requireNonNull(dispatcher, "dispatcher must not be null");
+        this.inboundDispatcher = dispatcher;
     }
 
     // ---------------------------------------------------------------------------
@@ -283,21 +275,13 @@ public class SocketChannelMiddleware implements ChannelMiddleware, AutoCloseable
     // ChannelMiddleware
     // ---------------------------------------------------------------------------
 
-    @Override
-    public ChannelSide openChannel(RaftNode source, NodeAddress targetAddress) {
-        Objects.requireNonNull(source, "source must not be null");
-        final NodeAddress clientAddress = Objects.requireNonNull(source.getNodeAddress(),
-                "source.getNodeAddress() must not be null");
-        return openChannel(clientAddress, targetAddress);
-    }
-
     /**
      * Open a client-side channel to {@code targetAddress} presenting {@code clientAddress} as
-     * the client identity — for callers that are not a registered {@link RaftNode} (e.g. the
-     * remote cache client). Identical dial sequence to {@link #openChannel(RaftNode,
-     * NodeAddress)}: handshake, ACK, reader started. When this returns the peer has
-     * acknowledged the handshake and will install its receiver; frames sent in the gap are
-     * buffered and delivered in order.
+     * the client identity — for callers that are not a registered node behind this middleware
+     * (e.g. the remote cache client, or a node dialing a peer's wire address). The dial
+     * sequence: handshake, ACK, reader started. When this returns the peer has acknowledged
+     * the handshake and will install its receiver; frames sent in the gap are buffered and
+     * delivered in order.
      *
      * @param clientAddress the address the handshake presents as its client (must not be null)
      * @param targetAddress the peer's bound {@code host:port} (must not be null)
@@ -417,9 +401,11 @@ public class SocketChannelMiddleware implements ChannelMiddleware, AutoCloseable
     }
 
     /**
-     * Handoff sequence for one incoming connection: read the handshake, resolve the target
-     * node from the registry, write the ACK, then run {@code acceptConnection} (receiver
-     * install) non-blockingly — and then this thread becomes the connection's reader loop.
+     * Handoff sequence for one incoming connection: read the handshake; if no dispatcher is
+     * installed, reject with a clean close (no ACK — the dialer's handshake read sees the EOF);
+     * otherwise write the ACK and hand the channel to the {@link InboundDispatcher}
+     * (target resolution + receiver install, non-blocking). Then — when the channel survived —
+     * this thread becomes the connection's reader loop.
      */
     private void handleIncoming(Socket socket) {
         try {
@@ -436,21 +422,20 @@ public class SocketChannelMiddleware implements ChannelMiddleware, AutoCloseable
             } catch (ClassCastException e) {
                 throw new IllegalStateException("Expected Handshake frame, got " + first, e);
             }
-            final RaftNode target;
-            synchronized (addressRaftNodeMap) {
-                target = addressRaftNodeMap.get(handshake.getTarget());
-            }
-            if (target == null) {
-                LOGGER.debug("Handshake from {} addressed to unknown node {} — closing connection",
+            final InboundDispatcher dispatcher = this.inboundDispatcher;
+            if (dispatcher == null) {
+                LOGGER.debug("Handshake from {} to {} but no dispatcher is installed — closing connection",
                         handshake.getClient().getAddress(), handshake.getTarget().getAddress());
                 socket.close();
                 return;
             }
-            connection = new Connection(socket, target.getNodeAddress(), handshake.getClient());
+            // ownAddress = the handshake's target (the sealing key for interrupt/restore); the
+            // peer's address is what ChannelSide.getAddress() reports to the dialer.
+            connection = new Connection(socket, handshake.getTarget(), handshake.getClient());
             connections.add(connection);
             final SocketChannelSide side = new SocketChannelSide(connection);
             LOGGER.debug("Accepted connection: client {} -> node {}",
-                    handshake.getClient().getAddress(), target.getId());
+                    handshake.getClient().getAddress(), handshake.getTarget().getAddress());
             // N1: write the ACK FIRST, so the dialing peer's openChannel unblocks the moment the
             // handshake round-trips — without waiting on this node's executor. The dialer may send
             // its Introduction before our receiver is installed; Connection.deliver buffers such
@@ -458,12 +443,13 @@ public class SocketChannelMiddleware implements ChannelMiddleware, AutoCloseable
             // per-channel delivery order (N1) still holds. (Joining acceptConnection before the ACK
             // is what wedged both nodes' executors when two nodes dialed each other simultaneously.)
             connection.sendLocked(new Acknowledgement());
-            // Accept non-blockingly: a failed accept would strand a channel nobody reads (its
-            // reader loop would buffer forever), so close it — the peer sees the link die.
-            target.acceptConnection(side).whenComplete((ignored, error) -> {
+            // Dispatch non-blockingly: a failed dispatch (unknown target or a rejected accept)
+            // would strand a channel nobody reads (its reader loop would buffer forever), so
+            // close it — the peer sees the link die.
+            dispatcher.dispatch(handshake.getTarget(), side).whenComplete((ignored, error) -> {
                 if (error != null) {
-                    LOGGER.debug("acceptConnection failed for client {} -> node {}; closing channel",
-                            handshake.getClient().getAddress(), target.getId(), error);
+                    LOGGER.debug("Inbound dispatch failed for client {} -> node {}; closing channel",
+                            handshake.getClient().getAddress(), handshake.getTarget().getAddress(), error);
                     side.close();
                 }
             });

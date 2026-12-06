@@ -22,9 +22,10 @@ import java.util.concurrent.CopyOnWriteArrayList;
  * {@link #acceptConnection(ChannelMiddleware.ChannelSide)}, this node installs a receiver
  * sink on the side (recording every inbound message) and remembers the side so the test can
  * send back to the peer. Everything else (state, logs, election) is out of scope for a
- * transport test, so those methods are inert stubs.
+ * transport test, so those methods are inert stubs. Also used by
+ * {@code RaftNodeRegistryTest} for the accept-side of the dispatcher handoff.
  */
-class FakeRaftNode implements RaftNode {
+public class FakeRaftNode implements RaftNode {
     private final String id;
     private final NodeAddress address;
 
@@ -33,26 +34,26 @@ class FakeRaftNode implements RaftNode {
     /** Every inbound side this node accepted, in accept order. */
     private final List<ChannelMiddleware.ChannelSide> acceptedSides = new CopyOnWriteArrayList<>();
 
-    FakeRaftNode(String id, NodeAddress address) {
+    public FakeRaftNode(String id, NodeAddress address) {
         this.id = id;
         this.address = address;
     }
 
-    List<Object> received() {
+    public List<Object> received() {
         return List.copyOf(received);
     }
 
     /** Receiver sink for a channel's {@code setReceiver}; same effect as accepting a connection. */
-    void record(Object message) {
+    public void record(Object message) {
         received.add(message);
     }
 
-    ChannelMiddleware.ChannelSide lastAcceptedSide() {
+    public ChannelMiddleware.ChannelSide lastAcceptedSide() {
         return acceptedSides.isEmpty() ? null : acceptedSides.get(acceptedSides.size() - 1);
     }
 
     /** Sides accepted so far (a receiver was installed on each, in accept order). */
-    List<ChannelMiddleware.ChannelSide> getAcceptedSides() {
+    public List<ChannelMiddleware.ChannelSide> getAcceptedSides() {
         return List.copyOf(acceptedSides);
     }
 
