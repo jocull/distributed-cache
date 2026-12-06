@@ -28,6 +28,16 @@
             <artifactId>raftcache-client</artifactId>
             <scope>test</scope>
         </dependency>
+        <!-- The out-of-process scenario tests (OutProcess*, ProcessCluster) call the
+             CLI's static renderer ClientMain.renderValue to build expected output,
+             and the spawned client JVMs run ClientMain. Test-scoped only: the
+             spawned JVMs get it via the surefire classpath. (No reactor cycle:
+             cli depends on core+client, not on server.) -->
+        <dependency>
+            <groupId>com.github.jocull</groupId>
+            <artifactId>raftcache-cli</artifactId>
+            <scope>test</scope>
+        </dependency>
         <dependency>
             <groupId>org.junit.jupiter</groupId>
             <artifactId>junit-jupiter</artifactId>
