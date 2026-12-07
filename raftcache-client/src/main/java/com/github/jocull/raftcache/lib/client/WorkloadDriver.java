@@ -404,12 +404,14 @@ public final class WorkloadDriver {
     }
 
     /**
-     * Runs the full phase machine (ramp → steady → optional burst → quiesce) and returns
-     * the report. Blocks for {@code duration} plus thread bring-up/drain. All T clients
-     * are closed before returning, even if a writer thread faults. Does not throw for
-     * workload outcomes — those surface as counts and listener calls.
+     * Runs the pre-flight probe of the keyspace ({@link #preflightKeyspaceCheck()}) and
+     * then the full phase machine (ramp → steady → optional burst → quiesce), returning
+     * the report. Blocks for {@code duration} plus the probe and thread bring-up/drain.
+     * All T clients are closed before returning, even if a writer thread faults. Does
+     * not throw for workload outcomes — those surface as counts and listener calls.
      */
     public RunReport run() {
+        preflightKeyspaceCheck(); // before startNs: probe time is not part of the run's clock
         final long startNs = System.nanoTime();
         final long runNanos = options.duration().toNanos();
         final long endNs = startNs + runNanos;
@@ -488,6 +490,70 @@ public final class WorkloadDriver {
                 abandoned, violations, committedLoss, p50, p99, agg);
         log.info("WorkloadDriver: {}", report);
         return report;
+    }
+
+    /**
+     * Pre-flight keyspace probe (stale-data detection): before any work is generated, count
+     * how many keys of this run's fixed keyspace already hold a value. The "no impossible
+     * value" check ({@link #checkValue}) assumes a <em>fresh</em> keyspace — every value it
+     * sees must be one this run issued — so a keyspace left dirty by an earlier run or
+     * another client is misread as impossible values and inflates {@code rawViolations}.
+     * The probe surfaces that premise violation up front as one logged verdict line.
+     *
+     * <p>Read-only and bounded: one GET per key, the client's request timeout per probe.
+     * Never throws — a probe fault is counted, not fatal; a cluster that will not answer
+     * the probes will not answer the run either, and that surfaces as abandons. Probers
+     * number the run's thread count (one client each, §4: one client per thread) and pull
+     * keys off a shared cursor.
+     */
+    private void preflightKeyspaceCheck() {
+        final int K = options.keySpace();
+        final int probers = Math.min(options.threads(), K);
+        final AtomicLong present = new AtomicLong();
+        final AtomicLong probeFaults = new AtomicLong();
+        final AtomicLong cursor = new AtomicLong();
+        final List<Thread> pool = new ArrayList<>(probers);
+        for (int id = 0; id < probers; id++) {
+            final RemoteCacheClient client = new RemoteCacheClient(bootstrap, options.requestTimeout());
+            final Thread prober = new Thread(() -> {
+                try {
+                    for (long i = cursor.getAndIncrement(); i < K; i = cursor.getAndIncrement()) {
+                        try {
+                            final KeyDataOutput view = client.get(keyOf((int) i)).join().orElse(null);
+                            if (view != null && view.getData() != null && view.getData().get(VALUE_FIELD) != null) {
+                                present.incrementAndGet();
+                            }
+                        } catch (RuntimeException probeFault) {
+                            probeFaults.incrementAndGet();
+                        }
+                    }
+                } finally {
+                    client.close();
+                }
+            }, "workload-preflight-" + id);
+            prober.start();
+            pool.add(prober);
+        }
+        for (Thread prober : pool) {
+            try {
+                prober.join();
+            } catch (InterruptedException interrupted) {
+                Thread.currentThread().interrupt();
+                return;
+            }
+        }
+        final long n = present.get();
+        final long f = probeFaults.get();
+        if (n == 0 && f == 0) {
+            log.info("WorkloadDriver: preflight: 0 of {} keys hold a value → keyspace is fresh", K);
+        } else if (n > 0) {
+            log.warn("WorkloadDriver: preflight: {} of {} keys ALREADY hold a value → keyspace NOT fresh{} — "
+                    + "the 'no impossible value' check assumes a fresh keyspace, so stale values will "
+                    + "be flagged as rawViolations",
+                    n, K, f == 0 ? "" : " (" + f + " probe faults)");
+        } else {
+            log.warn("WorkloadDriver: preflight: all {} probes failed → cannot determine keyspace freshness", K);
+        }
     }
 
     /** Heartbeat cadence — fine-grained enough that the P4 overlap delta (last line
