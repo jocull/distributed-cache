@@ -12,10 +12,12 @@ and the flush tests in `ClientBWireServiceTest`, `RaftNodeTest`, `RedisCliMainTe
 
 Operators today have no way to reset the keyspace except `docker compose down/up`,
 which reboots every node, re-runs the election, and — by the documented startup
-window — opens the split-brain exposure we have been chasing
-(`HARDENING-PLAN.md`). A `FLUSHALL` that the cluster **commits and replicates**
-is the surgical reset: no re-election, no log re-anchoring, the same data path
-a `DEL` already uses, applied at its log index on every node.
+window — reopens the split-brain exposure audited and closed in
+`HARDENING-PLAN.md` ("Split-brain chase — the onVoteRequest up-to-date rule",
+2026-12-07: the rule is term-first and the real-vote path now pins it). A
+`FLUSHALL` that the cluster **commits and replicates** is the surgical reset:
+no re-election, no log re-anchoring, the same data path a `DEL` already uses,
+applied at its log index on every node.
 
 ## 2. Design decision: a log entry, not a local clear
 

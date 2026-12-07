@@ -37,6 +37,62 @@ Phase 5 (partition ownership) / Phase 6 (repartitioning).
 
 ---
 
+## Split-brain chase — the onVoteRequest up-to-date rule (closeout, 2026-12-07)
+
+The SOAK post-mortem (`SOAK-POSTMORTEM-2026-12-03.md` §8.3.2) recorded one event that
+*looked* like a split brain: two nodes each logged `Became leader` within 13 ms, in two
+different terms (term 3 and term 4). The line of the chase: **could a lower-term,
+higher-index zombie candidate have been *granted* a vote because the up-to-date rule was
+misread index-first — letting a diverged zombie win an election and commit entries a
+fresher node never saw?** `FLUSHALL.md` §1 pointed this chase at this plan.
+**Closeout: refuted — the rule is term-first, and the real-vote path now pins it.**
+
+**Audit (real-vote path, refuted by inspection):**
+
+- The domain comparator `TermIndex.compareTo` (`TermIndex.java:82`) orders **term first,
+  then index** — exactly Raft §5.4.1's up-to-date rule. There is no index-first comparator
+  in play. (`TermIndexTest` pins the ordering at the unit level.)
+- The grant decision (`RaftNodeBehaviorFollower.onVoteRequest`, `:191–195`) compares the
+  candidate's **last log entry** against the voter's **current (unmutated) last log entry**
+  and grants iff `compareTo >= 0`. `votedForNodeId` is set **only on a grant** (`:203–204`);
+  a denial never burns the vote, so a fresher candidate later in the same term can still
+  be granted.
+- The vote conversion (`RaftNodeImpl.convertToFollowerForVote`) advances the term but
+  **deliberately does not roll the log back**, so the comparison always reads the voter's
+  real current tail — a rollback here would have let the rule read a stale tail.
+- The candidate's real-vote report (`RaftNodeBehaviorCandidate:34`) sends
+  `getCurrentTermIndex()` (its **last** entry), consistent with the pre-vote fix.
+- A same-term double grant is impossible (the `votedForNodeId != null` guard at `:146`),
+  and a null-sender grant is refused before any comparison (`:137`).
+
+**The one evidenced event is provably safe** (`SOAK-POSTMORTEM` §8.3.2): all three nodes
+shared the same log tail `term=2, index=186678` through the whole election; the term-3
+zombie appended **zero** entries as leader; its snapshot burst was rejected by both
+higher-term peers; and the committed index advanced monotonically under term 4. There was
+no divergence to commit — a liveness wobble (overlapping 150–300 ms follower timeouts),
+not a safety breach.
+
+**The coverage gap we closed.** Every existing bar in
+`RaftNodeBehaviorFollowerVoteTest` used a candidate tail whose **term equals** the voter's
+last-entry term, so the *term-first axis itself was never exercised on the real-vote
+grant* — the discriminating case (a zombie with a **lower term but a higher index**) was
+unpinned. The pre-vote path already pinned this (`2c4dd89` voter-side, `1dc88a6`
+candidate-side, fix `6b33a9c`); the real-vote path did not.
+
+**The new bar** — `RaftNodeBehaviorFollowerVoteTest#upToDateRuleIsTermFirst_...`:
+voter tail `(3,100)`; a **zombie** candidate tail `(2,500)` [lower term, higher index —
+the SOAK shape]; a **fresh** candidate tail `(3,101)`; both campaign for the next term.
+Assert: the zombie is **DENIED** even though its index is larger (the rule is term-first),
+the fresh candidate is **GRANTED**, and the zombie's denial did **not** burn the vote
+(same-term one-vote still lands on the fresh candidate).
+
+**Mutation proof** (per the plan's standing convention): flipping the grant to index-first
+(`Long.compare(index)`, term as tie-break) makes the zombie **granted** → the bar goes
+**red**; restoring term-first makes it **green**. So the bar is live and would catch an
+index-first regression in the real-vote grant path.
+
+---
+
 ## Running the cluster and the tests (quick reference)
 
 **Port map (do not reuse a base while another harness runs):**

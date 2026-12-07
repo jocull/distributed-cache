@@ -96,6 +96,81 @@ class RaftNodeBehaviorFollowerVoteTest {
         }
     }
 
+    // ---- The up-to-date rule's TERM-FIRST axis (the split-brain chase discriminator) ----
+
+    /**
+     * The split-brain chase discriminator, in the shape of the one evidenced SOAK event
+     * (SOAK-POSTMORTEM-2026-12-03 §8.3.2): a "zombie" candidate whose log tail has a
+     * <em>lower term but a higher index</em> than the voter's own tail.
+     *
+     * <p>Raft §5.4.1's up-to-date rule is <strong>term-first, then index</strong>: the zombie's
+     * larger index must NOT win, because its entries are from an older term and could overwrite
+     * the voter's newer-term entries. An index-first reading of the rule would GRANT the zombie
+     * and let a diverged node win an election — the exact safety breach the chase was hunting.
+     * This pins the real-vote grant on the term-first axis: the zombie is DENIED despite the
+     * larger index, a fresh same-term candidate is GRANTED, and the zombie's denial does NOT
+     * burn the voter's single vote (only a grant sets {@code votedForNodeId}).
+     */
+    @Test
+    void upToDateRuleIsTermFirst_zombieLowerTermHigherIndexDenied_freshSameTermGranted() {
+        try (final PassThruMiddleware middleware = new PassThruMiddleware();
+             final RaftManager raftManager = new RaftManager(new InMemoryTopologyDiscovery(), middleware)) {
+
+            final int voterLastTerm = 3;   final long voterLastIndex = 100L; // voter tail (3,100)
+            final int zombieTerm = 2;      final long zombieIndex = 500L;   // lower term, HIGHER index
+            final int freshTerm = 3;       final long freshIndex = 101L;    // same term, higher index
+            final int campaignTerm = 4;                            // both campaign for the next term
+
+            final RaftNodeImpl voter = (RaftNodeImpl) raftManager.newNode("voter", new NodeAddress("voterAddress"));
+            middleware.addNode(voter);
+
+            // Build the voter's log to tail (3, 100): 90 entries in term 1, then 10 in term 3, so the
+            // LAST entry — the one the up-to-date rule compares against — is (3, 100). Terms are
+            // non-decreasing along the log, so this append order is legal.
+            for (int i = 1; i <= 90; i++) {
+                voter.logs.appendLog(1, "term1-" + i);
+            }
+            for (int i = 91; i <= voterLastIndex; i++) {
+                voter.logs.appendLog(voterLastTerm, "term3-" + i);
+            }
+            assertEquals(voterLastIndex, voter.logs.getCurrentTermIndex().getIndex(), "sanity: voter log index");
+            assertEquals(voterLastTerm, voter.logs.getCurrentTermIndex().getTerm(), "sanity: voter log term");
+
+            voter.start().join(); // started FOLLOWER of term 0
+
+            final RecordingSender zombie = new RecordingSender("zombieCandidate");
+            final RecordingSender fresh = new RecordingSender("freshCandidate");
+
+            // 1) The zombie: lower term (2) but a HIGHER index (500) than the voter's (3,100).
+            //    Term-first => DENIED. An index-first reading would GRANT (500 > 100) — that is the bug.
+            voter.currentReceiver().onVoteRequest(zombie,
+                    new VoteRequest(campaignTerm, "zombieCandidate",
+                            new com.github.jocull.raftcache.lib.raft.messages.TermIndex(zombieTerm, zombieIndex)));
+            // 2) The fresh candidate: same term as the voter's tail (3) and a higher index (101).
+            //    => GRANTED — and it must be granted even though the zombie was seen first in the term.
+            voter.currentReceiver().onVoteRequest(fresh,
+                    new VoteRequest(campaignTerm, "freshCandidate",
+                            new com.github.jocull.raftcache.lib.raft.messages.TermIndex(freshTerm, freshIndex)));
+
+            // THE DISCRIMINATOR: the zombie is denied DESPITE the larger index (term-first, not index-first).
+            assertEquals(1, zombie.voteResponses().size(), "the zombie candidate must get exactly one vote response");
+            assertFalse(zombie.voteResponses().get(0).isVoteGranted(),
+                    "a lower-term candidate must be denied even when its index is larger (the rule is term-first, not index-first)");
+            assertEquals(campaignTerm, zombie.voteResponses().get(0).getTerm(), "the denial must echo the accepted term");
+
+            // The fresh candidate is granted in the SAME term => the zombie's denial did NOT burn the
+            // voter's single vote (a denial leaves votedForNodeId null; only a grant sets it).
+            assertEquals(1, fresh.voteResponses().size(),
+                    "a denial must not burn the vote: the fresh same-term candidate must still receive a response");
+            assertTrue(fresh.voteResponses().get(0).isVoteGranted(),
+                    "a same-term candidate as up-to-date as the voter's tail must be granted");
+
+            // Term conversion happened (0 -> campaignTerm), role unchanged.
+            assertEquals(NodeStates.FOLLOWER, ((RaftNodeBehavior) voter.currentReceiver()).state, "the vote path must not change the role");
+            assertEquals(campaignTerm, ((RaftNodeBehavior) voter.currentReceiver()).term, "the higher-term request must advance the term");
+        }
+    }
+
     // ---- Stage 6(i): a hostile wire tail on the vote path is refused before any mutation ----
 
     /**
