@@ -415,6 +415,15 @@ abstract class RaftNodeBehavior implements NodeCommunicationReceiver {
                 sender.sendCacheWriteResponse(new CacheWriteResponse(request, CacheStatus.NOT_LEADER, hint)));
     }
 
+    // FLUSHALL (2026-12-07): no key to name in the log line — the payload is the empty marker.
+    @Override
+    public void onCacheFlush(NodeConnectionOutbound sender, CacheFlushRequest request) {
+        LOGGER.warn("{} CacheFlushRequest from {} — {} does not serve writes; replying NOT_LEADER (leader hint when discoverable)",
+                self.getId(), sender.getRemoteNodeId(), state);
+        leaderHint().thenAccept(hint ->
+                sender.sendCacheWriteResponse(new CacheWriteResponse(request, CacheStatus.NOT_LEADER, hint)));
+    }
+
     /**
      * Client B §3.4 (2026-11-25, B2): a cache read is served from this node's LOCAL
      * state-machine view when one is wired (the facade's {@code setCacheReader} seam):

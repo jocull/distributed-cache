@@ -82,6 +82,13 @@ message KeyDataDeleteInput {
   string key = 1;
 }
 
+// Flush (FLUSHALL): an empty marker payload (FLUSHALL.md, 2026-12-07).
+// Deliberately field-less — proto3 has no `void`, and the state machine needs
+// nothing to clear itself: no key, no data, no TTL to serialize. The entry's
+// position in the log IS the operation, so the payload only has to exist.
+message KeyDataFlushInput {
+}
+
 // Expire: key + TTL. Duration is flat-serialized to nanoseconds (single int64),
 // preserving java.time.Duration's unit without nesting a duration message.
 message KeyDataExpireInput {
@@ -103,10 +110,11 @@ message KeyDataOutput {
 
 // One replicated log entry. `entry` is the oneof of the named entry
 // types the state machine applies today (StateMachineBridge.applyLog:
-// KeyDataInput / KeyDataDeleteInput / KeyDataExpireInput) plus the
-// current, tolerated `String` case (entries of other types today
-// advance the applied index with no state-machine action — modeled
-// honestly as an explicit string variant rather than a typed hole).
+// KeyDataInput / KeyDataDeleteInput / KeyDataExpireInput /
+// KeyDataFlushInput) plus the current, tolerated `String` case (entries
+// of other types today advance the applied index with no state-machine
+// action — modeled honestly as an explicit string variant rather than a
+// typed hole).
 message RaftLog {
   TermIndex term_index = 1;
   oneof entry {
@@ -120,6 +128,9 @@ message RaftLog {
     // a typed hole; the payload carries the operation itself (ClusterJoinRequest),
     // so one payload serves both carriers (the 21 client verb and this entry).
     ClusterJoinRequest cluster_join_request = 6;
+    // FLUSHALL (2026-12-07, FLUSHALL.md): the replicated flush entry — the
+    // next unused number (1–6 frozen), per the append-only rule.
+    KeyDataFlushInput   key_data_flush      = 7;
   }
 }
 
@@ -259,6 +270,13 @@ message CacheExpireRequest {
   KeyDataExpireInput payload      = 2;
 }
 
+// Flush (FLUSHALL, 2026-12-07): the empty marker payload — the state machine
+// needs nothing else to clear (FLUSHALL.md §3).
+message CacheFlushRequest {
+  string            request_id = 1;
+  KeyDataFlushInput payload    = 2;
+}
+
 // Read: a single key in; the reply carries value + version (or "not found").
 message CacheReadRequest {
   string request_id = 1;
@@ -340,19 +358,21 @@ message Acknowledgement {
 // message decoder WITHOUT loading any JVM class, which is the cross-language
 // property B (a non-JVM client) needs.
 //
-// The 20 variants are exactly the live wire set: the 12 raft messages of
+// The 22 variants are exactly the live wire set: the 12 raft messages of
 // lib/raft/messages the node dispatches on, the two channel frames
-// Handshake/Acknowledgement, and — since B step B1 (2026-11-25) — the six cache
-// client verbs (§3.1) that a non-JVM client can drive without loading a JVM
-// class. Value types (TermIndex, NodeAddress, NodeIdentifier, the KeyData*
+// Handshake/Acknowledgement, and — since B step B1 (2026-11-25) — the seven
+// cache client verbs (§3.1, `cache_flush_request` since FLUSHALL.md
+// 2026-12-07) that a non-JVM client can drive without loading a JVM class.
+// Value types (TermIndex, NodeAddress, NodeIdentifier, the KeyData*
 // payloads, AppendEntries.RaftLog) are NOT variants here: they never ride the
 // wire standalone — they travel as nested fields of the messages that carry
 // them.
 //
 // Field numbers 1–14 are FROZEN (compatibility rule 1); 15–20 were appended by
 // B1 following the same rule; 21 (cluster_join_request) by MEMBERSHIP Stage 1
-// (2026-11-27). To add a new wire message later: append a new variant with the
-// next unused number (1–21 are already allocated).
+// (2026-11-27); 22 (cache_flush_request) by FLUSHALL (2026-12-07).
+// To add a new wire message later: append a new variant with the next unused
+// number (1–22 are already allocated).
 message WireMessage {
   oneof message {
     AcknowledgeEntries        acknowledge_entries         = 1;
@@ -382,5 +402,8 @@ message WireMessage {
     // of one named member) — the next unused number after the B1 appends, per
     // the same append-only rule.
     ClusterJoinRequest        cluster_join_request        = 21;
+    // FLUSHALL (2026-12-07, FLUSHALL.md): the cache flush verb — the next
+    // unused number after the MEMBERSHIP append, per the same append-only rule.
+    CacheFlushRequest         cache_flush_request         = 22;
   }
 }

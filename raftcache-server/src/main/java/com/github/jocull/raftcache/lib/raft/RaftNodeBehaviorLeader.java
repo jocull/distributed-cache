@@ -2,6 +2,7 @@ package com.github.jocull.raftcache.lib.raft;
 
 import com.github.jocull.raftcache.lib.communication.KeyDataDeleteInput;
 import com.github.jocull.raftcache.lib.communication.KeyDataExpireInput;
+import com.github.jocull.raftcache.lib.communication.KeyDataFlushInput;
 import com.github.jocull.raftcache.lib.communication.KeyDataInput;
 import com.github.jocull.raftcache.lib.event.EventSubscriber;
 import com.github.jocull.raftcache.lib.raft.events.AppendLog;
@@ -10,6 +11,7 @@ import com.github.jocull.raftcache.lib.raft.messages.AcknowledgeEntries;
 import com.github.jocull.raftcache.lib.raft.messages.AppendEntries;
 import com.github.jocull.raftcache.lib.raft.messages.CacheDeleteRequest;
 import com.github.jocull.raftcache.lib.raft.messages.CacheExpireRequest;
+import com.github.jocull.raftcache.lib.raft.messages.CacheFlushRequest;
 import com.github.jocull.raftcache.lib.raft.messages.CachePutRequest;
 import com.github.jocull.raftcache.lib.raft.messages.CacheStatus;
 import com.github.jocull.raftcache.lib.raft.messages.CacheWriteResponse;
@@ -1015,6 +1017,25 @@ class RaftNodeBehaviorLeader extends RaftNodeBehavior {
                         sender.sendCacheWriteResponse(new CacheWriteResponse(request, CacheStatus.NOT_LEADER, null));
                     } else {
                         LOGGER.debug("{} CacheExpire (key={}) committed and applied — replying OK", self.getId(), payload.getKey());
+                        sender.sendCacheWriteResponse(new CacheWriteResponse(request, CacheStatus.OK, null));
+                    }
+                });
+    }
+
+    // FLUSHALL (2026-12-07): the leader's flush verb — the SAME commit path as the key
+    // verbs, with the empty marker entry as the log payload (no key, no data).
+    @Override
+    public void onCacheFlush(NodeConnectionOutbound sender, CacheFlushRequest request) {
+        LOGGER.debug("{} CacheFlushRequest from {} — submitting the flush entry to the commit log",
+                self.getId(), sender.getRemoteNodeId());
+        self.submit(new KeyDataFlushInput())
+                .whenComplete((ignored, error) -> {
+                    if (error != null) {
+                        LOGGER.warn("{} CacheFlush did not commit ({}: {}) — replying NOT_LEADER (retryable)",
+                                self.getId(), error.getClass().getSimpleName(), error.getMessage());
+                        sender.sendCacheWriteResponse(new CacheWriteResponse(request, CacheStatus.NOT_LEADER, null));
+                    } else {
+                        LOGGER.debug("{} CacheFlush committed and applied — replying OK", self.getId());
                         sender.sendCacheWriteResponse(new CacheWriteResponse(request, CacheStatus.OK, null));
                     }
                 });

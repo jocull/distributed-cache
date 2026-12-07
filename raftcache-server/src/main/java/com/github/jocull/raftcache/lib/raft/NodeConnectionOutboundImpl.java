@@ -118,6 +118,11 @@ class NodeConnectionOutboundImpl implements NodeConnectionOutbound {
             receiverProvider.run(receiver -> receiver.onCacheExpire(this, (CacheExpireRequest) message));
             return;
         }
+        // FLUSHALL (2026-12-07): the replicated flush verb — same pre-introduction lane as the others.
+        if (message instanceof CacheFlushRequest) {
+            receiverProvider.run(receiver -> receiver.onCacheFlush(this, (CacheFlushRequest) message));
+            return;
+        }
         if (message instanceof CacheReadRequest) {
             receiverProvider.run(receiver -> receiver.onCacheRead(this, (CacheReadRequest) message));
             return;
@@ -280,6 +285,13 @@ class NodeConnectionOutboundImpl implements NodeConnectionOutbound {
 
     @Override
     public CompletableFuture<CacheWriteResponse> sendCacheExpire(CacheExpireRequest request) {
+        final CompletableFuture<CacheWriteResponse> response = requests.getRequestFuture(request, CacheWriteResponse.class);
+        send(request);
+        return response;
+    }
+
+    @Override
+    public CompletableFuture<CacheWriteResponse> sendCacheFlush(CacheFlushRequest request) {
         final CompletableFuture<CacheWriteResponse> response = requests.getRequestFuture(request, CacheWriteResponse.class);
         send(request);
         return response;

@@ -2,6 +2,7 @@ package com.github.jocull.raftcache.lib.cache;
 
 import com.github.jocull.raftcache.lib.communication.KeyDataDeleteInput;
 import com.github.jocull.raftcache.lib.communication.KeyDataExpireInput;
+import com.github.jocull.raftcache.lib.communication.KeyDataFlushInput;
 import com.github.jocull.raftcache.lib.communication.KeyDataInput;
 import com.github.jocull.raftcache.lib.communication.KeyDataOutput;
 import com.github.jocull.raftcache.lib.raft.NodeStates;
@@ -9,6 +10,7 @@ import com.github.jocull.raftcache.lib.raft.middleware.ChannelMiddleware;
 import com.github.jocull.raftcache.lib.raft.middleware.SocketChannelMiddleware;
 import com.github.jocull.raftcache.lib.raft.messages.CacheDeleteRequest;
 import com.github.jocull.raftcache.lib.raft.messages.CacheExpireRequest;
+import com.github.jocull.raftcache.lib.raft.messages.CacheFlushRequest;
 import com.github.jocull.raftcache.lib.raft.messages.CachePutRequest;
 import com.github.jocull.raftcache.lib.raft.messages.CacheReadRequest;
 import com.github.jocull.raftcache.lib.raft.messages.CacheReadResponse;
@@ -41,7 +43,8 @@ import java.util.concurrent.TimeoutException;
 /**
  * The REMOTE client for the distributed cache (client B, {@code REMOTE-CLIENT-B-CLIENT-RPC.md}):
  * the same verb surface as the in-process {@link DistributedCache} facade
- * ({@link #put}, {@link #delete}, {@link #expire}, {@link #get}), delivered over real sockets —
+ * ({@link #put}, {@link #delete}, {@link #expire}, {@link #get}) plus FLUSHALL
+ * ({@link #flush}, {@code design/FLUSHALL.md} — the one verb the facade does not have), delivered over real sockets —
  * and holding <em>no</em> {@code RaftNode} reference anywhere (acceptance: "real client over
  * sockets, no RaftNode ref"). The client speaks the frozen wire POJOs of
  * {@code lib.raft.messages} (envelopes 15–20 plus the pre-existing {@code StateRequest}/
@@ -215,6 +218,18 @@ public final class RemoteCacheClient implements AutoCloseable {
         }
         Objects.requireNonNull(ttl, "ttl must not be null");
         return write(new CacheExpireRequest(new KeyDataExpireInput(key, ttl)));
+    }
+
+    /**
+     * FLUSHALL ({@code design/FLUSHALL.md}): clears <em>every</em> key of the cache, routed
+     * to the current leader. The clear is a Raft-committed log entry (the empty marker
+     * {@link KeyDataFlushInput}), applied at its index on every node — a completed future
+     * therefore implies majority-commit and leader-local apply, exactly like the other
+     * writes. Flushing an already-empty cache is a no-op, so retries are safe, and no
+     * per-key events are published.
+     */
+    public CompletableFuture<Void> flush() {
+        return write(new CacheFlushRequest(new KeyDataFlushInput()));
     }
 
     /**

@@ -2,6 +2,7 @@ package com.github.jocull.raftcache.lib.raft.messages;
 
 import com.github.jocull.raftcache.lib.communication.KeyDataDeleteInput;
 import com.github.jocull.raftcache.lib.communication.KeyDataExpireInput;
+import com.github.jocull.raftcache.lib.communication.KeyDataFlushInput;
 import com.github.jocull.raftcache.lib.communication.KeyDataInput;
 import com.github.jocull.raftcache.lib.communication.KeyDataOutput;
 import com.github.jocull.raftcache.lib.raft.NodeStates;
@@ -32,17 +33,19 @@ import java.util.UUID;
  * cross-language property the remote client (Task 2) needs.
  *
  * <h2>Closed set</h2>
- * Exactly 21 types ride the wire as frames:
+ * Exactly 22 types ride the wire as frames:
  * {@link Introduction}, {@link AnnounceClusterTopology}, {@link StateRequest},
  * {@link StateResponse}, {@link VoteRequest}, {@link VoteResponse},
  * {@link PreVoteRequest}, {@link PreVoteResponse}, {@link AppendEntries},
  * {@link AcknowledgeEntries}, {@link InstallSnapshot}, {@link InstallSnapshotResponse},
  * {@link Handshake}, {@link Acknowledgement} — and, since client B step B1
- * (2026-11-25, B §3.1), the six client cache verbs: {@link CachePutRequest},
+ * (2026-11-25, B §3.1), the seven client cache verbs: {@link CachePutRequest},
  * {@link CacheDeleteRequest}, {@link CacheExpireRequest}, {@link CacheReadRequest},
- * {@link CacheWriteResponse}, {@link CacheReadResponse} — and, since MEMBERSHIP
- * Stage 1 (2026-11-27), the membership verb {@link ClusterJoinRequest} (join/leave
- * of one named member; the same payload also rides as a {@code RaftLog} entry).
+ * {@link CacheWriteResponse}, {@link CacheReadResponse}, {@link CacheFlushRequest}
+ * (since FLUSHALL, 2026-12-07 — an empty marker payload; the same payload also
+ * rides as a {@code RaftLog} entry) — and, since MEMBERSHIP Stage 1 (2026-11-27),
+ * the membership verb {@link ClusterJoinRequest} (join/leave of one named member;
+ * the same payload also rides as a {@code RaftLog} entry).
  * Value types ({@link TermIndex}, both {@code NodeIdentifier}s, {@link NodeAddress})
  * and the {@code KeyData*} payloads are NOT frame types — they travel as nested
  * fields of the messages that carry them ({@code RaftLog.oneof entry} and
@@ -57,10 +60,11 @@ import java.util.UUID;
  *       ({@code NodeRequests#completeRequest}), so the id is reconstructed via the
  *       package-private {@code Request(UUID)} factories, not re-drawn.</li>
  *   <li>{@link AppendEntries.RaftLog#getEntry()} is typed {@code Object}; the codec
- *       dispatches on the five entry types the state machine applies
+ *       dispatches on the six entry types the state machine applies
  *       ({@link KeyDataInput} / {@link KeyDataDeleteInput} / {@link KeyDataExpireInput}
- *       / {@link String} / {@link ClusterJoinRequest}) — the same closed set as the
- *       proto {@code RaftLog} oneof — and preserves the nested-class identity of the entry.</li>
+ *       / {@link KeyDataFlushInput} / {@link String} / {@link ClusterJoinRequest})
+ *       — the same closed set as the proto {@code RaftLog} oneof — and preserves
+ *       the nested-class identity of the entry.</li>
  *   <li>{@link InstallSnapshot#getPayload()} must be a {@code byte[]} chunk on the
  *       way out (it is the leader's serialized state-machine capture) and comes
  *       back byte-for-byte.</li>
@@ -73,7 +77,7 @@ import java.util.UUID;
  * package-private wire-reconstruction factories on {@code Request}/{@code StateRequest}.
  */
 public final class WireCodec {
-    private static final int FRAME_VARIANTS = 21;
+    private static final int FRAME_VARIANTS = 22;
 
     private WireCodec() {
     }
@@ -118,7 +122,7 @@ public final class WireCodec {
         roundTrip(new PreVoteResponse(2, true));
         roundTrip(new AcknowledgeEntries(1, true, new TermIndex(1, 1L)));
         // The replication frame is the hot path that paid the cold cost — exercise it with
-        // ALL five RaftLog entry variants so every nested type (KeyData* payloads, String,
+        // ALL six RaftLog entry variants so every nested type (KeyData* payloads, String,
         // membership) is class-loaded, not just the one the cluster happens to send first.
         roundTrip(new AppendEntries(1, new TermIndex(0, 0L), new TermIndex(1, 1L), List.of(
                 new AppendEntries.RaftLog(new TermIndex(1, 1L),
@@ -127,8 +131,10 @@ public final class WireCodec {
                         new KeyDataDeleteInput("warm")),
                 new AppendEntries.RaftLog(new TermIndex(1, 3L),
                         new KeyDataExpireInput("warm", Duration.ofMillis(1))),
-                new AppendEntries.RaftLog(new TermIndex(1, 4L), "warm-string-entry"),
-                new AppendEntries.RaftLog(new TermIndex(1, 5L),
+                new AppendEntries.RaftLog(new TermIndex(1, 4L),
+                        new KeyDataFlushInput()),
+                new AppendEntries.RaftLog(new TermIndex(1, 5L), "warm-string-entry"),
+                new AppendEntries.RaftLog(new TermIndex(1, 6L),
                         clusterJoinSample()))));
         roundTrip(new InstallSnapshot(1, "warm", 1L, 1, 0L, new byte[]{1, 2, 3}, true));
         roundTrip(new InstallSnapshotResponse(1, 1L, 0L));
@@ -141,6 +147,7 @@ public final class WireCodec {
         roundTrip(new CacheWriteResponse(new Request(), CacheStatus.OK, new NodeAddress("loopback:1")));
         roundTrip(new CacheReadResponse(new Request(), true,
                 new KeyDataOutput("warm", Map.of("d", new byte[]{1}), 1L)));
+        roundTrip(new CacheFlushRequest(new KeyDataFlushInput()));
         roundTrip(clusterJoinSample());
         // The read payload is not a frame variant — it crosses as raw bytes (B §3.2),
         // so round-trip it through its own pair.
@@ -160,7 +167,7 @@ public final class WireCodec {
     }
 
     /**
-     * Encode one wire frame (one of the 21 frame types) to its protocol-buffers bytes.
+     * Encode one wire frame (one of the 22 frame types) to its protocol-buffers bytes.
      *
      * @param message a wire message — one of the closed set above, or one of the
      *                {@code KeyData*} payloads (for the read response, B §3.2)
@@ -229,6 +236,9 @@ public final class WireCodec {
         if (message instanceof CacheReadResponse) {
             return WireMessage.newBuilder().setCacheReadResponse(toProto((CacheReadResponse) message)).build().toByteArray();
         }
+        if (message instanceof CacheFlushRequest) {
+            return WireMessage.newBuilder().setCacheFlushRequest(toProto((CacheFlushRequest) message)).build().toByteArray();
+        }
         if (message instanceof ClusterJoinRequest) {
             return WireMessage.newBuilder().setClusterJoinRequest(toProto((ClusterJoinRequest) message)).build().toByteArray();
         }
@@ -296,6 +306,8 @@ public final class WireCodec {
                 return fromProto(message.getCacheWriteResponse());
             case CACHE_READ_RESPONSE:
                 return fromProto(message.getCacheReadResponse());
+            case CACHE_FLUSH_REQUEST:
+                return fromProto(message.getCacheFlushRequest());
             case CLUSTER_JOIN_REQUEST:
                 return fromProto(message.getClusterJoinRequest());
             case MESSAGE_NOT_SET:
@@ -366,6 +378,12 @@ public final class WireCodec {
                 .build();
     }
 
+    // FLUSHALL (2026-12-07): the empty marker payload — nothing to map, the default
+    // instance IS the wire form.
+    private static com.github.jocull.raftcache.lib.raft.messages.proto.KeyDataFlushInput toProto(KeyDataFlushInput input) {
+        return com.github.jocull.raftcache.lib.raft.messages.proto.KeyDataFlushInput.getDefaultInstance();
+    }
+
     private static com.github.jocull.raftcache.lib.raft.messages.proto.KeyDataOutput toProto(KeyDataOutput output) {
         com.github.jocull.raftcache.lib.raft.messages.proto.KeyDataOutput.Builder builder =
                 com.github.jocull.raftcache.lib.raft.messages.proto.KeyDataOutput.newBuilder()
@@ -387,6 +405,9 @@ public final class WireCodec {
             builder.setKeyDataDelete(toProto((KeyDataDeleteInput) value));
         } else if (value instanceof KeyDataExpireInput) {
             builder.setKeyDataExpire(toProto((KeyDataExpireInput) value));
+        } else if (value instanceof KeyDataFlushInput) {
+            // FLUSHALL (2026-12-07): the replicated flush entry — the empty marker.
+            builder.setKeyDataFlush(toProto((KeyDataFlushInput) value));
         } else if (value instanceof String) {
             builder.setStringEntry((String) value);
         } else if (value instanceof ClusterJoinRequest) {
@@ -396,7 +417,8 @@ public final class WireCodec {
             throw new IllegalArgumentException(
                     "Unsupported RaftLog entry type: " + value.getClass().getName()
                             + " — the state machine applies KeyDataInput / KeyDataDeleteInput /"
-                            + " KeyDataExpireInput / String / ClusterJoinRequest entries only (see wire.proto RaftLog.oneof entry)");
+                            + " KeyDataExpireInput / KeyDataFlushInput / String /"
+                            + " ClusterJoinRequest entries only (see wire.proto RaftLog.oneof entry)");
         }
         return builder.build();
     }
@@ -550,6 +572,13 @@ public final class WireCodec {
                 .build();
     }
 
+    private static com.github.jocull.raftcache.lib.raft.messages.proto.CacheFlushRequest toProto(CacheFlushRequest request) {
+        return com.github.jocull.raftcache.lib.raft.messages.proto.CacheFlushRequest.newBuilder()
+                .setRequestId(request.getRequestId().toString())
+                .setPayload(toProto(request.getPayload()))
+                .build();
+    }
+
     private static com.github.jocull.raftcache.lib.raft.messages.proto.CacheReadRequest toProto(CacheReadRequest request) {
         return com.github.jocull.raftcache.lib.raft.messages.proto.CacheReadRequest.newBuilder()
                 .setRequestId(request.getRequestId().toString())
@@ -667,6 +696,10 @@ public final class WireCodec {
         return new CacheExpireRequest(UUID.fromString(request.getRequestId()), fromProto(request.getPayload()));
     }
 
+    private static CacheFlushRequest fromProto(com.github.jocull.raftcache.lib.raft.messages.proto.CacheFlushRequest request) {
+        return new CacheFlushRequest(UUID.fromString(request.getRequestId()), fromProto(request.getPayload()));
+    }
+
     private static CacheReadRequest fromProto(com.github.jocull.raftcache.lib.raft.messages.proto.CacheReadRequest request) {
         return new CacheReadRequest(UUID.fromString(request.getRequestId()), request.getKey());
     }
@@ -758,6 +791,9 @@ public final class WireCodec {
             case KEY_DATA_EXPIRE:
                 value = fromProto(entry.getKeyDataExpire());
                 break;
+            case KEY_DATA_FLUSH:
+                value = fromProto(entry.getKeyDataFlush());
+                break;
             case STRING_ENTRY:
                 value = entry.getStringEntry();
                 break;
@@ -782,6 +818,10 @@ public final class WireCodec {
 
     private static KeyDataExpireInput fromProto(com.github.jocull.raftcache.lib.raft.messages.proto.KeyDataExpireInput input) {
         return new KeyDataExpireInput(input.getKey(), Duration.ofNanos(input.getTtlNanos()));
+    }
+
+    private static KeyDataFlushInput fromProto(com.github.jocull.raftcache.lib.raft.messages.proto.KeyDataFlushInput input) {
+        return new KeyDataFlushInput();
     }
 
     private static KeyDataOutput fromProto(com.github.jocull.raftcache.lib.raft.messages.proto.KeyDataOutput output) {

@@ -2,6 +2,7 @@ package com.github.jocull.raftcache.lib.data;
 
 import com.github.jocull.raftcache.lib.communication.KeyDataDeleteInput;
 import com.github.jocull.raftcache.lib.communication.KeyDataExpireInput;
+import com.github.jocull.raftcache.lib.communication.KeyDataFlushInput;
 import com.github.jocull.raftcache.lib.communication.KeyDataInput;
 import com.github.jocull.raftcache.lib.event.EventBus;
 import com.github.jocull.raftcache.lib.event.EventSubscriber;
@@ -30,9 +31,10 @@ import java.util.concurrent.atomic.AtomicReference;
  * so log entries are applied on the publisher's own thread -- the single-threaded-per-node
  * mailbox model is preserved and no additional executors are introduced.
  *
- * <p>Entries of type {@link KeyDataInput} (SET), {@link KeyDataDeleteInput} (DELETE) and
- * {@link KeyDataExpireInput} (EXPIRE) have state-machine semantics; any other entry type
- * (e.g. plain strings used by the replication tests) is acknowledged and skipped.
+ * <p>Entries of type {@link KeyDataInput} (SET), {@link KeyDataDeleteInput} (DELETE),
+ * {@link KeyDataExpireInput} (EXPIRE) and {@link KeyDataFlushInput} (FLUSHALL) have
+ * state-machine semantics; any other entry type (e.g. plain strings used by the
+ * replication tests) is acknowledged and skipped.
  *
  * <p>Snapshot support (SNAPSHOTS.md stage 1, capture/replace): {@link #getSnapshot()}
  * captures the current state bound to the last applied log position (Raft §5.2.2's
@@ -137,6 +139,12 @@ public class StateMachineBridge extends EventSubscriber implements AutoCloseable
             final KeyDataExpireInput input = (KeyDataExpireInput) entry;
             final boolean updated = partitionMap.expireData(input);
             LOGGER.debug("Applied expire log @ index {} (key={}, ttl={}, live entry={})", index, input.getKey(), input.getTtl(), updated);
+        } else if (entry instanceof KeyDataFlushInput) {
+            // FLUSHALL (2026-12-07): the replicated clear-all — the empty marker entry
+            // needs no payload to apply. Idempotent: reapplying (or applying on a
+            // several-node shared bus) is safe under the replay guard above.
+            partitionMap.flush();
+            LOGGER.debug("Applied flush log @ index {} to the state machine", index);
         } else {
             // No state-machine handling for this entry type; acknowledge it by
             // advancing the applied index so later entries are not blocked behind it

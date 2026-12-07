@@ -146,6 +146,21 @@ public class PartitionMap {
     }
 
     /**
+     * FLUSHALL (2026-12-07, {@code design/FLUSHALL.md} §4): clears every entry in every
+     * partition via the silent state-machine path (the same per-partition mechanism
+     * {@link #restore} uses), leaving the shared monotonic {@code globalVersion} counter
+     * in place so subsequent writes still stamp strictly newer versions.
+     *
+     * <p>Idempotent and replay-safe: flushing an already-empty map clears nothing, and no
+     * state-machine events are published (flush is a bulk clear, not per-key removals).
+     */
+    public synchronized void flush() {
+        for (final KeyMap keyMap : partitionMap.values()) {
+            keyMap.restore(Map.of());
+        }
+    }
+
+    /**
      * Captures the state machine's full data state now (SNAPSHOTS.md stage 1): for every
      * key, its data, version counter and absolute expiration. Entries already expired at
      * this map's {@link #getClock()} are no longer part of the state and are not captured.

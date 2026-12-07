@@ -2,6 +2,7 @@ package com.github.jocull.raftcache.lib;
 
 import com.github.jocull.raftcache.lib.communication.KeyDataDeleteInput;
 import com.github.jocull.raftcache.lib.communication.KeyDataExpireInput;
+import com.github.jocull.raftcache.lib.communication.KeyDataFlushInput;
 import com.github.jocull.raftcache.lib.communication.KeyDataInput;
 import com.github.jocull.raftcache.lib.communication.KeyDataOutput;
 import com.github.jocull.raftcache.lib.raft.NodeStates;
@@ -10,6 +11,7 @@ import com.github.jocull.raftcache.lib.raft.messages.AnnounceClusterTopology;
 import com.github.jocull.raftcache.lib.raft.messages.AppendEntries;
 import com.github.jocull.raftcache.lib.raft.messages.CacheDeleteRequest;
 import com.github.jocull.raftcache.lib.raft.messages.CacheExpireRequest;
+import com.github.jocull.raftcache.lib.raft.messages.CacheFlushRequest;
 import com.github.jocull.raftcache.lib.raft.messages.CachePutRequest;
 import com.github.jocull.raftcache.lib.raft.messages.CacheReadRequest;
 import com.github.jocull.raftcache.lib.raft.messages.CacheReadResponse;
@@ -274,6 +276,11 @@ class WireSerializationTest {
 
         KeyDataExpireInput expire = new KeyDataExpireInput("orders:1", Duration.ofSeconds(45));
         assertEquals(expire, roundTripEntry(new AppendEntries.RaftLog(new TermIndex(1, 3), expire)));
+
+        // FLUSHALL (design/FLUSHALL.md §3): the flush entry is an empty marker — it
+        // carries nothing, so the round-trip is just "an empty flush marker comes back".
+        KeyDataFlushInput flush = new KeyDataFlushInput();
+        assertEquals(flush, roundTripEntry(new AppendEntries.RaftLog(new TermIndex(1, 4), flush)));
     }
 
     @Test
@@ -429,11 +436,11 @@ class WireSerializationTest {
 
     @Test
     void closedWireSetMatchesTheEnvelopeVariants() throws Exception {
-        // (1) The envelope is a closed set of exactly 21 variants, field numbers 1..21 —
+        // (1) The envelope is a closed set of exactly 22 variants, field numbers 1..22 —
         // this pin freezes the numbering a cross-language sender (the Task 2 client)
-        // would rely on.
+        // would rely on. 22 (cache_flush_request) was added by FLUSHALL (2026-12-07).
         WireMessage.MessageCase[] variants = WireMessage.MessageCase.values();
-        assertEquals(22, variants.length, "MESSAGE_NOT_SET + 21 frozen variants");
+        assertEquals(23, variants.length, "MESSAGE_NOT_SET + 22 frozen variants");
         Map<WireMessage.MessageCase, Integer> expected = new java.util.EnumMap<>(WireMessage.MessageCase.class);
         expected.put(WireMessage.MessageCase.ACKNOWLEDGE_ENTRIES, 1);
         expected.put(WireMessage.MessageCase.ANNOUNCE_CLUSTER_TOPOLOGY, 2);
@@ -456,7 +463,8 @@ class WireSerializationTest {
         expected.put(WireMessage.MessageCase.CACHE_READ_RESPONSE, 19);
         expected.put(WireMessage.MessageCase.CACHE_WRITE_RESPONSE, 20);
         expected.put(WireMessage.MessageCase.CLUSTER_JOIN_REQUEST, 21);
-        assertEquals(21, expected.size());
+        expected.put(WireMessage.MessageCase.CACHE_FLUSH_REQUEST, 22);
+        assertEquals(22, expected.size());
         for (WireMessage.MessageCase variant : variants) {
             if (variant == WireMessage.MessageCase.MESSAGE_NOT_SET) {
                 continue;
@@ -465,7 +473,7 @@ class WireSerializationTest {
                     "frozen field number for " + variant.name() + " drifted");
         }
 
-        // (2) Every one of the 21 POJO frame types round-trips to its exact class through
+        // (2) Every one of the 22 POJO frame types round-trips to its exact class through
         // the codec (the receiver's instanceof dispatch chain).
         for (Object frame : List.of(
                 new Introduction("n1", new NodeAddress("127.0.0.1:1"), new TermIndex(1, 1)),
@@ -492,6 +500,8 @@ class WireSerializationTest {
                 new CachePutRequest(new KeyDataInput("k", Map.of("f", new byte[]{1}))),
                 new CacheDeleteRequest(new KeyDataDeleteInput("k")),
                 new CacheExpireRequest(new KeyDataExpireInput("k", Duration.ofSeconds(30))),
+                // FLUSHALL (2026-12-07): the empty-marker verb frame (variant 22).
+                new CacheFlushRequest(new KeyDataFlushInput()),
                 new CacheReadRequest("k"),
                 new CacheWriteResponse(new StateRequest(), CacheStatus.OK, new NodeAddress("127.0.0.1:9")),
                 new CacheWriteResponse(new StateRequest(), CacheStatus.NOT_LEADER, null),
@@ -507,9 +517,9 @@ class WireSerializationTest {
             Object back = WireCodec.deserialize(WireCodec.serialize(frame));
             assertEquals(frame.getClass(), back.getClass(),
                     frame.getClass().getName() + " must round-trip to its exact class");
-            // The envelope's type tag must be a valid frozen variant (no drift outside 1..21).
+            // The envelope's type tag must be a valid frozen variant (no drift outside 1..22).
             int number = WireMessage.parseFrom(WireCodec.serialize(frame)).getMessageCase().getNumber();
-            assertTrue(number >= 1 && number <= 21,
+            assertTrue(number >= 1 && number <= 22,
                     frame.getClass().getName() + " must carry a valid envelope tag, got " + number);
         }
         // The 1:1 wire value mapping pins (field values, not just the class): the request's

@@ -3,6 +3,7 @@ package com.github.jocull.raftcache.lib.data;
 import com.github.jocull.raftcache.lib.MutableClock;
 import com.github.jocull.raftcache.lib.communication.KeyDataDeleteInput;
 import com.github.jocull.raftcache.lib.communication.KeyDataExpireInput;
+import com.github.jocull.raftcache.lib.communication.KeyDataFlushInput;
 import com.github.jocull.raftcache.lib.communication.KeyDataInput;
 import com.github.jocull.raftcache.lib.communication.KeyDataOutput;
 import com.github.jocull.raftcache.lib.event.EventBus;
@@ -268,6 +269,76 @@ public class StateMachineBridgeTest {
         // Past the extended deadline -> absent
         s.advanceMillis(7001L); // now == 13001
         assertTrue(s.map.getData("key1").isEmpty(), "key1 must be absent past the extended deadline");
+    }
+
+    // ---- FLUSHALL (design/FLUSHALL.md §4) ----
+    //
+    // The committed flush entry applies as a bulk clear of every key (a per-key event
+    // storm is deliberately not the model), advances the applied index like any other
+    // entry, is idempotent under re-delivery, and leaves the shared version counter
+    // monotonic so post-flush writes stamp strictly newer versions.
+
+    @Test
+    void testFlushClearsEveryKey() {
+        commit(new RaftLog<>(new TermIndex(1, 1), input("key1", "value1")));
+        commit(new RaftLog<>(new TermIndex(1, 2), input("key2", "value2")));
+        assertTrue(partitionMap.getData("key1").isPresent(), "Setup: key1 should be present");
+        assertTrue(partitionMap.getData("key2").isPresent(), "Setup: key2 should be present");
+
+        commit(new RaftLog<>(new TermIndex(1, 3), new KeyDataFlushInput()));
+
+        assertTrue(partitionMap.getData("key1").isEmpty(), "key1 should be gone after the flush entry was committed");
+        assertTrue(partitionMap.getData("key2").isEmpty(), "key2 should be gone after the flush entry was committed");
+        assertEquals(3L, bridge.getLastAppliedIndex());
+    }
+
+    @Test
+    void testFlushOfAnEmptyCacheIsANoOp() {
+        // A flush on an empty cache must not fail, must not block later entries, and must
+        // still advance the applied index (the entry was committed -- every node acks it)
+        commit(new RaftLog<>(new TermIndex(1, 1), new KeyDataFlushInput()));
+        assertEquals(1L, bridge.getLastAppliedIndex(), "A no-op flush must still advance the applied index");
+
+        commit(new RaftLog<>(new TermIndex(1, 2), input("key1", "value1")));
+        assertTrue(partitionMap.getData("key1").isPresent(), "A put after a no-op flush should apply");
+        assertEquals(2L, bridge.getLastAppliedIndex());
+    }
+
+    @Test
+    void testFlushThenReputAppliesInOrder() {
+        // put -> flush -> put must replay to "present, latest value" (post-flush put survives)
+        final List<RaftLog<?>> batch = List.of(
+                new RaftLog<>(new TermIndex(1, 1), input("key1", "v1")),
+                new RaftLog<>(new TermIndex(1, 2), new KeyDataFlushInput()),
+                new RaftLog<>(new TermIndex(1, 3), input("key1", "v2")));
+        commit(batch.toArray(new RaftLog[0]));
+        final KeyDataOutput present = partitionMap.getData("key1").orElseThrow(
+                () -> new AssertionError("key1 should be present again after the re-put"));
+        assertArrayEquals("v2".getBytes(StandardCharsets.UTF_8), present.getData().get("value"));
+        final long version = present.getVersion();
+
+        // Re-delivering the whole batch (shared in-process bus) must not re-apply any of it
+        commit(batch.toArray(new RaftLog[0]));
+
+        final KeyDataOutput redelivered = partitionMap.getData("key1").orElseThrow(
+                () -> new AssertionError("key1 should survive the duplicate delivery"));
+        assertArrayEquals("v2".getBytes(StandardCharsets.UTF_8), redelivered.getData().get("value"),
+                "Duplicate delivery should not re-apply the put/flush/put sequence");
+        assertEquals(version, redelivered.getVersion(), "Duplicate delivery should not re-apply the put/flush/put sequence");
+        assertEquals(3L, bridge.getLastAppliedIndex());
+    }
+
+    @Test
+    void testFlushDoesNotResetTheVersionCounter() {
+        commit(new RaftLog<>(new TermIndex(1, 1), input("key1", "v1")));
+        final long versionBefore = partitionMap.getData("key1").orElseThrow().getVersion();
+
+        commit(new RaftLog<>(new TermIndex(1, 2), new KeyDataFlushInput()));
+        commit(new RaftLog<>(new TermIndex(1, 3), input("key1", "v2")));
+
+        final long versionAfter = partitionMap.getData("key1").orElseThrow().getVersion();
+        assertTrue(versionAfter > versionBefore,
+                "The shared version counter must stay monotonic across a flush");
     }
 
     // ---- SNAPSHOTS.md stage 1 (capture/replace) ----

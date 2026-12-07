@@ -251,6 +251,71 @@ public class PartitionMapTest {
                 "A write after restore must get a version greater than every captured one");
     }
 
+    // ---- FLUSHALL (design/FLUSHALL.md §4) ----
+    //
+    // Map level (no Raft): the bulk clear rides the silent state-machine path -- it empties
+    // every partition, publishes no per-key events (a flush is not 1000 deletions), keeps the
+    // shared monotonic version counter in place, and is idempotent (flushing an empty map
+    // clears nothing, so replaying a committed flush entry is a no-op).
+
+    @Test
+    void testFlushClearsEveryPartitionSilentlyAndKeepsTheCounter() {
+        final EventBus bus = new EventBus();
+        final List<SetDataEvent> setEvents = new ArrayList<>();
+        final List<DeleteDataEvent> deleteEvents = new ArrayList<>();
+        bus.subscribe(new EventSubscriber() {
+            @Override
+            public void onEvent(Object event) {
+                if (event instanceof SetDataEvent) {
+                    setEvents.add((SetDataEvent) event);
+                }
+                if (event instanceof DeleteDataEvent) {
+                    deleteEvents.add((DeleteDataEvent) event);
+                }
+            }
+        });
+
+        // 64 keys across 4 partitions: every partition must lose its share
+        final PartitionMap pm = new PartitionMap(bus, 4);
+        final List<KeyDataInput> inputs = IntStream.range(0, 64)
+                .mapToObj(i -> new KeyDataInput("key-" + i, Map.of("data", new byte[]{'a'})))
+                .collect(Collectors.toList());
+        inputs.forEach(pm::setData);
+        inputs.forEach(input -> assertTrue(pm.getData(input.getKey()).isPresent(), "Setup: the key should be present"));
+        assertEquals(64, setEvents.size(), "Setup: the 64 writes should have been observed");
+
+        pm.flush();
+
+        inputs.forEach(input -> assertTrue(pm.getData(input.getKey()).isEmpty(),
+                "Every key in every partition must be gone after the flush"));
+        assertEquals(64, setEvents.size(), "flush must not publish a SetDataEvent");
+        assertEquals(0, deleteEvents.size(), "flush must not publish a DeleteDataEvent");
+
+        // The counter is preserved: the next write stamps strictly above the pre-flush versions
+        pm.setData(inputs.get(0));
+        final KeyDataOutput output = pm.getData(inputs.get(0).getKey()).orElseThrow();
+        assertEquals(65, output.getVersion(),
+                "A write after flush must get a version above every pre-flush one");
+
+        // Idempotent: a second flush (a replayed committed entry) is a clean no-op
+        final int setEventsBeforeReplay = setEvents.size();
+        pm.flush();
+        assertTrue(pm.getData(inputs.get(0).getKey()).isEmpty(),
+                "A replayed flush must clear the map again, not fail");
+        assertEquals(setEventsBeforeReplay, setEvents.size(), "A replayed flush must still publish no SetDataEvent");
+        assertEquals(0, deleteEvents.size(), "A replayed flush must still publish no DeleteDataEvent");
+    }
+
+    @Test
+    void testFlushOfAnEmptyMapIsANoOp() {
+        final EventBus bus = new EventBus();
+        final PartitionMap pm = new PartitionMap(bus, 4);
+
+        assertDoesNotThrow(pm::flush);
+        assertEquals(1L, pm.nextVersion(),
+                "A no-op flush must not advance the version counter");
+    }
+
     @Test
     void testSubscribers() {
         final Random random = new Random();

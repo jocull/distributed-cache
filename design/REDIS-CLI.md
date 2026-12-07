@@ -33,6 +33,7 @@ with a scripting contract; this doc adds the **familiar-shape** layer on top:
 | `GET <key>` | get | `get(key)` | the value, bare; miss → `(nil)` |
 | `DEL <key>` | delete | `delete(key)` | `(status) OK` |
 | `EXPIRE <key> <seconds>` | expire | `expire(key, Duration.ofSeconds(n))` | `(status) OK` |
+| `FLUSHALL` | flush all keys | `flush()` | `(status) OK` |
 | `INFO` | node state | `state()` at the first answering bootstrap node | `# section` / `key: value` block |
 | `CLUSTER INFO` | cluster state | `state()` fanned out over the known node set | summary lines (known nodes, leader, term, state) |
 | `CLUSTER NODES` | cluster state | `state()` fanned out over the known node set | one line per node: address, role, term, indices |
@@ -75,9 +76,10 @@ distinguishes three situations an instantaneous probe can legitimately observe, 
  
 ### Out of scope (by the wire contract, not by laziness)
 
-`KEYS`/`SCAN`, `DBSIZE`, `EXISTS`, `TTL`/`PTTL`, `PERSIST`, `FLUSHALL` and friends have
-**no wire verb** — the frozen IDL carries exactly `put`/`get`/`delete`/`expire` plus the
-state probe (`src/main/proto/wire.proto`). They are not faked. `SHUTDOWN`, `CONFIG`,
+`KEYS`/`SCAN`, `DBSIZE`, `EXISTS`, `TTL`/`PTTL`, `PERSIST` and friends have
+**no wire verb** — the frozen IDL carries `put`/`get`/`delete`/`expire`,
+`FLUSHALL` (`design/FLUSHALL.md`, 2026-12-07), and the state probe
+(`src/main/proto/wire.proto`). The rest are not faked. `SHUTDOWN`, `CONFIG`,
 `SLAVEOF` are likewise absent from the protocol. Membership join/leave is programmatic
 in-JVM (README non-goal; `OPERATIONS.md` §3) and stays that way here.
 
@@ -196,6 +198,8 @@ privately during discovery, exposed for diagnostics. It routes to the *named* no
 per-request budget as the other verbs, and fails with the same typed errors
 (`NoLeaderException` is never in the picture — a state probe needs no leader). The
 `PING`/`INFO`/`CLUSTER` commands are composition over it; no new wire messages.
+(`flush()`, added by `design/FLUSHALL.md`, is the second public verb on the
+client — a write, so it rides the existing write path, not a new message family.)
 
 ## 6. Evidence
 
@@ -203,7 +207,8 @@ per-request budget as the other verbs, and fails with the same typed errors
 42951–42953 blocks per the fixed-port policy): a 3-node in-JVM `NodeMain` cluster;
 one-shot invocations call `RedisCliMain.run(...)` in-process (exit-code assertions per
 §4); the REPL is driven as a **separate JVM with a piped stdin script** — PING, SET,
-GET, GET miss, ECHO, EXPIRE, DEL, INFO, CLUSTER NODES, HELP, QUIT — asserting the
+GET, GET miss, ECHO, EXPIRE, DEL, FLUSHALL, GET (post-flush miss), INFO,
+CLUSTER NODES, HELP, QUIT — asserting the
 redis-style lines on stdout and a clean exit. A dead-bootstrap case pins the exit-1
 contract, and malformed invocations pin exit 2.
 

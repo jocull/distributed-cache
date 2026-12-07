@@ -37,6 +37,9 @@ public interface NodeCommunicationSender {
 
     CompletableFuture<CacheWriteResponse> sendCacheExpire(CacheExpireRequest request);
 
+    // FLUSHALL (2026-12-07): the replicated flush verb.
+    CompletableFuture<CacheWriteResponse> sendCacheFlush(CacheFlushRequest request);
+
     CompletableFuture<CacheReadResponse> sendCacheRead(CacheReadRequest request);
 
     void sendCacheWriteResponse(CacheWriteResponse response);

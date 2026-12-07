@@ -28,15 +28,18 @@ import static org.junit.jupiter.api.Assertions.fail;
  *   D1-b  a second bind on the same host:port fails fast with the full host:port named;
  *         after the first binder closes, the port rebinds (SO_REUSEADDR)
  *
- * The recorded loopback port block for this test class is 41811 (node A) and 41812
- * (node B) — spec §2 D1 stage 1.
+ * The recorded loopback port block for this test class is 21811 (node A) and 21812
+ * (node B) — spec §2 D1 stage 1. The block sits BELOW the OS ephemeral range
+ * (ip_local_port_range 32768–60999): the OS never hands such a port out as a client
+ * socket's source port, so a leaked client socket from any other test class can never
+ * hold it and starve the close-and-rebind case in a full-suite run.
  */
 class SocketChannelMiddlewareFixedPortTest {
 
     /* Recorded loopback ports (spec §2 D1, stage 1): one per node of this test class. */
     private static final String HOST = "127.0.0.1";
-    private static final int PORT_A = 41811;
-    private static final int PORT_B = 41812;
+    private static final int PORT_A = 21811;
+    private static final int PORT_B = 21812;
 
     /*
      * D1-a: the advertised address is the EXACT host:port passed to the constructor (not an

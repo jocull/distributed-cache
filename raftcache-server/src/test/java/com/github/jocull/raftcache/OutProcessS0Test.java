@@ -20,7 +20,7 @@ import java.util.concurrent.TimeUnit;
 /**
  * Out-of-process S0 of {@code STRESS-CHAOS.md} §9 — "mixed workload, healthy cluster"
  * over the real OS-process boundary: three separate {@link NodeMain} JVMs on fixed
- * loopback ports (9301–9303, the OOP matrix's reserved range — 41811/41812 are the
+ * loopback ports (9301–9303, the OOP matrix's reserved range — 21811/21812 are the
  * SocketChannelMiddleware fixed-port tests, 42901–42903 the NodeMain tests, 9101–9103
  * the demo script's) and a one-shot {@link ClientMain} JVM per verb, including the
  * workload itself ({@code ClientMain bench}, the D-track surface).

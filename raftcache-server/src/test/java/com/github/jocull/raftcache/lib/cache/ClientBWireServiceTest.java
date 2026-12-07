@@ -3,6 +3,7 @@ package com.github.jocull.raftcache.lib.cache;
 import com.github.jocull.raftcache.lib.MutableClock;
 import com.github.jocull.raftcache.lib.communication.KeyDataDeleteInput;
 import com.github.jocull.raftcache.lib.communication.KeyDataExpireInput;
+import com.github.jocull.raftcache.lib.communication.KeyDataFlushInput;
 import com.github.jocull.raftcache.lib.communication.KeyDataInput;
 import com.github.jocull.raftcache.lib.communication.KeyDataOutput;
 import com.github.jocull.raftcache.lib.raft.NodeConnectionOutbound;
@@ -15,6 +16,7 @@ import com.github.jocull.raftcache.lib.raft.messages.AnnounceClusterTopology;
 import com.github.jocull.raftcache.lib.raft.messages.AppendEntries;
 import com.github.jocull.raftcache.lib.raft.messages.CacheDeleteRequest;
 import com.github.jocull.raftcache.lib.raft.messages.CacheExpireRequest;
+import com.github.jocull.raftcache.lib.raft.messages.CacheFlushRequest;
 import com.github.jocull.raftcache.lib.raft.messages.CachePutRequest;
 import com.github.jocull.raftcache.lib.raft.messages.CacheReadRequest;
 import com.github.jocull.raftcache.lib.raft.messages.CacheReadResponse;
@@ -264,6 +266,85 @@ class ClientBWireServiceTest {
         }
     }
 
+    @Test
+    void c6ClientFlushEmptiesEverywhereInTheCluster() throws Exception {
+        try (ClusterKit kit = new ClusterKit()) {
+            final RaftNode leader = kit.awaitLeader("c6: no leader before the writes", WAIT_SECONDS, UNIT);
+            final int leaderIdx = kit.indexOf(leader);
+
+            // Seed two keys through the wire, the same shape as c2's seed.
+            try (ClientConnection client = openClient(kit, leader)) {
+                final byte[] value = "c6-value".getBytes(StandardCharsets.UTF_8);
+                for (String key : Set.of("c6-key-1", "c6-key-2")) {
+                    final CacheWriteResponse put = client
+                            .sendCachePut(new CachePutRequest(new KeyDataInput(key, Map.of("value", value))))
+                            .get(WAIT_SECONDS, UNIT);
+                    assertEquals(CacheStatus.OK, put.getStatus(), "c6: the seed PUT " + key + " must ack OK");
+                }
+
+                // FLUSHALL over the wire: the empty-marker log entry, the leader's ack means
+                // commit + leader-local apply already happened (B §5, FLUSHALL.md §2).
+                final CacheWriteResponse flush = client
+                        .sendCacheFlush(new CacheFlushRequest(new KeyDataFlushInput()))
+                        .get(WAIT_SECONDS, UNIT);
+                assertEquals(CacheStatus.OK, flush.getStatus(), "c6: the leader must ack the wire FLUSH");
+                assertFalse(kit.localHas(leaderIdx, "c6-key-1"), "c6: leader-local view still holds c6-key-1 after the flush");
+                assertFalse(kit.localHas(leaderIdx, "c6-key-2"), "c6: leader-local view still holds c6-key-2 after the flush");
+
+                // A PUT committed after the flush index is applied after it and SURVIVES —
+                // the ordering guarantee FLUSHALL.md §2 rests on (Raft index ordering, not
+                // any timestamp discipline).
+                final byte[] after = "c6-after".getBytes(StandardCharsets.UTF_8);
+                final CacheWriteResponse reseed = client
+                        .sendCachePut(new CachePutRequest(new KeyDataInput("c6-key-1", Map.of("value", after))))
+                        .get(WAIT_SECONDS, UNIT);
+                assertEquals(CacheStatus.OK, reseed.getStatus(), "c6: the post-flush PUT must ack OK");
+            }
+
+            final long index = kit.cache(leaderIdx).getLastAppliedIndex();
+            kit.awaitAppliedAll(index, "c6: the flush (and the post-flush PUT) not applied on every node", WAIT_SECONDS, UNIT);
+            for (int i = 0; i < NODES; i++) {
+                assertFalse(kit.localHas(i, "c6-key-2"), "c6: node " + i + " must see the flush");
+                assertEquals("c6-after",
+                        new String(kit.localViewOf(i, "c6-key-1").getData().get("value"), StandardCharsets.UTF_8),
+                        "c6: node " + i + " must keep the post-flush value, not the pre-flush one");
+            }
+        }
+    }
+
+    @Test
+    void c7FlushToFollowerIsACleanNotLeaderAndEmptiesNothing() throws Exception {
+        try (ClusterKit kit = new ClusterKit()) {
+            final RaftNode leader = kit.awaitLeader("c7: no leader before the writes", WAIT_SECONDS, UNIT);
+            final int leaderIdx = kit.indexOf(leader);
+            final RaftNode follower = kit.followers().get(0);
+
+            // Seed so the refusal is checkable: a refused flush must not empty ANY node.
+            try (ClientConnection leaderClient = openClient(kit, leader)) {
+                final CacheWriteResponse put = leaderClient
+                        .sendCachePut(new CachePutRequest(new KeyDataInput("c7-key", Map.of("value", "x".getBytes(StandardCharsets.UTF_8)))))
+                        .get(WAIT_SECONDS, UNIT);
+                assertEquals(CacheStatus.OK, put.getStatus(), "c7: the seed PUT must ack OK");
+                final long index = kit.cache(leaderIdx).getLastAppliedIndex();
+                kit.awaitAppliedAll(index, "c7: the seed PUT not applied on every node", WAIT_SECONDS, UNIT);
+            }
+
+            try (ClientConnection followerClient = openClient(kit, follower)) {
+                final CacheWriteResponse response = followerClient
+                        .sendCacheFlush(new CacheFlushRequest(new KeyDataFlushInput()))
+                        .get(WAIT_SECONDS, UNIT);
+                // B doc §5: the no-leader case is a TYPED RETRYABLE error — a normal NOT_LEADER
+                // reply on the request's own id, not a dropped or hung request (FLUSHALL.md §5).
+                assertEquals(CacheStatus.NOT_LEADER, response.getStatus(),
+                        "c7: a follower must refuse the flush with NOT_LEADER");
+            }
+
+            for (int i = 0; i < NODES; i++) {
+                assertTrue(kit.localHas(i, "c7-key"), "c7: node " + i + " must NOT be emptied by a refused flush");
+            }
+        }
+    }
+
     // ---------------------------------------------------------------------------
     // Test-side client
     // ---------------------------------------------------------------------------
@@ -348,6 +429,12 @@ class ClientBWireServiceTest {
         public CompletableFuture<CacheWriteResponse> sendCacheExpire(CacheExpireRequest request) {
             return sendVerb(request);
         }
+
+        @Override
+        public CompletableFuture<CacheWriteResponse> sendCacheFlush(CacheFlushRequest request) {
+            return sendVerb(request);
+        }
+
 
         @Override
         public CompletableFuture<CacheReadResponse> sendCacheRead(CacheReadRequest request) {

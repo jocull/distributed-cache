@@ -34,9 +34,9 @@ import java.util.concurrent.TimeoutException;
 /**
  * The redis-cli-shaped CLI of REDIS-CLI: the command names and response grammar people
  * already know from {@code redis-cli} ({@code PING}/{@code SET}/{@code GET}/{@code DEL}/
- * {@code EXPIRE}/{@code INFO}/{@code CLUSTER …}), over the wire verbs this cache actually
- * carries ({@code put}/{@code get}/{@code delete}/{@code expire} plus the
- * {@code StateRequest} probe). Where the shapes differ from the real thing, the divergence
+ * {@code EXPIRE}/{@code FLUSHALL}/{@code INFO}/{@code CLUSTER …}), over the wire verbs this
+ * cache actually carries ({@code put}/{@code get}/{@code delete}/{@code expire}/{@code flush}
+ * plus the {@code StateRequest} probe). Where the shapes differ from the real thing, the divergence
  * is deliberate and documented (design §4): a {@code GET} miss still exits 3 (the D4
  * scripting contract), {@code DEL}/{@code EXPIRE} reply {@code (status) OK} (the wire does
  * not report whether the key existed), {@code ECHO} is client-side, and {@code BENCH} is
@@ -94,7 +94,7 @@ public final class RedisCliMain {
     private static final String USAGE =
             "usage: RedisCliMain --servers <host:port[,host:port...]> [--timeout <iso8601>] [COMMAND [args]]\n"
                     + "  one-shot commands: PING | ECHO <text> | SET <key> <value> | GET <key> | DEL <key> | "
-                    + "EXPIRE <key> <seconds> | INFO | CLUSTER <info|nodes> | BENCH --duration <n> [bench flags] | HELP\n"
+                    + "EXPIRE <key> <seconds> | FLUSHALL | INFO | CLUSTER <info|nodes> | BENCH --duration <n> [bench flags] | HELP\n"
                     + "  interactive: omit COMMAND — reads lines until QUIT/EXIT or EOF";
 
     private static final List<String> HELP_LINES = List.of(
@@ -105,6 +105,7 @@ public final class RedisCliMain {
             "  GET <key>               fetch the key's value; absent -> (nil)  [one-shot: exit 3]",
             "  DEL <key>               remove the key                                         (status) OK",
             "  EXPIRE <key> <seconds>  set the key's TTL in seconds                           (status) OK",
+            "  FLUSHALL                clear every key of the cache (Raft-committed)          (status) OK",
             "  INFO                    this node's state: identifier, role, term, indices, cluster view",
             "  CLUSTER INFO            cluster summary: known nodes, leader, health",
             "  CLUSTER NODES           one line per known node: address, role, term, indices",
@@ -155,7 +156,7 @@ public final class RedisCliMain {
         }
         if (invocation.command().isEmpty()) {
             return configError("a command is required in one-shot mode (PING | ECHO | SET | GET | DEL | "
-                    + "EXPIRE | INFO | CLUSTER | BENCH | HELP) — omit it to start the interactive REPL");
+                    + "EXPIRE | FLUSHALL | INFO | CLUSTER | BENCH | HELP) — omit it to start the interactive REPL");
         }
         return runOneShot(new Session(invocation.bootstrap(), invocation.budget()), invocation.command());
     }
@@ -541,6 +542,14 @@ public final class RedisCliMain {
                     return Outcome.config("EXPIRE seconds must be non-negative: " + args.get(1));
                 }
                 await(session.client().expire(args.get(0), Duration.ofSeconds(seconds)), session, "EXPIRE");
+                return Outcome.ok(List.of("(status) OK"));
+            case "FLUSHALL":
+                if (!args.isEmpty()) {
+                    return Outcome.config("FLUSHALL takes no arguments");
+                }
+                // (status) OK — the Raft-committed clear (design/FLUSHALL.md): the reply
+                // implies majority-commit and leader-local apply, like DEL/EXPIRE.
+                await(session.client().flush(), session, "FLUSHALL");
                 return Outcome.ok(List.of("(status) OK"));
             case "INFO":
                 return Outcome.ok(renderInfo(firstPong(session)));

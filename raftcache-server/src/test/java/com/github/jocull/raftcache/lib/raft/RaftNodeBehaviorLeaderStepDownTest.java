@@ -4,6 +4,7 @@ import com.github.jocull.raftcache.lib.raft.messages.AcknowledgeEntries;
 import com.github.jocull.raftcache.lib.raft.messages.AppendEntries;
 import com.github.jocull.raftcache.lib.raft.messages.CacheDeleteRequest;
 import com.github.jocull.raftcache.lib.raft.messages.CacheExpireRequest;
+import com.github.jocull.raftcache.lib.raft.messages.CacheFlushRequest;
 import com.github.jocull.raftcache.lib.raft.messages.CachePutRequest;
 import com.github.jocull.raftcache.lib.raft.messages.CacheReadRequest;
 import com.github.jocull.raftcache.lib.raft.messages.CacheReadResponse;
@@ -320,6 +321,12 @@ class RaftNodeBehaviorLeaderStepDownTest {
         public CompletableFuture<CacheWriteResponse> sendCacheExpire(CacheExpireRequest request) {
             throw new UnsupportedOperationException("test stub");
         }
+
+        @Override
+        public CompletableFuture<CacheWriteResponse> sendCacheFlush(CacheFlushRequest request) {
+            throw new UnsupportedOperationException("test stub");
+        }
+
 
         @Override
         public CompletableFuture<CacheReadResponse> sendCacheRead(CacheReadRequest request) {

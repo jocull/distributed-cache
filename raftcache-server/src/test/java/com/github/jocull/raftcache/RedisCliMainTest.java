@@ -50,7 +50,9 @@ import static org.junit.jupiter.api.Assertions.fail;
  * <ul>
  *   <li>one-shot: {@code SET} → {@code (status) OK}, {@code GET} hit → bare value,
  *       {@code GET} miss → {@code (nil)} + exit 3, {@code PING} → {@code (status) PONG},
- *       {@code ECHO} bare, {@code EXPIRE} + 2.5 s → absent, {@code DEL} → OK then absent;</li>
+ *       {@code ECHO} bare, {@code EXPIRE} + 2.5 s → absent, {@code DEL} → OK then absent,
+ *       {@code FLUSHALL} → {@code (status) OK}, every key gone, a post-flush {@code SET}
+ *       survives (and a stray argument → exit 2);</li>
  *   <li>{@code INFO} / {@code CLUSTER INFO} / {@code CLUSTER NODES} render the state
  *       probe's view; exactly one LEADER across the three nodes;</li>
  *   <li>command words are case-insensitive ({@code ping} ≡ {@code PING}, {@code cluster info}
@@ -61,9 +63,9 @@ import static org.junit.jupiter.api.Assertions.fail;
  *       without {@code --duration}, a one-shot {@code QUIT}) → exit 2;</li>
  *   <li>{@code BENCH} against the three nodes — exit 0, a {@code BenchReport}, zero
  *       abandoned writes, zero raw violations;</li>
- *   <li>REPL: PING/SET/GET/miss/ECHO/EXPIRE/DEL/INFO/CLUSTER/HELP/QUIT in one session —
- *       redis-style lines on stdout, an unknown command reported as {@code (error)} and
- *       the session continuing, exit 0, no prompt in the piped output.</li>
+ *   <li>REPL: PING/SET/GET/miss/ECHO/EXPIRE/DEL/FLUSHALL/INFO/CLUSTER/HELP/QUIT in one
+ *       session — redis-style lines on stdout, an unknown command reported as
+ *       {@code (error)} and the session continuing, exit 0, no prompt in the piped output.</li>
  * </ul>
  */
 @Timeout(240)
@@ -205,10 +207,39 @@ class RedisCliMainTest {
         // HELP lists the surface
         Result help = run("--servers", servers, "HELP");
         assertEquals(0, help.exit, () -> "HELP exit " + help.exit + "; stderr: " + help.stderr);
-        for (final String expected : List.of("PING", "ECHO", "SET", "GET", "DEL", "EXPIRE",
+        for (final String expected : List.of("PING", "ECHO", "SET", "GET", "DEL", "EXPIRE", "FLUSHALL",
                 "INFO", "CLUSTER INFO", "CLUSTER NODES", "BENCH", "HELP", "QUIT / EXIT")) {
             assertTrue(help.stdout.contains(expected), "HELP must name '" + expected + "'; was: " + help.stdout);
         }
+    }
+
+    @Test
+    void oneShotFlushAllClearsEverythingAndPostFlushPutSurvives() {
+        // FLUSHALL (design/FLUSHALL.md §6): the reply implies majority-commit and
+        // leader-local apply — every key is gone by the time it prints, and a put after
+        // the flush then lands normally.
+        final Result set1 = run("--servers", servers, "SET", "flush-k1", "v1");
+        assertEquals(0, set1.exit, () -> "SET flush-k1; stderr: " + set1.stderr);
+        final Result set2 = run("--servers", servers, "SET", "flush-k2", "v2");
+        assertEquals(0, set2.exit, () -> "SET flush-k2; stderr: " + set2.stderr);
+        assertEquals("v1\n", run("--servers", servers, "GET", "flush-k1").stdout, "Setup: flush-k1 present");
+        assertEquals("v2\n", run("--servers", servers, "GET", "flush-k2").stdout, "Setup: flush-k2 present");
+
+        final Result flush = run("--servers", servers, "FLUSHALL");
+        assertEquals(0, flush.exit, () -> "FLUSHALL exit " + flush.exit + "; stderr: " + flush.stderr);
+        assertEquals("(status) OK\n", flush.stdout, "expected exactly '(status) OK' on stdout");
+
+        final Result gone1 = run("--servers", servers, "GET", "flush-k1");
+        assertEquals(3, gone1.exit, () -> "flush-k1 must be gone after FLUSHALL; stderr: " + gone1.stderr);
+        assertEquals("(nil)\n", gone1.stdout, "expected exactly '(nil)' on stdout; was: " + gone1.stdout);
+        final Result gone2 = run("--servers", servers, "GET", "flush-k2");
+        assertEquals(3, gone2.exit, () -> "flush-k2 must be gone after FLUSHALL; stderr: " + gone2.stderr);
+
+        final Result set3 = run("--servers", servers, "SET", "flush-k1", "post-flush");
+        assertEquals(0, set3.exit, () -> "SET after FLUSHALL; stderr: " + set3.stderr);
+        final Result represent = run("--servers", servers, "GET", "flush-k1");
+        assertEquals("post-flush\n", represent.stdout,
+                "the put after the flush must survive; was: " + represent.stdout);
     }
 
     @Test
@@ -498,6 +529,12 @@ class RedisCliMainTest {
         assertTrue(badSeconds.stderr.contains("EXPIRE seconds must be an integer"),
                 "stderr was: " + badSeconds.stderr);
 
+        // FLUSHALL takes no arguments (the clear is cluster-wide; there is no per-key form)
+        final Result flushArity = run("--servers", servers, "FLUSHALL", "somekey");
+        assertEquals(2, flushArity.exit, () -> "stderr: " + flushArity.stderr);
+        assertTrue(flushArity.stderr.contains("FLUSHALL takes no arguments"),
+                "stderr was: " + flushArity.stderr);
+
         // BENCH delegates to the shared DriverOptions parser: --duration is required
         final Result benchNoDuration = run("--servers", servers, "BENCH");
         assertEquals(2, benchNoDuration.exit, () -> "stderr: " + benchNoDuration.stderr);
@@ -570,6 +607,36 @@ class RedisCliMainTest {
         // piped stdin has no System.console(): the prompt must not leak into the output
         assertFalse(repl.stdout.contains("127.0.0.1:" + BASE_PORT + ">"),
                 "the prompt must not appear in piped output; was: " + repl.stdout);
+    }
+
+    @Test
+    void replFlushAllClearsEverythingAndTheSessionContinues() throws Exception {
+        // FLUSHALL in the REPL (design/FLUSHALL.md §6): the same Raft-committed clear,
+        // redis-styled — (status) OK, the key reads (nil) after it, the post-flush put
+        // survives, and the session goes on answering.
+        final String script = String.join("\n",
+                "SET repl-flush before-flush",
+                "FLUSHALL",
+                "GET repl-flush",
+                "SET repl-flush after-flush",
+                "GET repl-flush",
+                "PING",
+                "QUIT");
+
+        final Repl repl = replJvm(script);
+        assertEquals(0, repl.exit,
+                () -> "the REPL exits 0 after a FLUSHALL; exit " + repl.exit + "; stdout: " + repl.stdout);
+
+        // REPL contract: SET prints only "(status) OK" (the value is not echoed in
+        // interactive mode), so the flush is the second OK and the GET after it reads (nil)
+        final int nil = repl.stdout.indexOf("(nil)");
+        final int after = repl.stdout.indexOf("after-flush");
+        assertTrue(nil >= 0, "the GET after the flush must read (nil); was: " + repl.stdout);
+        assertTrue(after > nil, "the post-flush SET/GET must land after the (nil); was: " + repl.stdout);
+        assertTrue(count(repl.stdout, "(status) OK") >= 3,
+                "expected the two SETs' and the FLUSHALL's (status) OK lines; was: " + repl.stdout);
+        assertTrue(repl.stdout.lastIndexOf("(status) PONG") > after,
+                "the session must answer after the post-flush exchange; was: " + repl.stdout);
     }
 
     // -----------------------------------------------------------------------

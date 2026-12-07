@@ -1,5 +1,6 @@
 package com.github.jocull.raftcache.lib.raft;
 
+import com.github.jocull.raftcache.lib.communication.KeyDataFlushInput;
 import com.github.jocull.raftcache.lib.communication.KeyDataInput;
 import com.github.jocull.raftcache.lib.communication.KeyDataOutput;
 import com.github.jocull.raftcache.lib.data.PartitionMap;
@@ -10,6 +11,7 @@ import com.github.jocull.raftcache.lib.raft.messages.AppendEntries;
 import com.github.jocull.raftcache.lib.raft.messages.AnnounceClusterTopology;
 import com.github.jocull.raftcache.lib.raft.messages.CacheDeleteRequest;
 import com.github.jocull.raftcache.lib.raft.messages.CacheExpireRequest;
+import com.github.jocull.raftcache.lib.raft.messages.CacheFlushRequest;
 import com.github.jocull.raftcache.lib.raft.messages.CachePutRequest;
 import com.github.jocull.raftcache.lib.raft.messages.CacheReadRequest;
 import com.github.jocull.raftcache.lib.raft.messages.CacheReadResponse;
@@ -891,6 +893,74 @@ public class RaftNodeTest {
         }
     }
 
+    // FLUSHALL (design/FLUSHALL.md §5): the flush entry is just another replicated log
+    // entry — the leader submits it to its own log (its own log is the single-node
+    // quorum), commits, applies it through the bridge, and acknowledges only after the
+    // shared state machine is empty. A write after the flush then commits and applies
+    // as normal (post-flush puts survive).
+    @ParameterizedTest
+    @MethodSource("provideIterationsShort")
+    void testSingleNodeCommitsAndAppliesFlush(int iteration) {
+        final InMemoryTopologyDiscovery inMemoryTopologyDiscovery = new InMemoryTopologyDiscovery();
+        final PartitionMap partitionMap = new PartitionMap(new EventBus(), 4);
+        try (final PassThruMiddleware middleware = new PassThruMiddleware();
+             final RaftManager raftManager = new RaftManager(inMemoryTopologyDiscovery, middleware);
+             final StateMachineBridge bridge = new StateMachineBridge(raftManager.getEventBus(), partitionMap)) {
+            final RaftNode nodeA = raftManager.newNode("nodeA", new NodeAddress("addressA"));
+            inMemoryTopologyDiscovery
+                    .addKnownNode(nodeA.getNodeAddress());
+            middleware.addNode(nodeA);
+
+            // Starting the nodes will begin election timeouts
+            middleware.getAddressRaftNodeMap().values().forEach(raftNode -> raftNode.connectWithTopology().join());
+            middleware.getAddressRaftNodeMap().values().forEach(raftNode -> raftNode.start().join());
+
+            final RaftNode leader = assertResultWithinTimeout("Did not get expected single-node leader", 5, TimeUnit.SECONDS, () -> {
+                final RaftNode result = getRaftLeader(middleware);
+                if (result != null && "nodeA".equals(result.getId())) {
+                    return result;
+                }
+                return null;
+            });
+
+            final KeyDataInput firstWrite = new KeyDataInput("flush-key-1", Map.of("value", "one".getBytes(StandardCharsets.UTF_8)));
+            assertDoesNotThrow(
+                    () -> leader.submit(firstWrite).get(5, TimeUnit.SECONDS),
+                    "Expected the single node to commit its own entry (its own log is the quorum)");
+            final KeyDataInput secondWrite = new KeyDataInput("flush-key-2", Map.of("value", "two".getBytes(StandardCharsets.UTF_8)));
+            assertDoesNotThrow(
+                    () -> leader.submit(secondWrite).get(5, TimeUnit.SECONDS),
+                    "Expected the single node to commit its second entry");
+            assertTrue(partitionMap.getData("flush-key-1").isPresent(), "Setup: flush-key-1 should be present");
+            assertTrue(partitionMap.getData("flush-key-2").isPresent(), "Setup: flush-key-2 should be present");
+
+            final RaftLog<KeyDataFlushInput> logFlush = assertDoesNotThrow(
+                    () -> leader.submit(new KeyDataFlushInput()).get(5, TimeUnit.SECONDS),
+                    "Expected the single node to commit its own flush entry");
+
+            assertTrue(bridge.getLastAppliedIndex() >= logFlush.getTermIndex().getIndex(),
+                    "Bridge applied index " + bridge.getLastAppliedIndex()
+                            + " is below the committed flush index " + logFlush.getTermIndex().getIndex()
+                            + " -- commit must only be acknowledged after it has been applied");
+
+            // The committed flush entry was applied to the shared state machine: every key is gone.
+            assertTrue(partitionMap.getData("flush-key-1").isEmpty(),
+                    "flush-key-1 should be gone after the committed flush entry was applied");
+            assertTrue(partitionMap.getData("flush-key-2").isEmpty(),
+                    "flush-key-2 should be gone after the committed flush entry was applied");
+
+            // And the log keeps going: a write after the flush commits and applies normally.
+            final KeyDataInput postFlushWrite = new KeyDataInput("flush-key-1", Map.of("value", "post-flush".getBytes(StandardCharsets.UTF_8)));
+            assertDoesNotThrow(
+                    () -> leader.submit(postFlushWrite).get(5, TimeUnit.SECONDS),
+                    "Expected the single node to commit its own post-flush entry");
+            final KeyDataOutput postFlush = partitionMap.getData("flush-key-1")
+                    .orElseThrow(() -> new AssertionError("Expected flush-key-1 to be present again after the post-flush write"));
+            assertEquals("post-flush", new String(postFlush.getData().get("value"), StandardCharsets.UTF_8),
+                    "The write after the flush should be the visible value");
+        }
+    }
+
     // Regression pin (REMOTE-CLIENT-D stage 3, 2026-12-01): a B4 wire-client connection
     // lands in activeConnections UNBOUND — its first frame is a cache verb, never an
     // Introduction (RemoteCacheClient "first frame may be a client verb") — so its
@@ -1069,6 +1139,12 @@ public class RaftNodeTest {
         public CompletableFuture<CacheWriteResponse> sendCacheExpire(CacheExpireRequest request) {
             throw new UnsupportedOperationException("test stub");
         }
+
+        @Override
+        public CompletableFuture<CacheWriteResponse> sendCacheFlush(CacheFlushRequest request) {
+            throw new UnsupportedOperationException("test stub");
+        }
+
 
         @Override
         public CompletableFuture<CacheReadResponse> sendCacheRead(CacheReadRequest request) {

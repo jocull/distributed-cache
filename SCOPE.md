@@ -92,8 +92,10 @@ harness) + long-run soak procedure + triage playbook.
 2. **First landing (parallel, both signed off):**
    - **D stage 1** (D spec §4, stage 1): new `SocketChannelMiddleware(String host, int port)`
      ctor per §2 D1 (existing two ctors byte-identical) + **`SocketChannelMiddlewareFixedPortTest`**
-     (port block `127.0.0.1:41811`/`41812`; conflict → `IllegalStateException` naming
-     `:41811`; close-and-rebind; plus port 0 / −1 / 70000 → `IllegalArgumentException` added to
+     (port block `127.0.0.1:21811`/`21812`, below the OS ephemeral range so a leaked
+     client socket can never starve the rebind case; conflict →
+     `IllegalStateException` naming `:21811`; close-and-rebind; plus port 0 / −1 / 70000
+     → `IllegalArgumentException` added to
      `SocketChannelMiddlewareConstructionTest`). Zero diff to existing ctors/tests.
    - **Harness stage 1** (STRESS-CHAOS §9, stage 1): `StressCluster` (generalized
      `ClusterKit`); the **main-scope** `WorkloadDriver` + `DriverOptions` in the
