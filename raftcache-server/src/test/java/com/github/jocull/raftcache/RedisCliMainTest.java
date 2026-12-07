@@ -344,6 +344,87 @@ class RedisCliMainTest {
                 clusterView.stream().map(NodeAddress::new).toList());
     }
 
+    private static RedisCliMain.Probe reachable(String address, NodeStates state) {
+        return new RedisCliMain.Probe(new NodeAddress(address), Optional.of(stateReply(address, state)));
+    }
+
+    private static RedisCliMain.Probe down(String address) {
+        return new RedisCliMain.Probe(new NodeAddress(address), Optional.empty());
+    }
+
+    private static String clusterStateLine(List<String> info) {
+        return info.stream().filter(l -> l.startsWith("cluster_state: ")).findFirst().orElse("<none>");
+    }
+
+    @Test
+    void clusterInfoIsOkWhenExactlyOneLeader() {
+        // A healthy 3-node cluster: one leader, two followers, all reachable.
+        final List<RedisCliMain.Probe> probes = List.of(
+                reachable("127.0.0.1:9101", NodeStates.LEADER),
+                reachable("127.0.0.1:9102", NodeStates.FOLLOWER),
+                reachable("127.0.0.1:9103", NodeStates.FOLLOWER));
+
+        final List<String> info = RedisCliMain.renderClusterInfo(probes);
+        assertEquals("cluster_state: ok", clusterStateLine(info), "was: " + info);
+        assertTrue(info.contains("cluster_known_nodes: 3"), "was: " + info);
+        assertEquals(1, count(info.toString(), "cluster_leader: "), "exactly one leader line; was: " + info);
+    }
+
+    @Test
+    void clusterInfoIsElectingWhenNoLeaderButAQuorumIsUp() {
+        // The post-full-restart window: all three nodes are up and answering, but the
+        // election has not resolved yet — every node reports FOLLOWER (or CANDIDATE), none
+        // reports LEADER. A quorum (2 of 3) is reachable, so a leader WILL be elected; this
+        // is transient, NOT a failure. It must not be reported as `fail`.
+        final List<RedisCliMain.Probe> probes = List.of(
+                reachable("127.0.0.1:9101", NodeStates.FOLLOWER),
+                reachable("127.0.0.1:9102", NodeStates.CANDIDATE),
+                reachable("127.0.0.1:9103", NodeStates.FOLLOWER));
+
+        final List<String> info = RedisCliMain.renderClusterInfo(probes);
+        assertEquals("cluster_state: electing", clusterStateLine(info), "was: " + info);
+        assertEquals(0, count(info.toString(), "cluster_leader: "), "no leader line yet; was: " + info);
+    }
+
+    @Test
+    void clusterInfoIsElectingWhenTwoOfThreeAreUpWithNoLeader() {
+        // One member is still down (unreachable), the other two are up but no leader yet.
+        // 2 of 3 is a quorum, so the cluster can still elect — this is `electing`, not `fail`.
+        final List<RedisCliMain.Probe> probes = List.of(
+                down("127.0.0.1:9101"),
+                reachable("127.0.0.1:9102", NodeStates.FOLLOWER),
+                reachable("127.0.0.1:9103", NodeStates.CANDIDATE));
+
+        final List<String> info = RedisCliMain.renderClusterInfo(probes);
+        assertEquals("cluster_state: electing", clusterStateLine(info), "was: " + info);
+    }
+
+    @Test
+    void clusterInfoIsFailWhenNoQuorumIsReachable() {
+        // Only one of three members is reachable — no quorum, so the cluster CANNOT elect a
+        // leader. No leader + no quorum is a genuine fault: `fail`.
+        final List<RedisCliMain.Probe> probes = List.of(
+                down("127.0.0.1:9101"),
+                reachable("127.0.0.1:9102", NodeStates.FOLLOWER),
+                down("127.0.0.1:9103"));
+
+        final List<String> info = RedisCliMain.renderClusterInfo(probes);
+        assertEquals("cluster_state: fail", clusterStateLine(info), "was: " + info);
+    }
+
+    @Test
+    void clusterInfoIsFailOnSplitBrain() {
+        // More than one leader reporting is a genuine fault regardless of quorum: `fail`.
+        final List<RedisCliMain.Probe> probes = List.of(
+                reachable("127.0.0.1:9101", NodeStates.LEADER),
+                reachable("127.0.0.1:9102", NodeStates.LEADER),
+                reachable("127.0.0.1:9103", NodeStates.FOLLOWER));
+
+        final List<String> info = RedisCliMain.renderClusterInfo(probes);
+        assertEquals("cluster_state: fail", clusterStateLine(info), "was: " + info);
+        assertEquals(2, count(info.toString(), "cluster_leader: "), "two leader lines; was: " + info);
+    }
+
     @Test
     void deadBootstrapExits1WithExceptionContext() {
         // Nothing listens on 127.0.0.1:9999 — the probe must fail (not hang), exit 1,

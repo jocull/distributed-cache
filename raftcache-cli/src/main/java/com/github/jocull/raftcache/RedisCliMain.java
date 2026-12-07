@@ -776,21 +776,47 @@ public final class RedisCliMain {
 
     /**
      * {@code CLUSTER INFO} (design §2): the redis summary lines — known nodes, leader,
-     * health. The health rule is honest for this system: the cache is a single logical
-     * key space, so it is {@code ok} exactly when one and only one probed node reports
-     * leadership. (There is deliberately no {@code cluster_size} line: in redis it is a
-     * shard count, and this cache has no shards — the per-node {@code INFO} view already
-     * reports the member count where it is real data.)
+     * health. (There is deliberately no {@code cluster_size} line: in redis it is a shard
+     * count, and this cache has no shards — the per-node {@code INFO} view already reports
+     * the member count where it is real data.)
+     *
+     * <p>The health line distinguishes three situations, all of which a single instantaneous
+     * probe can legitimately observe:
+     * <ul>
+     *   <li>{@code ok} — exactly one leader: a healthy cluster.</li>
+     *   <li>{@code electing} — no leader yet, but a quorum of members is reachable, so a
+     *       leader <em>will</em> be elected (Raft guarantees it once a majority is up). This
+     *       is a transient state — e.g. the first couple seconds after a full cluster restart,
+     *       while the election is in flight. It is <em>not</em> a failure; a moment later the
+     *       same cluster reports {@code ok}. Collapsing this into {@code fail} is what made a
+     *       merely-restarting cluster look broken.</li>
+     *   <li>{@code fail} — a genuine fault: either no quorum is reachable (the cluster is
+     *       partitioned and cannot elect) or more than one leader is reporting (split brain).</li>
+     * </ul>
      */
-    private static List<String> renderClusterInfo(List<Probe> probes) {
+    static List<String> renderClusterInfo(List<Probe> probes) {
         final List<StateResponse> states = new ArrayList<>();
         for (final Probe probe : probes) {
             probe.state().ifPresent(states::add);
         }
         final long leaders = states.stream().filter(r -> r.getState() == NodeStates.LEADER).count();
+        final long reachable = probes.stream().filter(p -> p.state().isPresent()).count();
+        final int majority = probes.size() / 2 + 1;
+
+        final String clusterState;
+        if (leaders == 1) {
+            clusterState = "ok";
+        } else if (leaders == 0 && reachable >= majority) {
+            // No leader yet, but a quorum is up — an election is in flight and will resolve.
+            clusterState = "electing";
+        } else {
+            // No leader with no reachable quorum (partitioned), or multiple leaders (split brain).
+            clusterState = "fail";
+        }
+
         final List<String> lines = new ArrayList<>();
         lines.add("cluster_known_nodes: " + probes.size());
-        lines.add("cluster_state: " + (leaders == 1 ? "ok" : "fail"));
+        lines.add("cluster_state: " + clusterState);
         for (final StateResponse reply : states) {
             if (reply.getState() == NodeStates.LEADER) {
                 lines.add("cluster_leader: " + reply.getIdentifier().getNodeAddress().getAddress()

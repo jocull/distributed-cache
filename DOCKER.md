@@ -161,6 +161,14 @@ boundary): `down` wipes the cache. Restarting `up` gives an empty cluster.
   sees the full 3-node member set instead of a 1-of-1 self-majority (the
   documented split-brain startup window). Bounded at 10 s; degrades to normal
   behavior if a peer never shows.
+- **A full `stop` + `start` needs a second or two to re-elect.** State is
+  in-memory, so a stopped cluster comes back cold: every node re-runs its Raft
+  election (no resume). For the brief window where the nodes are up but no leader
+  has been chosen yet, `CLUSTER INFO` reports `cluster_state: electing` — a
+  transient, *not* a fault. It resolves on its own (Raft guarantees an election
+  once a quorum is up); re-probe a moment later and it reads `cluster_state: ok`.
+  `fail` is reserved for a genuine fault — no reachable quorum, or more than one
+  leader. See `design/REDIS-CLI.md` for the three-value rule.
 - **No healthcheck on purpose:** the server is raw TCP + protobuf, not HTTP; the
   readiness signal is the `node up: …` log line and a successful `PING`.
 - **Ports in use?** Map different host ports (`"9201:9101"` etc.) — the

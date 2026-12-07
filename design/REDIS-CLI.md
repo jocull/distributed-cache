@@ -58,7 +58,21 @@ where one session shares one client and its leader knowledge.
 node is probed once, in parallel, bounded by the per-request budget; a node that does
 not answer is rendered as `state: ? (unreachable)` rather than failing the command —
 diagnostics must report, not abstain.
-
+ 
+**`cluster_state` — three values, not two.** The `CLUSTER INFO` health line is the CLI's
+inference over the probed states (the wire carries no cluster-wide "state" fact). It
+distinguishes three situations an instantaneous probe can legitimately observe, over the
+*different* reachable members (quorum = `members/2 + 1`):
+ 
+- `ok` — exactly one leader: a healthy cluster.
+- `electing` — no leader yet, but a quorum of members is reachable, so a leader *will*
+  be elected (Raft guarantees it once a majority is up). This is a transient in-flight
+  state — e.g. the first second or two after a full cluster restart, while the election
+  runs — and it is *not* a fault. Collapsing it into `fail` is what made a merely
+  restarting cluster look broken; re-probing a moment later shows `ok`.
+- `fail` — a genuine fault: either no quorum is reachable (partitioned, cannot elect) or
+  more than one leader is reporting (split brain).
+ 
 ### Out of scope (by the wire contract, not by laziness)
 
 `KEYS`/`SCAN`, `DBSIZE`, `EXISTS`, `TTL`/`PTTL`, `PERSIST`, `FLUSHALL` and friends have
