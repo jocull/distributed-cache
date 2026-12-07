@@ -70,7 +70,10 @@ import java.util.concurrent.TimeoutException;
  * <p>In the interactive REPL the same commands run on redis-style lines on stdout and the
  * session <em>continues</em> on any failure — its exit code is always {@link #EXIT_OK};
  * scripting is what one-shot mode is for. The prompt ({@code <address>> }) is printed only
- * on a real terminal ({@code System.console() != null}) so piped sessions stay clean.
+ * on a real terminal ({@code System.console() != null}) so piped sessions stay clean. On
+ * a real terminal the input line is additionally editable — arrow keys, Home/End,
+ * emacs-style Ctrl bindings (Ctrl-C clears the line, redis-cli parity) and in-session
+ * ↑/↓ history (design §3); piped input stays plain line-buffered.
  *
  * <p>Both modes share one executor and one result model: a command either succeeds (the
  * result line(s)), reports an absent key, or fails (a config fault, exit 2, or a runtime
@@ -356,21 +359,39 @@ public final class RedisCliMain {
     /**
      * Interactive mode (design §4): redis-style results on stdout, the session CONTINUES
      * on any fault (reported as a {@code (error)} line), and it always exits
-     * {@link #EXIT_OK}. The prompt is printed only on a real terminal so piped sessions
-     * and captured output stay clean.
+     * {@link #EXIT_OK}. On a real terminal the operator edits the line with arrow keys,
+     * Home/End and emacs-style Ctrl bindings and walks the in-session history with
+     * ↑/↓ (design §3, {@link TerminalLineReader}); piped stdin stays plain line-buffered
+     * with the prompt only when a console is attached, so captured output stays clean.
      */
     private static int runRepl(Session session, BufferedReader in, PrintStream out) {
         final String prompt = session.bootstrap().get(0).getAddress() + "> ";
-        final boolean terminal = System.console() != null;
+        final boolean console = System.console() != null;
+        LineReader reader = console ? tryOpenTerminalReader(prompt) : null;
+        if (reader == null) {
+            reader = new BufferedLineReader(in, prompt, out, console);
+        }
+        return runRepl(session, reader, out);
+    }
+
+    /** The terminal reader when it can be opened; {@code null} = use the buffered reader. */
+    private static LineReader tryOpenTerminalReader(String prompt) {
+        try {
+            return TerminalLineReader.open(prompt);
+        } catch (IOException | RuntimeException e) {
+            // Only reached when a console IS attached, so this is the operator visibly
+            // losing line editing — worth a WARN on the log channel (stderr).
+            LOGGER.warn("terminal line reader unavailable ({}); using line-buffered input", e.toString());
+            return null;
+        }
+    }
+
+    private static int runRepl(Session session, LineReader reader, PrintStream out) {
         try {
             while (true) {
-                if (terminal) {
-                    out.print(prompt);
-                    out.flush();
-                }
                 final String line;
                 try {
-                    line = in.readLine();
+                    line = reader.readLine();
                 } catch (IOException e) {
                     out.println("(error) stdin read failed: " + e.getMessage());
                     break;
@@ -409,9 +430,43 @@ public final class RedisCliMain {
                 }
             }
         } finally {
+            reader.close(); // restores the terminal state if this was the terminal reader
             session.close();
         }
         return EXIT_OK;
+    }
+
+    /**
+     * The line-buffered reader: the cooked-mode {@code readLine()} the REPL always had —
+     * piped stdin, tests, and the fallback when no terminal could be opened. Prints the
+     * prompt (on the same stream the results go to) only when a console is attached.
+     */
+    private static final class BufferedLineReader implements LineReader {
+        private final BufferedReader in;
+        private final String prompt;
+        private final PrintStream out;
+        private final boolean prompted;
+
+        BufferedLineReader(BufferedReader in, String prompt, PrintStream out, boolean prompted) {
+            this.in = in;
+            this.prompt = prompt;
+            this.out = out;
+            this.prompted = prompted;
+        }
+
+        @Override
+        public String readLine() throws IOException {
+            if (prompted) {
+                out.print(prompt);
+                out.flush();
+            }
+            return in.readLine();
+        }
+
+        @Override
+        public void close() {
+            // nothing to release: the caller owns the stream
+        }
     }
 
     /**

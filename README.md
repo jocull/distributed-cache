@@ -66,9 +66,11 @@ bin/redis-cli.sh --servers 127.0.0.1:9101,127.0.0.1:9102,127.0.0.1:9103 CLUSTER 
 bin/redis-cli.sh --servers 127.0.0.1:9101,127.0.0.1:9102,127.0.0.1:9103   # no command → interactive REPL
 ```
 
-One-shot mode: stdout carries the command's data only (log output goes to stderr),
-exit codes `0` ok / `1` verb failed / `2` config error / `3` key absent. Design and
-the deliberate divergences from real `redis-cli`: `design/REDIS-CLI.md`.
+The interactive REPL is editable on a real terminal: arrow keys, Home/End, emacs-style
+Ctrl bindings (Ctrl-C clears the line), and in-session ↑/↓ history — piped stdin stays
+plain line-buffered. One-shot mode: stdout carries the command's data only (log output
+goes to stderr), exit codes `0` ok / `1` verb failed / `2` config error / `3` key
+absent. Design and the deliberate divergences from real `redis-cli`: `design/REDIS-CLI.md`.
 
 **2c. Run the cluster as a Docker Compose stack** — three node containers on a
 shared network (host ports 9101–9103) plus an in-network `cli` service:
