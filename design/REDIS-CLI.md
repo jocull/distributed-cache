@@ -89,9 +89,11 @@ RedisCliMain --servers <host:port[,host:port...]> [--timeout <ISO-8601>]
   and is printed **only on a real terminal** (`System.console() != null`), so piped
   sessions and captured output stay clean.
 - **REPL quality of life, terminal only** (`LineEditor` + `TerminalLineReader`): when
-  stdin is a TTY and `stty` is available, the REPL reads raw input (`stty raw -echo`,
-  state captured with `stty -g` first, restored on exit *and* in a shutdown hook) and
-  gives the line arrow-key / Home / End editing, emacs-style Ctrl bindings
+  stdin is a TTY and `stty` is available, the REPL reads raw input
+  (`stty raw -echo onlcr opost` — `raw` turns the *output* side off too, so the
+  kernel's `\n`→`\r\n` translation must be re-armed, see bug (7)), state captured
+  with `stty -g` first, restored on exit *and* in a shutdown hook) and gives the line
+  arrow-key / Home / End editing, emacs-style Ctrl bindings
   (Ctrl-A/E, Ctrl-U/W/K, Ctrl-Y yanks from a 20-entry kill ring), and **in-session**
   ↑/↓ history (non-blank lines, no consecutive duplicates; walking down past the newest
   returns to a blank line). Real redis-cli does not persist history either, so there is
@@ -208,16 +210,19 @@ The one thing the byte-stream suite cannot prove — that raw mode actually come
 real TTY — is checked by a PTY smoke test that runs the CLI under a pseudo-terminal:
 
 ```sh
-# a live cluster on :9101; types ECHO, recalls it with ↑, resubmits, QUITs
-printf 'ECHO hi there\r\033[A\rQUIT\r' \
-  | script -qec "bin/redis-cli.sh --servers 127.0.0.1:9101" /dev/null
+# a live cluster on :9101; force a winsize first (a bare script pty is 0x0, which
+# sends the editor down the degraded path), then help — a multi-line result — types
+# ECHO, recalls it with ↑, resubmits, QUITs
+printf 'help\rECHO hi there\r\033[A\rQUIT\r' \
+  | script -qec "stty rows 24 cols 80; bin/redis-cli.sh --servers 127.0.0.1:9101" /dev/null
 ```
 
 A passing run shows the editor's per-keystroke echo (`> E`, `> EC`, …), no
-`terminal line reader unavailable` warning, the ↑ recall re-rendering `ECHO hi there`
-and re-submitting it (`hi there` twice), a prompt visible *before* the first keystroke
-and *immediately after* each result line (no bare cursor on a blank line), and a clean
-`QUIT`. It does not run in CI (needs
+`terminal line reader unavailable` warning, **every line of the multi-line `help`
+result starting at column 0** (no staircase — bug (7)), the ↑ recall re-rendering
+`ECHO hi there` and re-submitting it (`hi there` twice), a prompt visible *before*
+the first keystroke and *immediately after* each result line (no bare cursor on a
+blank line), and a clean `QUIT`. It does not run in CI (needs
 a TTY) but is the acceptance gate for any change to `TerminalLineReader`. It caught
 three bugs the unit suite could not: (1) `ProcessBuilder` connects the child's fd 0 to a
 pipe by default, so the spawned `stty` saw a pipe and failed with ENOTTY even though the
@@ -244,7 +249,17 @@ scattered / right-shifted** — Enter with the cursor mid-line on a wrapped inpu
 emitted `\r\n` from that column, so the next output (e.g. `HELP`) started in the
 middle of a continuation line. Fixed by `LineEditor.endLine` parking the cursor at
 the draw end before any REPL-emitted newline (submit, Ctrl-D on an empty line,
-end-of-input), pinned by `submitOnAWrappedLineEndsTheLineBeforeTheNewline`.
+end-of-input), pinned by `submitOnAWrappedLineEndsTheLineBeforeTheNewline`;
+(7) **multi-line results staircased on a live terminal** — reported from a real
+tty: `help` (any multi-line result) drew each line starting where the previous one
+*ended*, and the next prompt landed mid-line. `stty raw` turns the *output* side off
+(`-opost`), so the kernel stopped translating the bare `\n` a `println` writes into
+`\r\n`. Fixed by appending `onlcr opost` to the apply string
+(`TerminalLineReader.open`) — `opost` must be listed explicitly: GNU stty (9.7,
+verified here) sets the `onlcr` bit but leaves `-opost`, where it is inert. The
+editor's byte stream is untouched (its `\r\n` goes out as a harmless `\r\r\n`), so
+the `LineEditorTest` contract is unchanged; the PTY smoke above now runs a
+multi-line `help` result and is the regression guard for this.
 
 ## 7. Non-goals
 

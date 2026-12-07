@@ -15,6 +15,11 @@ import java.util.List;
  * in-session ↑/↓ history. Rendered input goes to the real stdout; the REPL's result
  * lines go wherever its {@code PrintStream} points.
  *
+ * <p>The raw-mode apply string ends in {@code onlcr opost} because {@code stty raw}
+ * turns the <em>output</em> side off as well: without that, a bare {@code \n} in a
+ * multi-line result is no longer translated to {@code \r\n} by the kernel, and the
+ * result staircases on the operator's screen. See {@link #open} for the full story.
+ *
  * <p>Terminal state is captured ({@code stty -g}) <em>before</em> anything is changed,
  * restored on {@link #close()}, and again in a shutdown hook so a SIGTERM from another
  * pane cannot leave the operator's terminal raw. If raw mode cannot be established (no
@@ -40,7 +45,17 @@ final class TerminalLineReader implements LineReader {
     static TerminalLineReader open(String prompt) throws IOException {
         final String saved = sttySave();
         try {
-            sttyApply("raw -echo");
+            // raw (with it: -icanon -echo -isig) is what lets the editor receive Ctrl-C as
+            // the byte 0x03 instead of a SIGINT. But `stty raw` also turns the OUTPUT
+            // side off (-opost), so the kernel stops translating a bare \n into \r\n and
+            // every multi-line REPL result (HELP, INFO, …) staircases on a live terminal:
+            // each line starts where the previous one ended, and the next prompt lands
+            // mid-line. Re-enable output post-processing with just the one translation we
+            // need. `opost` must be listed explicitly — GNU stty (9.7, verified here) sets
+            // the onlcr bit but leaves -opost alone, where onlcr by itself is inert.
+            // Consequence: the editor's own \r\n goes out as a harmless \r\r\n, and any
+            // bare \n the REPL writes (result lines) becomes the \r\n the terminal wants.
+            sttyApply("raw -echo onlcr opost");
             final int columns = sttyColumns();
             final TerminalLineReader reader = new TerminalLineReader(new LineEditor(prompt, columns), saved);
             // If the JVM dies before the REPL's finally-block (a SIGTERM from another
