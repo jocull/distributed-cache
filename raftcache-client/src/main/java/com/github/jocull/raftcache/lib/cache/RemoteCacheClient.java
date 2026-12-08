@@ -372,22 +372,9 @@ public final class RemoteCacheClient implements AutoCloseable {
         checkOpen();
         final java.util.LinkedHashSet<NodeAddress> universe = new java.util.LinkedHashSet<>(knownNodes);
         universe.addAll(bootstrap);
-        return fanOutAll(universe).thenApply(replies -> {
-            NodeAddress best = null;
-            for (final StateResponse reply : replies.values()) {
-                if (reply.getState() == NodeStates.FOLLOWER) {
-                    if (best == null || isMoreUpToDate(reply, replies.get(best))) {
-                        best = reply.getIdentifier().getNodeAddress();
-                    }
-                }
-            }
-            if (best == null) {
-                throw new NoLeaderException(
-                        "No follower to fail over to (replies from " + replies.keySet()
-                                + "); is every reachable node already the leader?");
-            }
-            return best;
-        }).thenCompose(this::failover);
+        return fanOutAll(universe)
+                .thenApply(RemoteCacheClient::pickFailoverTarget)
+                .thenCompose(this::failover);
     }
 
     /**
@@ -429,6 +416,44 @@ public final class RemoteCacheClient implements AutoCloseable {
                 return leader;
             });
         }).thenCompose(stage -> stage);
+    }
+
+    /**
+     * The auto-select (design/FAILOVER.md): among the answered probes, pick the most up-to-date
+     * FOLLOWER — highest {@code (lastLogTerm, lastLogIndex)}, per Raft §5.4 — and return the
+     * address the client can DIAL it at.
+     *
+     * <p>The returned address is the reply's <em>map key</em> — the target it was probed at — NOT
+     * the node's self-reported identity ({@code identifier.nodeAddress}). The two can differ (the
+     * vantage split: a member dialed as {@code localhost:9102} that advertises
+     * {@code 127.0.0.1:9102}); the key is both reachable (we just probed it) and the same form
+     * {@link #failover(NodeAddress)} and {@link #pollForLeader(NodeAddress)} report, so the
+     * follow-up {@code FailoverRequest} and the LEADER poll both land on a live, resolvable target.
+     *
+     * <p>The comparison runs on the reply objects themselves. It never re-looks a reply up by an
+     * address, so an advertised identity that is absent from the reply map's keys can neither
+     * drop a peer from consideration nor {@code NullPointerException} the selection.
+     *
+     * @param replies each probe that answered, keyed by the dial target it was sent to
+     * @return the dial target of the most up-to-date FOLLOWER
+     * @throws NoLeaderException when no reachable node answered as a FOLLOWER
+     */
+    static NodeAddress pickFailoverTarget(Map<NodeAddress, StateResponse> replies) {
+        Map.Entry<NodeAddress, StateResponse> best = null;
+        for (final Map.Entry<NodeAddress, StateResponse> entry : replies.entrySet()) {
+            final StateResponse reply = entry.getValue();
+            if (reply.getState() == NodeStates.FOLLOWER) {
+                if (best == null || isMoreUpToDate(reply, best.getValue())) {
+                    best = entry;
+                }
+            }
+        }
+        if (best == null) {
+            throw new NoLeaderException(
+                    "No follower to fail over to (replies from " + replies.keySet()
+                            + "); is every reachable node already the leader?");
+        }
+        return best.getKey();
     }
 
     /**
