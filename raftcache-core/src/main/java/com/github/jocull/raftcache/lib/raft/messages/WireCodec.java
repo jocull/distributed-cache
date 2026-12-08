@@ -77,7 +77,7 @@ import java.util.UUID;
  * package-private wire-reconstruction factories on {@code Request}/{@code StateRequest}.
  */
 public final class WireCodec {
-    private static final int FRAME_VARIANTS = 22;
+    private static final int FRAME_VARIANTS = 24;
 
     private WireCodec() {
     }
@@ -149,6 +149,9 @@ public final class WireCodec {
                 new KeyDataOutput("warm", Map.of("d", new byte[]{1}), 1L)));
         roundTrip(new CacheFlushRequest(new KeyDataFlushInput()));
         roundTrip(clusterJoinSample());
+        // FAILOVER (2026-12-08, FAILOVER.md): the operator-initiated handover frame pair.
+        roundTrip(new FailoverRequest());
+        roundTrip(new FailoverResponse(new Request(), FailoverStatus.INITIATED));
         // The read payload is not a frame variant — it crosses as raw bytes (B §3.2),
         // so round-trip it through its own pair.
         decodeKeyDataOutput(serialize(new KeyDataOutput("warm", Map.of("d", new byte[]{1}), 1L)));
@@ -167,7 +170,7 @@ public final class WireCodec {
     }
 
     /**
-     * Encode one wire frame (one of the 22 frame types) to its protocol-buffers bytes.
+     * Encode one wire frame (one of the 24 frame types) to its protocol-buffers bytes.
      *
      * @param message a wire message — one of the closed set above, or one of the
      *                {@code KeyData*} payloads (for the read response, B §3.2)
@@ -242,6 +245,12 @@ public final class WireCodec {
         if (message instanceof ClusterJoinRequest) {
             return WireMessage.newBuilder().setClusterJoinRequest(toProto((ClusterJoinRequest) message)).build().toByteArray();
         }
+        if (message instanceof FailoverRequest) {
+            return WireMessage.newBuilder().setFailoverRequest(toProto((FailoverRequest) message)).build().toByteArray();
+        }
+        if (message instanceof FailoverResponse) {
+            return WireMessage.newBuilder().setFailoverResponse(toProto((FailoverResponse) message)).build().toByteArray();
+        }
         if (message instanceof KeyDataOutput) {
             // The read response (B §3.2) — a payload, not a frame: no envelope variant,
             // so the raw protocol-buffers bytes are the wire form. The transport
@@ -310,6 +319,10 @@ public final class WireCodec {
                 return fromProto(message.getCacheFlushRequest());
             case CLUSTER_JOIN_REQUEST:
                 return fromProto(message.getClusterJoinRequest());
+            case FAILOVER_REQUEST:
+                return fromProto(message.getFailoverRequest());
+            case FAILOVER_RESPONSE:
+                return fromProto(message.getFailoverResponse());
             case MESSAGE_NOT_SET:
             default:
                 throw new com.google.protobuf.InvalidProtocolBufferException(
@@ -755,6 +768,50 @@ public final class WireCodec {
         }
         frame.setOperation(fromProto(request.getOperation()));
         return frame;
+    }
+
+    // FAILOVER (2026-12-08, FAILOVER.md): the operator-initiated handover frame pair.
+
+    private static com.github.jocull.raftcache.lib.raft.messages.proto.FailoverStatus toProto(FailoverStatus status) {
+        return switch (status) {
+            case UNSPECIFIED -> com.github.jocull.raftcache.lib.raft.messages.proto.FailoverStatus.FAILOVER_STATUS_UNSPECIFIED;
+            case INITIATED -> com.github.jocull.raftcache.lib.raft.messages.proto.FailoverStatus.FAILOVER_STATUS_INITIATED;
+            case ALREADY_LEADER -> com.github.jocull.raftcache.lib.raft.messages.proto.FailoverStatus.FAILOVER_STATUS_ALREADY_LEADER;
+            case REJECTED -> com.github.jocull.raftcache.lib.raft.messages.proto.FailoverStatus.FAILOVER_STATUS_REJECTED;
+        };
+    }
+
+    private static com.github.jocull.raftcache.lib.raft.messages.proto.FailoverRequest toProto(FailoverRequest request) {
+        return com.github.jocull.raftcache.lib.raft.messages.proto.FailoverRequest.newBuilder()
+                .setRequestId(request.getRequestId().toString())
+                .build();
+    }
+
+    private static com.github.jocull.raftcache.lib.raft.messages.proto.FailoverResponse toProto(FailoverResponse response) {
+        return com.github.jocull.raftcache.lib.raft.messages.proto.FailoverResponse.newBuilder()
+                .setRequestId(response.getRequestId().toString())
+                .setStatus(toProto(response.getStatus()))
+                .build();
+    }
+
+    private static FailoverStatus fromProto(com.github.jocull.raftcache.lib.raft.messages.proto.FailoverStatus status) {
+        return switch (status) {
+            case FAILOVER_STATUS_UNSPECIFIED -> FailoverStatus.UNSPECIFIED;
+            case FAILOVER_STATUS_INITIATED -> FailoverStatus.INITIATED;
+            case FAILOVER_STATUS_ALREADY_LEADER -> FailoverStatus.ALREADY_LEADER;
+            case FAILOVER_STATUS_REJECTED -> FailoverStatus.REJECTED;
+            default -> throw new IllegalArgumentException(
+                    "Unknown failover status on the wire: " + status + " — a well-formed FailoverResponse carries UNSPECIFIED/INITIATED/ALREADY_LEADER/REJECTED");
+        };
+    }
+
+    private static FailoverRequest fromProto(com.github.jocull.raftcache.lib.raft.messages.proto.FailoverRequest request) {
+        return new FailoverRequest(UUID.fromString(request.getRequestId()));
+    }
+
+    private static FailoverResponse fromProto(com.github.jocull.raftcache.lib.raft.messages.proto.FailoverResponse response) {
+        return new FailoverResponse(new Request(UUID.fromString(response.getRequestId())),
+                fromProto(response.getStatus()));
     }
 
     private static VoteRequest fromProto(com.github.jocull.raftcache.lib.raft.messages.proto.VoteRequest vote) {

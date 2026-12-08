@@ -16,10 +16,14 @@ import com.github.jocull.raftcache.lib.raft.messages.CacheReadRequest;
 import com.github.jocull.raftcache.lib.raft.messages.CacheReadResponse;
 import com.github.jocull.raftcache.lib.raft.messages.CacheStatus;
 import com.github.jocull.raftcache.lib.raft.messages.CacheWriteResponse;
+import com.github.jocull.raftcache.lib.raft.messages.FailoverRequest;
+import com.github.jocull.raftcache.lib.raft.messages.FailoverResponse;
+import com.github.jocull.raftcache.lib.raft.messages.FailoverStatus;
 import com.github.jocull.raftcache.lib.raft.messages.Request;
 import com.github.jocull.raftcache.lib.raft.messages.Response;
 import com.github.jocull.raftcache.lib.raft.messages.StateRequest;
 import com.github.jocull.raftcache.lib.raft.messages.StateResponse;
+import com.github.jocull.raftcache.lib.raft.messages.TermIndex;
 import com.github.jocull.raftcache.lib.topology.NodeAddress;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -44,7 +48,9 @@ import java.util.concurrent.TimeoutException;
  * The REMOTE client for the distributed cache (client B, {@code REMOTE-CLIENT-B-CLIENT-RPC.md}):
  * the same verb surface as the in-process {@link DistributedCache} facade
  * ({@link #put}, {@link #delete}, {@link #expire}, {@link #get}) plus FLUSHALL
- * ({@link #flush}, {@code design/FLUSHALL.md} — the one verb the facade does not have), delivered over real sockets —
+ * ({@link #flush}, {@code design/FLUSHALL.md} — the one verb the facade does not have) and
+ * FAILOVER ({@link #failover}, {@link #failover(NodeAddress)}, {@code design/FAILOVER.md} —
+ * the operator-initiated leader handover), delivered over real sockets —
  * and holding <em>no</em> {@code RaftNode} reference anywhere (acceptance: "real client over
  * sockets, no RaftNode ref"). The client speaks the frozen wire POJOs of
  * {@code lib.raft.messages} (envelopes 15–20 plus the pre-existing {@code StateRequest}/
@@ -346,6 +352,177 @@ public final class RemoteCacheClient implements AutoCloseable {
             }
             throw new IllegalStateException("state probe answered with " + response.getClass().getSimpleName());
         });
+    }
+
+    /**
+     * FAILOVER — auto-select ({@code design/FAILOVER.md} 2026-12-08): probe every known node's
+     * state, pick the most up-to-date FOLLOWER (highest {@code (lastLogTerm, lastLogIndex)}), and
+     * hand leadership over to it. The election itself is asynchronous on the node (a pre-vote
+     * round it fires on receipt), so this future completes only once the chosen node has been
+     * confirmed as LEADER — or fails with a typed error (no follower reachable, the target
+     * refused, or the election had not converged within {@code requestTimeout}).
+     *
+     * <p>On success the cached leader is abandoned so the next verb re-discovers the new leader
+     * by its advertised identity.
+     *
+     * @return the address of the newly-confirmed leader
+     * @throws NoLeaderException in the returned future when no follower answered the probe
+     */
+    public CompletableFuture<NodeAddress> failover() {
+        checkOpen();
+        final java.util.LinkedHashSet<NodeAddress> universe = new java.util.LinkedHashSet<>(knownNodes);
+        universe.addAll(bootstrap);
+        return fanOutAll(universe).thenApply(replies -> {
+            NodeAddress best = null;
+            for (final StateResponse reply : replies.values()) {
+                if (reply.getState() == NodeStates.FOLLOWER) {
+                    if (best == null || isMoreUpToDate(reply, replies.get(best))) {
+                        best = reply.getIdentifier().getNodeAddress();
+                    }
+                }
+            }
+            if (best == null) {
+                throw new NoLeaderException(
+                        "No follower to fail over to (replies from " + replies.keySet()
+                                + "); is every reachable node already the leader?");
+            }
+            return best;
+        }).thenCompose(this::failover);
+    }
+
+    /**
+     * FAILOVER — explicit target ({@code design/FAILOVER.md}): ask {@code target} to trigger its
+     * own pre-vote round and hand over leadership. A target that already leads answers
+     * {@code ALREADY_LEADER} (a no-op, not an error); a target that refuses (a round already in
+     * flight, a terminating node) answers {@code REJECTED}. On {@code INITIATED} the client polls
+     * {@link #state(NodeAddress)} until {@code target} reports LEADER, bounded by
+     * {@code requestTimeout}.
+     *
+     * <p>Choosing a behind target is SAFE, not a mistake: it simply loses the pre-vote round to
+     * a more up-to-date peer and never steals a commit (no double-leader, no lost write).
+     *
+     * @param target the node to promote — a bootstrap entry or a node reported in another
+     *               probe's {@code cluster} view
+     * @return the address of the newly-confirmed leader
+     * @throws IllegalStateException in the returned future when the target refuses or the
+     *                               election had not converged within {@code requestTimeout}
+     */
+    public CompletableFuture<NodeAddress> failover(NodeAddress target) {
+        Objects.requireNonNull(target, "target must not be null");
+        checkOpen();
+        return triggerFailover(target).handle((response, failure) -> {
+            if (failure != null) {
+                throw unwrap(failure);
+            }
+            final FailoverResponse reply = (FailoverResponse) response;
+            if (reply.getStatus() == FailoverStatus.ALREADY_LEADER) {
+                return CompletableFuture.<NodeAddress>completedFuture(target);
+            }
+            if (reply.getStatus() == FailoverStatus.REJECTED) {
+                return CompletableFuture.<NodeAddress>failedFuture(new IllegalStateException(
+                        "Node " + target + " refused the failover (REJECTED) — a round is already in flight "
+                                + "on it or it is terminating; retry once the round settles"));
+            }
+            // INITIATED — the election is in flight; poll until the target reports LEADER.
+            return pollForLeader(target).thenApply(leader -> {
+                currentLeader.set(null); // the old leader is no longer leader — force re-discovery
+                return leader;
+            });
+        }).thenCompose(stage -> stage);
+    }
+
+    /**
+     * Sends the {@code FailoverRequest} to {@code target} and returns the typed reply, mirroring
+     * {@link #state(NodeAddress)}.
+     */
+    private CompletableFuture<FailoverResponse> triggerFailover(NodeAddress target) {
+        return sendTo(target, new FailoverRequest()).handle((response, failure) -> {
+            if (failure != null) {
+                throw unwrap(failure);
+            }
+            if (response instanceof FailoverResponse reply) {
+                return reply;
+            }
+            throw new IllegalStateException("failover answered with " + response.getClass().getSimpleName());
+        });
+    }
+
+    /**
+     * Polls {@link #state(NodeAddress)} at {@code target} until it reports LEADER or the
+     * {@code requestTimeout} deadline elapses. Each step is composed (never parked): a short
+     * delay executor paces the polls, and each step re-checks the deadline, so the whole loop is
+     * bounded and non-blocking.
+     */
+    private CompletableFuture<NodeAddress> pollForLeader(NodeAddress target) {
+        final long deadlineNanos = System.nanoTime() + requestTimeout.toNanos();
+        return pollForLeaderStep(target, deadlineNanos);
+    }
+
+    private CompletableFuture<NodeAddress> pollForLeaderStep(NodeAddress target, long deadlineNanos) {
+        if (System.nanoTime() >= deadlineNanos) {
+            return CompletableFuture.failedFuture(new IllegalStateException(
+                    "Failover of " + target + " did not converge to a leader within " + requestTimeout
+                            + " — the election may still be running; retry the failover"));
+        }
+        CompletableFuture<Optional<NodeAddress>> probe;
+        try {
+            probe = state(target).handle((reply, failure) ->
+                    failure == null && reply.getState() == NodeStates.LEADER
+                            ? Optional.of(target)
+                            : Optional.empty());
+        } catch (RuntimeException dialFailure) {
+            // A hard-killed target cannot be confirmed — treat as "not leader yet" and retry.
+            probe = CompletableFuture.completedFuture(Optional.empty());
+        }
+        return probe.thenCompose(found -> {
+            if (found.isPresent()) {
+                return CompletableFuture.completedFuture(found.get());
+            }
+            return CompletableFuture.<Void>supplyAsync(() -> null,
+                            CompletableFuture.delayedExecutor(FAILOVER_POLL_INTERVAL.toMillis(), TimeUnit.MILLISECONDS))
+                    .thenCompose(ignored -> pollForLeaderStep(target, deadlineNanos));
+        });
+    }
+
+    /** The pacing between leadership polls ({@code design/FAILOVER.md}): short enough to feel
+     *  instant on a 3-node cluster, long enough not to hammer the node mid-election. */
+    private static final Duration FAILOVER_POLL_INTERVAL = Duration.ofMillis(50);
+
+    /**
+     * A single fan-out round over {@code targets} that waits for <em>every</em> probe to settle
+     * (unlike {@link #fanOut}, which early-completes on the first LEADER): the auto-select
+     * ranking needs the full set of followers, not just the first reply. Returns the replies of
+     * the probes that answered; a probe that fails to dial or time out is simply absent.
+     */
+    private CompletableFuture<Map<NodeAddress, StateResponse>> fanOutAll(
+            Collection<? extends NodeAddress> targets) {
+        final Map<NodeAddress, StateResponse> replies = new ConcurrentHashMap<>();
+        final CompletableFuture<Map<NodeAddress, StateResponse>> all = new CompletableFuture<>();
+        final List<CompletableFuture<?>> probes = new ArrayList<>();
+        final CompletableFuture<Boolean> leaderSeen = new CompletableFuture<>(); // ignored
+        for (final NodeAddress target : targets) {
+            if (replies.containsKey(target)) {
+                continue;
+            }
+            probes.add(probeOne(target, replies, leaderSeen));
+        }
+        CompletableFuture.allOf(probes.toArray(new CompletableFuture<?>[0]))
+                .whenComplete((ignored, failure) -> all.complete(replies));
+        return all;
+    }
+
+    /**
+     * The up-to-date ordering (Raft §5.4): {@code candidate} is at least as up-to-date as
+     * {@code current} iff its last log entry is at a higher term, or the same term and a higher
+     * index. The auto-select picks the most up-to-date FOLLOWER by this.
+     */
+    private static boolean isMoreUpToDate(StateResponse candidate, StateResponse current) {
+        final TermIndex cand = candidate.getCurrentTermIndex();
+        final TermIndex cur = current.getCurrentTermIndex();
+        if (cand.getTerm() != cur.getTerm()) {
+            return cand.getTerm() > cur.getTerm();
+        }
+        return cand.getIndex() > cur.getIndex();
     }
 
     // ---------------------------------------------------------------------------

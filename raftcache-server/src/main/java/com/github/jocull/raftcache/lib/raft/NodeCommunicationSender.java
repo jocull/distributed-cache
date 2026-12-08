@@ -45,4 +45,9 @@ public interface NodeCommunicationSender {
     void sendCacheWriteResponse(CacheWriteResponse response);
 
     void sendCacheReadResponse(CacheReadResponse response);
+
+    // FAILOVER (2026-12-08, design/FAILOVER.md): operator-initiated leader handover.
+    CompletableFuture<FailoverResponse> sendFailoverRequest(FailoverRequest request);
+
+    void sendFailoverResponse(FailoverResponse response);
 }

@@ -94,7 +94,7 @@ public final class RedisCliMain {
     private static final String USAGE =
             "usage: RedisCliMain --servers <host:port[,host:port...]> [--timeout <iso8601>] [COMMAND [args]]\n"
                     + "  one-shot commands: PING | ECHO <text> | SET <key> <value> | GET <key> | DEL <key> | "
-                    + "EXPIRE <key> <seconds> | FLUSHALL | INFO | CLUSTER <info|nodes> | BENCH --duration <n> [bench flags] | HELP\n"
+                    + "EXPIRE <key> <seconds> | FLUSHALL | FAILOVER [--node <host:port>] | INFO | CLUSTER <info|nodes> | BENCH --duration <n> [bench flags] | HELP\n"
                     + "  interactive: omit COMMAND — reads lines until QUIT/EXIT or EOF";
 
     private static final List<String> HELP_LINES = List.of(
@@ -106,6 +106,9 @@ public final class RedisCliMain {
             "  DEL <key>               remove the key                                         (status) OK",
             "  EXPIRE <key> <seconds>  set the key's TTL in seconds                           (status) OK",
             "  FLUSHALL                clear every key of the cache (Raft-committed)          (status) OK",
+            "  FAILOVER                hand leadership to the most up-to-date follower       (status) OK",
+            "                          FAILOVER --node <host:port>  name the target explicitly (a behind",
+            "                          target safely loses the election)",
             "  INFO                    this node's state: identifier, role, term, indices, cluster view",
             "  CLUSTER INFO            cluster summary: known nodes, leader, health",
             "  CLUSTER NODES           one line per known node: address, role, term, indices",
@@ -156,7 +159,7 @@ public final class RedisCliMain {
         }
         if (invocation.command().isEmpty()) {
             return configError("a command is required in one-shot mode (PING | ECHO | SET | GET | DEL | "
-                    + "EXPIRE | FLUSHALL | INFO | CLUSTER | BENCH | HELP) — omit it to start the interactive REPL");
+                    + "EXPIRE | FLUSHALL | FAILOVER | INFO | CLUSTER | BENCH | HELP) — omit it to start the interactive REPL");
         }
         return runOneShot(new Session(invocation.bootstrap(), invocation.budget()), invocation.command());
     }
@@ -551,6 +554,24 @@ public final class RedisCliMain {
                 // implies majority-commit and leader-local apply, like DEL/EXPIRE.
                 await(session.client().flush(), session, "FLUSHALL");
                 return Outcome.ok(List.of("(status) OK"));
+            case "FAILOVER":
+                // design/FAILOVER.md: operator-initiated leader handover. Bare FAILOVER
+                // auto-selects the most up-to-date follower; --node <host:port> names the
+                // target explicitly (a behind target safely loses the election).
+                NodeAddress failoverTarget = null;
+                if (!args.isEmpty()) {
+                    if (!"--node".equalsIgnoreCase(args.get(0)) || args.size() != 2) {
+                        return Outcome.config("FAILOVER takes no arguments, or --node <host:port>");
+                    }
+                    failoverTarget = new NodeAddress(args.get(1));
+                }
+                // (status) OK — the node reports LEADER (confirmed by the client's poll) or was
+                // already the leader; the old leader's claim is abandoned so the next verb
+                // re-discovers the new one.
+                final NodeAddress newLeader = failoverTarget == null
+                        ? await(session.client().failover(), session, "FAILOVER")
+                        : await(session.client().failover(failoverTarget), session, "FAILOVER");
+                return Outcome.ok(List.of("(status) OK", "New leader: " + newLeader));
             case "INFO":
                 return Outcome.ok(renderInfo(firstPong(session)));
             case "CLUSTER": {

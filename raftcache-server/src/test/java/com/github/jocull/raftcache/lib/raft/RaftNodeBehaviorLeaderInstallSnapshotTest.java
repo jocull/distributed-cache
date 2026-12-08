@@ -15,6 +15,8 @@ import com.github.jocull.raftcache.lib.raft.messages.CacheWriteResponse;
 import com.github.jocull.raftcache.lib.raft.messages.Introduction;
 import com.github.jocull.raftcache.lib.raft.messages.PreVoteRequest;
 import com.github.jocull.raftcache.lib.raft.messages.PreVoteResponse;
+import com.github.jocull.raftcache.lib.raft.messages.FailoverRequest;
+import com.github.jocull.raftcache.lib.raft.messages.FailoverResponse;
 import com.github.jocull.raftcache.lib.raft.messages.InstallSnapshot;
 import com.github.jocull.raftcache.lib.raft.messages.InstallSnapshotResponse;
 import com.github.jocull.raftcache.lib.raft.messages.StateRequest;
@@ -1593,6 +1595,15 @@ class RaftNodeBehaviorLeaderInstallSnapshotTest {
 
         @Override
         public void sendCacheReadResponse(CacheReadResponse response) {
+        }
+
+        @Override
+        public CompletableFuture<FailoverResponse> sendFailoverRequest(FailoverRequest request) {
+            throw new UnsupportedOperationException("test stub");
+        }
+
+        @Override
+        public void sendFailoverResponse(FailoverResponse response) {
         }
     }
 }

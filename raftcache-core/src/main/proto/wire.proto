@@ -302,6 +302,32 @@ message CacheReadResponse {
   KeyDataOutput value      = 3;
 }
 
+// Result of a failover verb (FAILOVER.md, 2026-12-08). INITIATED: the node
+// (a follower) fired its pre-vote round — the election is asynchronous and
+// the client polls for leadership. ALREADY_LEADER: the node already leads
+// (a no-op, not an error). REJECTED: a round is already in flight there.
+enum FailoverStatus {
+  FAILOVER_STATUS_UNSPECIFIED  = 0;   // zero value; a well-formed response always sets one of below
+  FAILOVER_STATUS_INITIATED    = 1;   // the pre-vote round was triggered on this node
+  FAILOVER_STATUS_ALREADY_LEADER = 2; // this node already leads (no-op)
+  FAILOVER_STATUS_REJECTED     = 3;   // a round is already in flight on this node
+}
+
+// Operator-initiated leader handover (FAILOVER.md, 2026-12-08): a bare
+// request — the receiving node triggers its own pre-vote round. Which node
+// to promote is a routing decision of the client, not a field on the wire.
+message FailoverRequest {
+  string request_id = 1;    // Request base: UUID as canonical string
+}
+
+// Reply to FailoverRequest: the immediate outcome of triggering (or
+// refusing) the pre-vote round. No leader hint — the client already knows
+// which node it is polling.
+message FailoverResponse {
+  string         request_id = 1;   // Response base: echoes the request's id
+  FailoverStatus status      = 2;
+}
+
 // ---------------------------------------------------------------------------
 // cluster membership verb (MEMBERSHIP Stage 1)
 // ---------------------------------------------------------------------------
@@ -358,11 +384,12 @@ message Acknowledgement {
 // message decoder WITHOUT loading any JVM class, which is the cross-language
 // property B (a non-JVM client) needs.
 //
-// The 22 variants are exactly the live wire set: the 12 raft messages of
+// The 24 variants are exactly the live wire set: the 12 raft messages of
 // lib/raft/messages the node dispatches on, the two channel frames
-// Handshake/Acknowledgement, and — since B step B1 (2026-11-25) — the seven
-// cache client verbs (§3.1, `cache_flush_request` since FLUSHALL.md
-// 2026-12-07) that a non-JVM client can drive without loading a JVM class.
+// Handshake/Acknowledgement, the seven cache client verbs (§3.1,
+// `cache_flush_request` since FLUSHALL.md 2026-12-07), the membership verb,
+// and — since FAILOVER (2026-12-08) — the failover request/response, that a
+// non-JVM client can drive without loading a JVM class.
 // Value types (TermIndex, NodeAddress, NodeIdentifier, the KeyData*
 // payloads, AppendEntries.RaftLog) are NOT variants here: they never ride the
 // wire standalone — they travel as nested fields of the messages that carry
@@ -370,9 +397,10 @@ message Acknowledgement {
 //
 // Field numbers 1–14 are FROZEN (compatibility rule 1); 15–20 were appended by
 // B1 following the same rule; 21 (cluster_join_request) by MEMBERSHIP Stage 1
-// (2026-11-27); 22 (cache_flush_request) by FLUSHALL (2026-12-07).
+// (2026-11-27); 22 (cache_flush_request) by FLUSHALL (2026-12-07);
+// 23–24 (failover_request/failover_response) by FAILOVER (2026-12-08).
 // To add a new wire message later: append a new variant with the next unused
-// number (1–22 are already allocated).
+// number (1–24 are already allocated).
 message WireMessage {
   oneof message {
     AcknowledgeEntries        acknowledge_entries         = 1;
@@ -405,5 +433,10 @@ message WireMessage {
     // FLUSHALL (2026-12-07, FLUSHALL.md): the cache flush verb — the next
     // unused number after the MEMBERSHIP append, per the same append-only rule.
     CacheFlushRequest         cache_flush_request         = 22;
+    // FAILOVER (2026-12-08, FAILOVER.md): operator-initiated leader handover —
+    // the next unused numbers after the FLUSHALL append, per the same
+    // append-only rule.
+    FailoverRequest           failover_request            = 23;
+    FailoverResponse          failover_response           = 24;
   }
 }

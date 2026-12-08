@@ -4,6 +4,9 @@ import com.github.jocull.raftcache.lib.raft.events.LogsCommitted;
 import com.github.jocull.raftcache.lib.raft.events.SnapshotInstalled;
 import com.github.jocull.raftcache.lib.raft.messages.AcknowledgeEntries;
 import com.github.jocull.raftcache.lib.raft.messages.AppendEntries;
+import com.github.jocull.raftcache.lib.raft.messages.FailoverRequest;
+import com.github.jocull.raftcache.lib.raft.messages.FailoverResponse;
+import com.github.jocull.raftcache.lib.raft.messages.FailoverStatus;
 import com.github.jocull.raftcache.lib.raft.messages.InstallSnapshot;
 import com.github.jocull.raftcache.lib.raft.messages.InstallSnapshotResponse;
 import com.github.jocull.raftcache.lib.raft.messages.PreVoteRequest;
@@ -122,6 +125,30 @@ class RaftNodeBehaviorFollower extends RaftNodeBehavior {
         self.getActiveConnections().forEach(c -> c.sendPreVoteRequest(preVoteRequest));
 
         scheduleNextElectionTimeout();
+    }
+
+    /**
+     * FAILOVER (2026-12-08, design/FAILOVER.md): operator-initiated leader handover. The
+     * receiving follower triggers its own pre-vote round exactly as the election timer
+     * would ({@link #onElectionTimeout()}), then replies {@code INITIATED}. The election
+     * is asynchronous: the round wins iff the up-to-date rule grants it a majority — an
+     * up-to-date target wins and demotes the current leader via its higher term, a
+     * behind target safely loses (no leadership change, no data loss). Re-entrant with
+     * a round already in flight: the trigger restarts it (grants reset, pre-votes
+     * re-fanned-out) — an idempotent retry of the same round.
+     */
+    @Override
+    public void onFailoverRequest(NodeConnectionOutbound sender, FailoverRequest request) {
+        if (isTerminated()) {
+            LOGGER.warn("{} FailoverRequest from {} — node is terminating; replying REJECTED",
+                    self.getId(), sender.getRemoteNodeId());
+            sender.sendFailoverResponse(new FailoverResponse(request, FailoverStatus.REJECTED));
+            return;
+        }
+        LOGGER.info("{} FailoverRequest from {} — triggering a pre-vote round (operator-initiated failover)",
+                self.getId(), sender.getRemoteNodeId());
+        onElectionTimeout();
+        sender.sendFailoverResponse(new FailoverResponse(request, FailoverStatus.INITIATED));
     }
 
     @Override

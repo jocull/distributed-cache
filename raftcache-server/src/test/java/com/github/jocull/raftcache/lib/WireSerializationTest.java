@@ -18,6 +18,9 @@ import com.github.jocull.raftcache.lib.raft.messages.CacheReadResponse;
 import com.github.jocull.raftcache.lib.raft.messages.CacheStatus;
 import com.github.jocull.raftcache.lib.raft.messages.CacheWriteResponse;
 import com.github.jocull.raftcache.lib.raft.messages.ClusterOperation;
+import com.github.jocull.raftcache.lib.raft.messages.FailoverRequest;
+import com.github.jocull.raftcache.lib.raft.messages.FailoverResponse;
+import com.github.jocull.raftcache.lib.raft.messages.FailoverStatus;
 import com.github.jocull.raftcache.lib.raft.messages.InstallSnapshot;
 import com.github.jocull.raftcache.lib.raft.messages.InstallSnapshotResponse;
 import com.github.jocull.raftcache.lib.raft.messages.Introduction;
@@ -436,11 +439,12 @@ class WireSerializationTest {
 
     @Test
     void closedWireSetMatchesTheEnvelopeVariants() throws Exception {
-        // (1) The envelope is a closed set of exactly 22 variants, field numbers 1..22 —
+        // (1) The envelope is a closed set of exactly 24 variants, field numbers 1..24 —
         // this pin freezes the numbering a cross-language sender (the Task 2 client)
-        // would rely on. 22 (cache_flush_request) was added by FLUSHALL (2026-12-07).
+        // would rely on. 22 (cache_flush_request) was added by FLUSHALL (2026-12-07);
+        // 23/24 (failover_request/failover_response) by FAILOVER (2026-12-08).
         WireMessage.MessageCase[] variants = WireMessage.MessageCase.values();
-        assertEquals(23, variants.length, "MESSAGE_NOT_SET + 22 frozen variants");
+        assertEquals(25, variants.length, "MESSAGE_NOT_SET + 24 frozen variants");
         Map<WireMessage.MessageCase, Integer> expected = new java.util.EnumMap<>(WireMessage.MessageCase.class);
         expected.put(WireMessage.MessageCase.ACKNOWLEDGE_ENTRIES, 1);
         expected.put(WireMessage.MessageCase.ANNOUNCE_CLUSTER_TOPOLOGY, 2);
@@ -464,7 +468,9 @@ class WireSerializationTest {
         expected.put(WireMessage.MessageCase.CACHE_WRITE_RESPONSE, 20);
         expected.put(WireMessage.MessageCase.CLUSTER_JOIN_REQUEST, 21);
         expected.put(WireMessage.MessageCase.CACHE_FLUSH_REQUEST, 22);
-        assertEquals(22, expected.size());
+        expected.put(WireMessage.MessageCase.FAILOVER_REQUEST, 23);
+        expected.put(WireMessage.MessageCase.FAILOVER_RESPONSE, 24);
+        assertEquals(24, expected.size());
         for (WireMessage.MessageCase variant : variants) {
             if (variant == WireMessage.MessageCase.MESSAGE_NOT_SET) {
                 continue;
@@ -473,7 +479,7 @@ class WireSerializationTest {
                     "frozen field number for " + variant.name() + " drifted");
         }
 
-        // (2) Every one of the 22 POJO frame types round-trips to its exact class through
+        // (2) Every POJO frame type round-trips to its exact class through
         // the codec (the receiver's instanceof dispatch chain).
         for (Object frame : List.of(
                 new Introduction("n1", new NodeAddress("127.0.0.1:1"), new TermIndex(1, 1)),
@@ -513,13 +519,20 @@ class WireSerializationTest {
                 new ClusterJoinRequest().setNodeId("node-2")
                         .setNodeAddress(new NodeAddress("127.0.0.1:7002"))
                         .setOperation(ClusterOperation.JOIN),
-                new ClusterJoinRequest().setNodeId("node-3").setOperation(ClusterOperation.LEAVE))) {
+                new ClusterJoinRequest().setNodeId("node-3").setOperation(ClusterOperation.LEAVE),
+                // FAILOVER (2026-12-08): the handover verb frames (variants 23/24).
+                // The response carries the request's id, so the round-trip check covers
+                // its correlation pin too — each status value gets its own frame.
+                new FailoverRequest(),
+                new FailoverResponse(new FailoverRequest(), FailoverStatus.INITIATED),
+                new FailoverResponse(new FailoverRequest(), FailoverStatus.ALREADY_LEADER),
+                new FailoverResponse(new FailoverRequest(), FailoverStatus.REJECTED))) {
             Object back = WireCodec.deserialize(WireCodec.serialize(frame));
             assertEquals(frame.getClass(), back.getClass(),
                     frame.getClass().getName() + " must round-trip to its exact class");
-            // The envelope's type tag must be a valid frozen variant (no drift outside 1..22).
+            // The envelope's type tag must be a valid frozen variant (no drift outside 1..24).
             int number = WireMessage.parseFrom(WireCodec.serialize(frame)).getMessageCase().getNumber();
-            assertTrue(number >= 1 && number <= 22,
+            assertTrue(number >= 1 && number <= 24,
                     frame.getClass().getName() + " must carry a valid envelope tag, got " + number);
         }
         // The 1:1 wire value mapping pins (field values, not just the class): the request's

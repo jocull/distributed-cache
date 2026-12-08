@@ -16,6 +16,8 @@ import com.github.jocull.raftcache.lib.raft.messages.CachePutRequest;
 import com.github.jocull.raftcache.lib.raft.messages.CacheReadRequest;
 import com.github.jocull.raftcache.lib.raft.messages.CacheReadResponse;
 import com.github.jocull.raftcache.lib.raft.messages.CacheWriteResponse;
+import com.github.jocull.raftcache.lib.raft.messages.FailoverRequest;
+import com.github.jocull.raftcache.lib.raft.messages.FailoverResponse;
 import com.github.jocull.raftcache.lib.raft.messages.InstallSnapshot;
 import com.github.jocull.raftcache.lib.raft.messages.InstallSnapshotResponse;
 import com.github.jocull.raftcache.lib.raft.messages.Introduction;
@@ -1157,6 +1159,15 @@ public class RaftNodeTest {
 
         @Override
         public void sendCacheReadResponse(CacheReadResponse response) {
+        }
+
+        @Override
+        public CompletableFuture<FailoverResponse> sendFailoverRequest(FailoverRequest request) {
+            throw new UnsupportedOperationException("test stub");
+        }
+
+        @Override
+        public void sendFailoverResponse(FailoverResponse response) {
         }
     }
 

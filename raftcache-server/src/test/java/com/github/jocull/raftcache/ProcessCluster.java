@@ -614,14 +614,37 @@ public final class ProcessCluster implements AutoCloseable {
 
     /** {@link #startClient(String, String...)} with an explicit bootstrap list (the single-node reads' form). */
     public ClientHandle startClientAt(String servers, String tag, String... args) {
+        return launchOneShot("com.github.jocull.raftcache.ClientMain", servers, tag, args);
+    }
+
+    /**
+     * A one-shot operator {@code RedisCliMain} verb ({@code D15}'s {@code FAILOVER}) against
+     * the full bootstrap list — the CLI's exit code carries the contract (0 = the verb
+     * completed, 1 = retryable cluster fault, 2 = config error), stdout is its data channel.
+     * The hard cap sits well past the client's own failover budget (3×10 s: fan-out,
+     * trigger, leadership poll), so a miss is a clean {@code rc≠0}, not a hard-killed
+     * {@code rc=-1}.
+     */
+    public ClientInvocation runCli(String tag, String... args) {
+        return runCli(serversCsv, 90, tag, args);
+    }
+
+    /** {@link #runCli(String, String...)} with an explicit bootstrap list and hard cap. */
+    public ClientInvocation runCli(String servers, int hardCapSeconds, String tag, String... args) {
+        return launchOneShot("com.github.jocull.raftcache.RedisCliMain", servers, tag, args)
+                .join(hardCapSeconds);
+    }
+
+    /** Shared one-shot launcher: {@code java -cp CP <mainClass> --servers <servers> <args>}. */
+    private ClientHandle launchOneShot(String mainClass, String servers, String tag, String... args) {
         final List<String> cmd = new ArrayList<>(List.of(javaExe, "-cp", classpath,
-                "com.github.jocull.raftcache.ClientMain", "--servers", servers));
+                mainClass, "--servers", servers));
         cmd.addAll(List.of(args));
         final Process p;
         try {
             p = new ProcessBuilder(cmd).redirectErrorStream(false).start();
         } catch (IOException e) {
-            throw new AssertionError(scenario + ": could not launch ClientMain (" + tag + "): " + e, e);
+            throw new AssertionError(scenario + ": could not launch " + mainClass + " (" + tag + "): " + e, e);
         }
         final StringBuilder out = new StringBuilder();
         final StringBuilder err = new StringBuilder();

@@ -127,12 +127,22 @@ class NodeConnectionOutboundImpl implements NodeConnectionOutbound {
             receiverProvider.run(receiver -> receiver.onCacheRead(this, (CacheReadRequest) message));
             return;
         }
+        // FAILOVER (2026-12-08): the operator-initiated handover verb — same pre-introduction
+        // lane as the other client verbs.
+        if (message instanceof FailoverRequest) {
+            receiverProvider.run(receiver -> receiver.onFailoverRequest(this, (FailoverRequest) message));
+            return;
+        }
         if (message instanceof CacheWriteResponse) {
             receiverProvider.run(receiver -> requests.completeRequest((CacheWriteResponse) message));
             return;
         }
         if (message instanceof CacheReadResponse) {
             receiverProvider.run(receiver -> requests.completeRequest((CacheReadResponse) message));
+            return;
+        }
+        if (message instanceof FailoverResponse) {
+            receiverProvider.run(receiver -> requests.completeRequest((FailoverResponse) message));
             return;
         }
         if (remoteNodeId == null) {
@@ -311,6 +321,19 @@ class NodeConnectionOutboundImpl implements NodeConnectionOutbound {
 
     @Override
     public void sendCacheReadResponse(CacheReadResponse response) {
+        send(response);
+    }
+
+    // FAILOVER (2026-12-08, design/FAILOVER.md): operator-initiated leader handover.
+    @Override
+    public CompletableFuture<FailoverResponse> sendFailoverRequest(FailoverRequest request) {
+        final CompletableFuture<FailoverResponse> response = requests.getRequestFuture(request, FailoverResponse.class);
+        send(request);
+        return response;
+    }
+
+    @Override
+    public void sendFailoverResponse(FailoverResponse response) {
         send(response);
     }
 

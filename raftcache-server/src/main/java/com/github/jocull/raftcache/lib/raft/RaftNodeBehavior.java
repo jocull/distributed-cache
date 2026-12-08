@@ -453,4 +453,27 @@ abstract class RaftNodeBehavior implements NodeCommunicationReceiver {
         }
         sender.sendCacheReadResponse(new CacheReadResponse(request, true, output));
     }
+
+    /**
+     * FAILOVER (2026-12-08, design/FAILOVER.md): the base (non-triggering) outcome of an
+     * operator-initiated leader handover reaching a node that does not trigger a pre-vote
+     * round itself. A leader replying to "promote me" is a no-op — {@code ALREADY_LEADER}
+     * (asking the leader to take its own place changes nothing, so it is not an error);
+     * a candidate (a round already in flight) or any other state replying is
+     * {@code REJECTED} — the operator can retry once the round resolves. The follower
+     * overrides this and actually triggers its pre-vote round (replying {@code INITIATED}),
+     * so this default is the "did nothing" path only.
+     */
+    @Override
+    public void onFailoverRequest(NodeConnectionOutbound sender, FailoverRequest request) {
+        if (state == NodeStates.LEADER) {
+            LOGGER.info("{} FailoverRequest from {} — {} already leads; replying ALREADY_LEADER (no-op)",
+                    self.getId(), sender.getRemoteNodeId(), self.getId());
+            sender.sendFailoverResponse(new FailoverResponse(request, FailoverStatus.ALREADY_LEADER));
+            return;
+        }
+        LOGGER.warn("{} FailoverRequest from {} — {} (state={}) cannot trigger a handover here; replying REJECTED",
+                self.getId(), sender.getRemoteNodeId(), self.getId(), state);
+        sender.sendFailoverResponse(new FailoverResponse(request, FailoverStatus.REJECTED));
+    }
 }
