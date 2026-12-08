@@ -2,7 +2,9 @@ package com.github.jocull.raftcache.lib.cache;
 
 import com.github.jocull.raftcache.lib.MutableClock;
 import com.github.jocull.raftcache.lib.communication.KeyDataOutput;
+import com.github.jocull.raftcache.lib.raft.NodeStates;
 import com.github.jocull.raftcache.lib.raft.RaftNode;
+import com.github.jocull.raftcache.lib.raft.messages.StateResponse;
 import com.github.jocull.raftcache.lib.topology.NodeAddress;
 import org.junit.jupiter.api.Test;
 
@@ -19,6 +21,7 @@ import java.util.concurrent.TimeoutException;
 
 import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
@@ -52,7 +55,11 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
  *       host string than the node advertises (the docker-compose shape: identity
  *       {@code node1:9101}, host-side dial {@code 127.0.0.1:9101}) — discovery, the
  *       NOT_LEADER redirect, read and write must all land, and each member keeps exactly
- *       one live side keyed by its dialable form.</li>
+ *       one live side keyed by its dialable form;</li>
+ *   <li>t13 — death/restart recovery: a node dies and restarts at the SAME address
+ *       (the docker-compose repro of a long-lived CLI session) — the same client's
+ *       {@code state()} must recover within bounded attempts instead of re-using its dead
+ *       cached side forever, and the recovered side must still serve put/get.</li>
  * </ul>
  */
 class RemoteCacheClientTest {
@@ -536,6 +543,89 @@ class RemoteCacheClientTest {
                 // form — the raw advertised identity must never be dialed under its own string.
                 assertEquals(Set.copyOf(aliased), channelKeys(client),
                         "each member keeps exactly one side, keyed by its dialable form");
+            }
+        }
+    }
+
+    // ---------------------------------------------------------------------------
+    // t13 — death/restart recovery: a restarted node must not be reported unreachable forever
+    // ---------------------------------------------------------------------------
+
+    /**
+     * Regression (2026-12-08, the docker-compose repro): the operator holds a LONG-LIVED CLI
+     * session — one shared {@link RemoteCacheClient} — and stops node2, then starts it back
+     * up. The cluster is healthy again, and the SAME session must report the node reachable
+     * again — not wedge on {@code "node2:9102 state: ? (unreachable)"} forever.
+     *
+     * <p>Root cause: when the node died, the client's transport reader saw EOF and dead-marked
+     * its cached channel side, but the side stayed in the channel cache. {@code Connection.send}
+     * drops every frame on a dead side silently, and the client's {@code state()} — the CLI's
+     * diagnostic verb — kept re-using that side forever, so every probe burned the whole
+     * per-request budget and timed out. The read/write paths already dropped the side on a
+     * timeout (so they recovered on the NEXT call, at one budget cost); {@code state()} did
+     * not: the diagnostic wedged permanently.
+     *
+     * <p>The test reproduces the exact transport lifecycle in-process: a raw-socket fake node
+     * ({@link FakeNodeServer}) bound to a fixed {@code 127.0.0.1:port}; the SAME long-lived
+     * client sees the node die (every connection severed, the port dark) and restart (the SAME
+     * port, the same key store — docker-restart semantics). PRE-FIX, every {@code state()}
+     * probe after the restart re-uses the dead cached side and times out forever (this test
+     * fails); POST-FIX the dead side is evicted and redialed (or dropped on one timeout), so
+     * a probe succeeds by the second attempt. The discriminator is precisely the
+     * {@code state()} recovery: once it is back, the same client must still serve put/get on
+     * the fresh side, with the store retained across the restart.
+     */
+    @Test
+    void t13_stateRecoversWhenTheNodeDiesAndRestartsAtTheSameAddress() {
+        final NodeAddress nodeAddress = FakeNodeServer.availableLocalhostAddress();
+        try (FakeNodeServer node = new FakeNodeServer(nodeAddress)) {
+            node.start();
+            // A 2s per-request budget: each bounded attempt stays fast, and a handful of
+            // attempts is enough that post-fix recovery is cheap and pre-fix failure is total.
+            try (RemoteCacheClient client = new RemoteCacheClient(List.of(nodeAddress), Duration.ofSeconds(2))) {
+                // Healthy round-trip: the probe reports the node's LEADER view under its own
+                // address, and read-your-own-write holds on the same client.
+                final StateResponse healthy = client.state(nodeAddress).join();
+                assertEquals(NodeStates.LEADER, healthy.getState(), "healthy probe: the node reports LEADER");
+                assertEquals(nodeAddress, healthy.getIdentifier().getNodeAddress(),
+                        "healthy probe: the identity is the dialed address");
+                client.put("t13", data()).join();
+                final KeyDataOutput ownWrite = client.get("t13").join().orElseThrow();
+                assertEquals(Set.of("field"), ownWrite.getData().keySet(), "healthy read: same data keys");
+                assertArrayEquals(FIELD_VALUE, ownWrite.getData().get("field"), "healthy read: same value bytes");
+
+                // The node dies and restarts at the SAME address (the compose repro): the
+                // client's cached side is dead (EOF), the port is live again with the same
+                // store — a restarted member, not an amnesiac one.
+                node.kill();
+                node.restart();
+
+                // THE regression: state() — the CLI's diagnostic verb — must recover within a
+                // bounded number of attempts. Post-fix the first probe redials the dead side,
+                // or times out once and drops it so the second dials fresh: two attempts of 2s
+                // is the worst case, so five is a generous budget. Pre-fix, EVERY attempt
+                // re-uses the dead side and times out, so this exhausts and fails.
+                final int MAX_ATTEMPTS = 5;
+                StateResponse recovered = null;
+                for (int attempt = 1; attempt <= MAX_ATTEMPTS; attempt++) {
+                    try {
+                        recovered = client.state(nodeAddress).get(WAIT, UNIT);
+                        break;
+                    } catch (Exception failure) {
+                        // A failed probe is expected on the pre-fix path (the dead side never
+                        // recovers); the loop exhausting is what the assertion below catches.
+                    }
+                }
+                assertNotNull(recovered, "state() must recover after the node restarts at the same address "
+                        + "(a dead cached side must be evicted and redialed, never re-used forever)");
+                assertEquals(NodeStates.LEADER, recovered.getState(), "recovered probe: the node reports LEADER");
+
+                // The recovered side must serve the FULL verb path: the write lands, and the
+                // read hits the store the node retained across its restart.
+                client.put("t13", data()).join();
+                final KeyDataOutput afterRestart = client.get("t13").join().orElseThrow();
+                assertEquals(Set.of("field"), afterRestart.getData().keySet(), "post-restart read: same data keys");
+                assertArrayEquals(FIELD_VALUE, afterRestart.getData().get("field"), "post-restart read: same value bytes");
             }
         }
     }

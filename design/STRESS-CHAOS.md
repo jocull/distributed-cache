@@ -57,7 +57,15 @@ issued-seq position frontier — documented option-D deviation), P4 `e5081d4` (t
 leader-kill read-overlap bar), P5 `0a480a2` (burst S0), P6 `788fbd8` (5-node S0,
 opt-in), soak `7ae8bab` (`bin/soak.sh`). Every bar that required a mutation proof has
 one; final gate 558 tests / 0 failures / 2 skips. `HARDENING-PLAN.md` carries a Landed
-note per phase.
+note per phase. **2026-12-08 (client stale-channel fix, S1 regression):** the long-lived
+client's stale-channel fix (evict a dead cached side and re-dial — the CLI-REPL
+`state: ? (unreachable)` wedge after a node restart) makes a dead peer *fail its dial fast*
+instead of wedging on it — which broke S1's zero-abandoned bar: the driver's tight
+no-backoff retry loop then burned its whole 3-attempt budget *inside* the cluster's
+~200–500 ms post-kill election window (pre-fix the first attempt accidentally burned the
+full request timeout as backoff, which is why S1 had been green). Fix, in the driver:
+a short linear backoff between write attempts (`requestTimeout/8 × attempt`, §4 policy),
+so the budget has a time dimension again.
 Companion to `REMOTE-CLIENT-D-PROCESS-BOUNDARY.md` (the two share the workload driver).
 
 ## Quick read (TLDR) — what it is, what's live, how to run it
@@ -249,7 +257,12 @@ Everything below is **committed code**, cited by path; the harness is mostly com
   Chaos events are scheduled **on the phase timeline** (e.g. "at the start of burst"), not
   at wall-clock timestamps — reproducible regardless of runner speed.
 - **Verb resolution policy (the rule that keeps the ledger honest):** the driver retries a
-  timed-out write (same key, fresh `seq`) up to `maxAttempts` (default 3) before giving up;
+  timed-out write (same key, fresh `seq`) up to `maxAttempts` (default 3) before giving up —
+  with a short **linear backoff between attempts** (`requestTimeout/8 × attempt`: S0 ⇒ 250 ms
+  then 500 ms). The budget is a policy with a time dimension, not just a count: with a
+  fast-failing dial at a just-killed node a tight no-backoff loop would burn the whole budget
+  inside the ~200–500 ms election window and abandon writes that one more probe round would
+  have resolved (S1 regression, 2026-12-08);
   *quorum-loss windows are different* — the director pauses new ops and retries on those
   windows are suppressed (a minority must be allowed to fail verbs, that is the assertion).
   The ledger therefore records only **resolved** ops (ACKed) plus a bounded count of

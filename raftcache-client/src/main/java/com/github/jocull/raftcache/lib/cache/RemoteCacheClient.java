@@ -345,6 +345,14 @@ public final class RemoteCacheClient implements AutoCloseable {
         Objects.requireNonNull(target, "target must not be null");
         return sendTo(target, new StateRequest()).handle((response, failure) -> {
             if (failure != null) {
+                // A probe the peer never answered within the budget either never left (silently
+                // dropped on a dead side) or left and never came back: the wire — or the peer
+                // behind it — is suspect. Drop the cached side so the NEXT probe dials fresh,
+                // exactly as the read/write paths do (2026-12-08: a restarted node left a dead
+                // cached side the diagnostics kept re-using, reporting "unreachable" forever).
+                if (terminalCause(failure) instanceof TimeoutException) {
+                    dropSide(target);
+                }
                 throw unwrap(failure);
             }
             if (response instanceof StateResponse reply) {
@@ -800,13 +808,22 @@ public final class RemoteCacheClient implements AutoCloseable {
         Objects.requireNonNull(target, "target must not be null");
         final NodeAddress dialable = dialableForm(target);
         final ChannelMiddleware.ChannelSide existing = channels.get(dialable);
-        if (existing != null) {
+        if (existing != null && !existing.isDead()) {
             return existing;
         }
         synchronized (dialLock(dialable)) {
             final ChannelMiddleware.ChannelSide current = channels.get(dialable);
-            if (current != null) {
+            if (current != null && !current.isDead()) {
                 return current;
+            }
+            // A dead side is still cached (the peer restarted, or the link died): its transport
+            // can never deliver again — Connection.send drops every frame silently — so reusing
+            // it would only burn the per-request budget on a timeout. Evict it and dial fresh
+            // instead of wedging behind a channel that can never deliver. isDead() exists for
+            // exactly this (the leader's send path already evicts-and-redials the same way);
+            // in-memory/test sides default isDead() to false, so they are never evicted here.
+            if (current != null) {
+                dropSide(target);
             }
             final ChannelMiddleware.ChannelSide dialed = channelFactory.openChannel(clientAddress, dialable);
             dialed.setReceiver(this::onInbound);

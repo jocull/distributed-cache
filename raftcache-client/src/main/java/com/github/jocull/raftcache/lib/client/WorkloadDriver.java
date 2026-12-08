@@ -85,7 +85,12 @@ import java.util.concurrent.atomic.AtomicLong;
  * chain</em> (the client types the silent-peer timeout as the terminal cause under an
  * unchecked wrapper, {@code RemoteCacheClient#unwrap}, which classification must walk
  * through) is retried with the <em>same
- * key, fresh seq</em>, up to {@code maxAttempts} times; still failing after the final
+ * key, fresh seq</em>, up to {@code maxAttempts} times — with a short <em>linear</em>
+ * backoff between attempts ({@code requestTimeout/8 × attempt}: the budget is a policy
+ * with a time dimension, not just a count; a fast-failing dial at a just-killed node
+ * would otherwise let the whole budget burn inside the cluster's ~200–500 ms election
+ * window and abandon writes that one more probe round would have resolved, S1 2026-12-08);
+ * still failing after the final
  * attempt, it is <b>abandoned</b>: counted and surfaced via the listener, and
  * deliberately <em>not</em> recorded as resolved (the journal holds only resolved ops
  * plus the bounded abandoned count, §4). Every <em>resolved</em> (ACKed) write is
@@ -676,6 +681,9 @@ public final class WorkloadDriver {
                 last = unwrap(failure);
                 if (isRetryable(last)) {
                     fireRetry(Verb.PUT, key, attempt, last);
+                    if (attempt < options.maxAttempts()) {
+                        backoffBeforeRetry(attempt);
+                    }
                 } else {
                     break; // non-retryable: stop attempting immediately
                 }
@@ -704,6 +712,9 @@ public final class WorkloadDriver {
                 last = unwrap(failure);
                 if (isRetryable(last)) {
                     fireRetry(Verb.DELETE, key, attempt, last);
+                    if (attempt < options.maxAttempts()) {
+                        backoffBeforeRetry(attempt);
+                    }
                 } else {
                     break;
                 }
@@ -730,6 +741,9 @@ public final class WorkloadDriver {
                 last = unwrap(failure);
                 if (isRetryable(last)) {
                     fireRetry(Verb.EXPIRE, key, attempt, last);
+                    if (attempt < options.maxAttempts()) {
+                        backoffBeforeRetry(attempt);
+                    }
                 } else {
                     break;
                 }
@@ -933,6 +947,31 @@ public final class WorkloadDriver {
             return options.rate();
         }
         return 2.0 * options.rate(); // burst window
+    }
+
+    /**
+     * The pause BETWEEN two write attempts (not after the last): {@code requestTimeout/8 ×
+     * attempt} — linear, so the later attempts wait longer, exactly when the cluster they are
+     * retrying into has had the most time to finish its election. The budget is a policy with
+     * a time dimension, not just a count: with a fast-failing transport (a refused dial at a
+     * just-killed node — the client evicts a dead side and re-dials instead of wedging on it)
+     * a tight no-backoff loop burns all of {@code maxAttempts} inside the cluster's
+     * ~200–500 ms post-kill election window and abandons writes that one more probe round,
+     * a few hundred milliseconds later, would have found the new leader and resolved (S1,
+     * 2026-12-08). A fraction of the per-request budget scales the pause with the profile
+     * (S0, 2 s timeout: 250 ms then 500 ms). A draining run stays prompt: the sleep yields
+     * to interruption and re-flags the interrupt.
+     */
+    private void backoffBeforeRetry(int attempt) {
+        final long millis = options.requestTimeout().dividedBy(8).multipliedBy(attempt).toMillis();
+        if (millis <= 0) {
+            return;
+        }
+        try {
+            TimeUnit.MILLISECONDS.sleep(millis);
+        } catch (InterruptedException interrupted) {
+            Thread.currentThread().interrupt();
+        }
     }
 
     /**
