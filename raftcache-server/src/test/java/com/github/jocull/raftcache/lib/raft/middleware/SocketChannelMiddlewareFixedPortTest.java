@@ -122,10 +122,29 @@ class SocketChannelMiddlewareFixedPortTest {
             assertTrue(ex.getMessage().contains(HOST + ":" + PORT_A),
                     "The conflict must name the full host:port, was: " + ex.getMessage());
         }
-        // The first binder has closed: the advertised port rebinds for the next node.
-        try (final SocketChannelMiddleware rebinder = new SocketChannelMiddleware(HOST, PORT_A)) {
-            assertEquals(HOST + ":" + PORT_A, rebinder.getAddress().getAddress(),
-                    "The rebind must advertise the same host:port exactly");
+        // The first binder has closed: the advertised port rebinds for the next node. A real
+        // restarting node does not assume the port is free the instant close() returns — the
+        // kernel tears a just-closed TCP socket down asynchronously (ESTABLISHED -> FIN_WAIT ->
+        // CLOSING -> TIME_WAIT), and SO_REUSEADDR overrides only the final TIME_WAIT leg, so a
+        // bind that lands in the earlier active window can still see the port as held. That is
+        // the flake that twice failed the D13 gate and flaked the D15 full-suite run: the
+        // sibling interconnect test leaves an accepted connection on this same port, and under
+        // full-suite CPU contention the rebind raced its teardown. Tolerate the window the way
+        // production does — a bounded retry — then it must still land on the advertised
+        // host:port. (The test's intent — the port is reclaimable after close — is unchanged.)
+        final long rebindDeadline = System.currentTimeMillis() + 2_000;
+        while (true) {
+            try (final SocketChannelMiddleware rebinder = new SocketChannelMiddleware(HOST, PORT_A)) {
+                assertEquals(HOST + ":" + PORT_A, rebinder.getAddress().getAddress(),
+                        "The rebind must advertise the same host:port exactly");
+                break;
+            } catch (final IllegalStateException e) {
+                if (System.currentTimeMillis() >= rebindDeadline) {
+                    fail("The advertised port " + HOST + ":" + PORT_A + " must rebind within 2s of the "
+                            + "first binder closing (SO_REUSEADDR); last error: " + e.getMessage());
+                }
+                awaitMillis(10);
+            }
         }
     }
 
