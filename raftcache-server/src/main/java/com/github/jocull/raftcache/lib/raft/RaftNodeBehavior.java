@@ -429,10 +429,12 @@ abstract class RaftNodeBehavior implements NodeCommunicationReceiver {
      * state-machine view when one is wired (the facade's {@code setCacheReader} seam):
      * the entry currently visible here, or not-found when the key is absent. A node with
      * no reader, or whose reader yields a view a cache handler cannot name, replies
-     * not-found with a warning rather than failing the link — reads are best-effort and
+     * not-found rather than failing the link — reads are best-effort and
      * local-serving first (B §4.3), so a follower (or a laggard view) may serve a value
      * that slightly trails a very recent leader write; that's the eventual-consistency
-     * trade of LWW reads, not a defect (B §4.5).
+     * trade of LWW reads, not a defect (B §4.5). An absent key is a normal, high-frequency
+     * miss under read-mixed load, so it logs at DEBUG; the two genuine fault signals
+     * (no reader wired, or a view a handler cannot name) stay at WARN.
      */
     @Override
     public void onCacheRead(NodeConnectionOutbound sender, CacheReadRequest request) {
@@ -444,10 +446,15 @@ abstract class RaftNodeBehavior implements NodeCommunicationReceiver {
             return;
         }
         final Object view = reader.apply(request.getKey());
+        if (view == null) {
+            LOGGER.debug("{} CacheReadRequest from {} (key={}) — absent from local view; replying not-found",
+                    self.getId(), sender.getRemoteNodeId(), request.getKey());
+            sender.sendCacheReadResponse(new CacheReadResponse(request, false, null));
+            return;
+        }
         if (!(view instanceof KeyDataOutput output)) {
             LOGGER.warn("{} CacheReadRequest from {} (key={}) produced a view of type {} — no cache handler can serve it; replying not-found",
-                    self.getId(), sender.getRemoteNodeId(), request.getKey(),
-                    view == null ? "absent" : view.getClass().getName());
+                    self.getId(), sender.getRemoteNodeId(), request.getKey(), view.getClass().getName());
             sender.sendCacheReadResponse(new CacheReadResponse(request, false, null));
             return;
         }
