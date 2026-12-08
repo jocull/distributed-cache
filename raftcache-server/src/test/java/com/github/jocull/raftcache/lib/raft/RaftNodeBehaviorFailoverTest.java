@@ -30,6 +30,7 @@ import org.junit.jupiter.api.Test;
 
 import java.time.Instant;
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.List;
 import java.util.concurrent.CompletableFuture;
 
@@ -47,7 +48,13 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
  * <ul>
  *   <li><b>Follower (trigger)</b> — a {@code FailoverRequest} triggers a pre-vote round and
  *       replies {@code INITIATED}; the round is a normal round, so one grant from a majority
- *       (self + grant) converts the node to candidate for term + 1.</li>
+ *       (self + grant) converts the node to candidate for term + 1. Critically, that
+ *       OPERATOR-initiated round must SURVIVE a same-term heartbeat from the live leader
+ *       (the live-leader case: the leader is still running when FAILOVER fires). A natural
+ *       timer round is invalidated by exactly that heartbeat, but the operator round is the
+ *       deliberate handover and, with the natural timer perpetually re-armed by the live
+ *       leader's heartbeats, the only round that can run, so it must keep running and its
+ *       grant must still convert.</li>
  *   <li><b>Leader (no-op)</b> — asking the current leader to take its own place changes
  *       nothing: {@code ALREADY_LEADER}, zero state change. The explicit
  *       {@code FAILOVER --node <leader>} path therefore degrades to a safe no-op instead
@@ -137,6 +144,53 @@ class RaftNodeBehaviorFailoverTest {
             final RecordingSender peerA = new RecordingSender("peerA");
             node.currentReceiver().onPreVoteResponse(peerA, new PreVoteResponse(1, true));
             assertEquals(NodeStates.CANDIDATE, stateOf(node), "a majority of pre-vote grants must convert the failover target to candidate");
+            assertEquals(1, termOf(node), "the conversion must advance the term exactly once (0 -> 1)");
+        }
+    }
+
+    // ---- Follower (trigger): the live-leader case — the operator round must SURVIVE ----
+
+    @Test
+    void follower_operatorRound_survivesSameTermHeartbeat_grantStillConverts() {
+        try (final PassThruMiddleware middleware = new PassThruMiddleware();
+             final RaftManager raftManager = new RaftManager(new InMemoryTopologyDiscovery(), middleware)) {
+            final RaftNodeImpl node = (RaftNodeImpl) raftManager.newNode("node", new NodeAddress("node-addr"));
+            middleware.addNode(node);
+            registerPeer(node, "peerA"); // 2 nodes -> majority 2: self + 1 grant
+            node.start().join();
+            assertEquals(NodeStates.FOLLOWER, stateOf(node));
+            assertEquals(0, termOf(node));
+
+            // Operator-initiated failover reaching this follower: the in-flight round is OPERATOR-OWNED.
+            final RecordingSender client = new RecordingSender("client");
+            node.currentReceiver().onFailoverRequest(client, new FailoverRequest());
+            assertTrue(client.failoverResponses().size() == 1, "a FailoverRequest must get a FailoverResponse");
+            assertEquals(FailoverStatus.INITIATED, client.failoverResponses().get(0).getStatus(),
+                    "the failover target must acknowledge the handover with INITIATED");
+            assertEquals(NodeStates.FOLLOWER, stateOf(node), "INITIATED must not have converted the node yet (round in flight)");
+
+            // THE LIVE-LEADER CASE: a live leader heartbeats at our term (50 ms cadence) while
+            // our round is in flight. A NATURAL (timer-started) round is invalidated by exactly
+            // that heartbeat — but the OPERATOR round is the deliberate handover, and with the
+            // natural timer perpetually re-armed by those same heartbeats it is the ONLY round
+            // that can run, so it must SURVIVE the heartbeat (design/FAILOVER.md, 2026-12-08).
+            // The heartbeat itself changes no role and advances no term.
+            final RecordingSender leader = new RecordingSender("leader");
+            node.currentReceiver().onAppendEntries(leader,
+                    new AppendEntries(0, ti(0, 0L), ti(0, 0L), Collections.emptyList()));
+            assertEquals(NodeStates.FOLLOWER, stateOf(node),
+                    "the operator round must survive a same-term heartbeat (still in flight, not converted)");
+            assertEquals(0, termOf(node), "a same-term heartbeat must not advance the term");
+
+            // THE DISCRIMINATOR: the in-flight operator round is STILL ALIVE, so one bound grant
+            // from the other member reaches the 2-node majority (self + 1) and converts the node
+            // to candidate for term 1. If the heartbeat had (wrongly) squashed the operator
+            // round, the grant would be ignored as "no round active" and the node would stay a
+            // follower — exactly the round-10 live-leader defect.
+            final RecordingSender peerA = new RecordingSender("peerA");
+            node.currentReceiver().onPreVoteResponse(peerA, new PreVoteResponse(1, true));
+            assertEquals(NodeStates.CANDIDATE, stateOf(node),
+                    "the surviving operator round must still convert on a majority grant");
             assertEquals(1, termOf(node), "the conversion must advance the term exactly once (0 -> 1)");
         }
     }

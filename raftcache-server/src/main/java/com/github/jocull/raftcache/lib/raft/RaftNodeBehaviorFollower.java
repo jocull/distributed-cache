@@ -35,6 +35,23 @@ class RaftNodeBehaviorFollower extends RaftNodeBehavior {
     // (counted as self, exactly as the candidate counts its own vote).
     private final Set<String> preVoteGrants = new HashSet<>();
     private boolean preVoteRoundActive = false;
+    // FAILOVER (design/FAILOVER.md, 2026-12-08): true iff the in-flight pre-vote round was
+    // triggered by a FailoverRequest (operator-initiated) rather than the election timer.
+    // A same-term heartbeat (a live leader just spoke) invalidates a NATURAL round — that
+    // round is speculative, and a healthy leader is valid evidence it is moot. An
+    // OPERATOR round must survive that same heartbeat: the live leader we are trying to
+    // replace heartbeats every 50 ms forever, and those same heartbeats keep re-arming the
+    // natural election timer (so it never fires) — with a live leader, the operator round
+    // is the ONLY round that can run, and squashing it strands the failover forever.
+    // Once set, the flag STICKS for the life of this behavior instance: it is NOT cleared
+    // when the election timer restarts the round (onElectionTimeout) — the operator's
+    // handover intent survives the retry. It IS cleared (and the instance dies) when a
+    // strictly higher term appears (a real leader already won) or when the round wins
+    // (majority -> candidate; the new instance starts unowned). A behind target whose
+    // rounds are never granted therefore keeps re-running operator rounds; that is safe
+    // and cheap: pre-votes are side-effect-free (see onPreVoteRequest) and the up-to-date
+    // rule keeps denying them, so no leadership ever changes.
+    private boolean operatorInitiatedRound = false;
 
     // In-progress snapshot transfer from our leader (SNAPSHOTS.md stage 6a). The leader
     // streams ONE pinned capture in byte-order chunks: the boundary (the
@@ -103,6 +120,10 @@ class RaftNodeBehaviorFollower extends RaftNodeBehavior {
         // (etcd "pre-vote": a term is only incremented when we actually become candidate.)
         preVoteRoundActive = true;
         preVoteGrants.clear();
+        // NOTE: operatorInitiatedRound is deliberately NOT reset here. Operator ownership
+        // sticks across a timer restart (the round retries WITH its ownership intact); a
+        // natural round (timer-started, no FailoverRequest ever received) has the flag
+        // false and is invalidated by a same-term heartbeat as before.
 
         // Our own vote can constitute a majority only in a one-node cluster, where no peer
         // will ever respond. Take the shortcut directly to candidate (mirrors the
@@ -136,6 +157,13 @@ class RaftNodeBehaviorFollower extends RaftNodeBehavior {
      * behind target safely loses (no leadership change, no data loss). Re-entrant with
      * a round already in flight: the trigger restarts it (grants reset, pre-votes
      * re-fanned-out) — an idempotent retry of the same round.
+     *
+     * <p>The triggered round is OPERATOR-OWNED (unlike a natural timer round): it
+     * survives a same-term heartbeat from the live leader, which would invalidate a
+     * natural round (see the kill site in {@link #onAppendEntries}). With a live leader
+     * the natural election timer is perpetually suppressed by exactly those heartbeats,
+     * so the operator round is the only round that can run — squashing it would strand
+     * the handover forever.
      */
     @Override
     public void onFailoverRequest(NodeConnectionOutbound sender, FailoverRequest request) {
@@ -147,6 +175,11 @@ class RaftNodeBehaviorFollower extends RaftNodeBehavior {
         }
         LOGGER.info("{} FailoverRequest from {} — triggering a pre-vote round (operator-initiated failover)",
                 self.getId(), sender.getRemoteNodeId());
+        // Claim OPERATOR OWNERSHIP of the round (below), then start it. Ownership sticks
+        // for the life of this instance (see the field): the round — and any timer
+        // retry of it — must survive a same-term heartbeat from the live leader, which
+        // would invalidate a natural round (see the kill site in onAppendEntries).
+        operatorInitiatedRound = true;
         onElectionTimeout();
         sender.sendFailoverResponse(new FailoverResponse(request, FailoverStatus.INITIATED));
     }
@@ -395,11 +428,25 @@ class RaftNodeBehaviorFollower extends RaftNodeBehavior {
             return;
         }
 
-        // A live leader just spoke: any in-flight pre-vote round is moot. Invalidate it
-        // immediately so late grants cannot resurrect a round and hijack the next
-        // election.
-        preVoteRoundActive = false;
-        preVoteGrants.clear();
+        // A live leader just spoke: any in-flight NATURAL pre-vote round is moot.
+        // Invalidate it immediately so late grants cannot resurrect a round and hijack
+        // the next election.
+        //
+        // EXCEPTION (design/FAILOVER.md, 2026-12-08): an operator-initiated round is a
+        // deliberate handover request, not a speculative timer round. The live leader we
+        // are trying to replace heartbeats every 50 ms forever, so a same-term heartbeat
+        // must NOT squash the operator round — and with the natural election timer
+        // perpetually re-armed by those same heartbeats, the operator round is the only
+        // round that can run. The operator round still dies when a strictly HIGHER term
+        // appears (a real leader already won — the behavior instance is replaced below
+        // either way), or when it reaches its own majority (conversion replaces the
+        // instance too); the flag is cleared on the kill so a stale ownership cannot
+        // outlive the round.
+        if (appendEntries.getTerm() > term || !operatorInitiatedRound) {
+            preVoteRoundActive = false;
+            preVoteGrants.clear();
+            operatorInitiatedRound = false;
+        }
 
         if (appendEntries.getTerm() > term) {
             LOGGER.info("{} Received append entries from {} for term {} will move from term {} as follower", self.getId(), sender.getRemoteNodeId(), appendEntries.getTerm(), term);

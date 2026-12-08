@@ -61,6 +61,12 @@ class OutProcessFailoverTest {
     private static final int PORT_B = 9302;
     private static final int PORT_C = 9303;
 
+    // Live-leader handover matrix — a DISTINCT port range so it never collides with the
+    // kill-first FO-r<round> scenarios (9301–9303) if the two tests share a surefire fork.
+    private static final int LPORT_A = 9401;
+    private static final int LPORT_B = 9402;
+    private static final int LPORT_C = 9403;
+
     /** The no-loss canary: committed before the kill, must survive the handover. */
     private static final String KEY = "fo-key";
     private static final String VALUE = "committed-value";
@@ -87,6 +93,102 @@ class OutProcessFailoverTest {
                 roundExplicit(verifier, r, rounds);
             }
         }
+    }
+
+    /**
+     * LIVE-LEADER handover (the user's failing case, {@code design/FAILOVER.md} §parity): the
+     * leader is STILL ALIVE when {@code FAILOVER} runs — no kill. This is the case the
+     * kill-first matrix above never covers, and the one that times out in the field: the bare
+     * auto form on odd rounds, the {@code --node} explicit form on even rounds. Same hard bars
+     * as the kill-first rounds (the §6 success contract, the confirmed leader at a term above
+     * the incumbent's, the explicit-target bar, the no-loss read-back, at-most-one-leader-per-
+     * term) — but here the incumbent is not killed, so convergence is a <em>handover</em> the
+     * pre-vote round must win against a live, heartbeating leader, not a natural election over
+     * a dead one.
+     *
+     * <p>This is the discriminating test for the live-leader defect: it must FAIL while the
+     * handover times out and PASS once the handover converges to the named/auto target.
+     */
+    @Test
+    @Timeout(value = 600, unit = TimeUnit.SECONDS) // 2× the rounds × (client 10 s budget + bring-up)
+    void operatorInitiatedFailoverWithLiveLeaderConvergesToTarget() {
+        final int rounds = repeatRounds();
+        final OutProcessVerifier verifier = new OutProcessVerifier();
+        for (int r = 1; r <= rounds; r++) {
+            liveRound(verifier, r, rounds, r % 2 == 0); // odd auto, even explicit
+        }
+    }
+
+    /**
+     * One live-leader round: bring the cluster up with a LIVE leader (no kill), commit the
+     * canary, then run {@code FAILOVER} (auto or {@code --node}) and hold the full bar set.
+     */
+    private void liveRound(OutProcessVerifier verifier, int r, int rounds, boolean explicit) {
+        final String tag = "FO-LIVE-r" + r;
+        final List<String> failures = new ArrayList<>();
+        try (ProcessCluster cluster = new ProcessCluster(tag, LPORT_A, LPORT_B, LPORT_C)) {
+            final ProcessCluster.LeaderEvent leader = bringUpLeader(cluster, tag, r, rounds, failures);
+            if (leader != null) {
+                final int target = liveFollowerPort(leader.port());
+                final ProcessCluster.ClientInvocation fo = explicit
+                        ? cluster.runCli(tag + "-failover-node", "failover", "--node", "127.0.0.1:" + target)
+                        : cluster.runCli(tag + "-failover", "failover");
+                checkFailoverOutcome(cluster, tag, r, rounds, fo, leader, explicit ? target : null, failures);
+                failures.addAll(cluster.leaderPerTermViolations());
+            }
+            if (!failures.isEmpty()) {
+                verifier.fail(tag, cluster, null, failures); // writes target/chaos-dump-FO-LIVE-r<n>.txt and throws
+            }
+            LOGGER.info("FO-LIVE r{}/{} green ({})", r, rounds,
+                    explicit ? "explicit --node handover to node-" + liveFollowerPort(leader.port())
+                            : "auto-select handover");
+        }
+    }
+
+    /**
+     * The shared live-bring-up: bring the cluster up, await the initial leader, commit the
+     * canary — but do NOT kill the leader. Returns the live leader's event (the handover's
+     * baseline), or {@code null} when the round is unevaluable.
+     */
+    private static ProcessCluster.LeaderEvent bringUpLeader(ProcessCluster cluster, String tag,
+                                                            int r, int rounds, List<String> failures) {
+        try {
+            cluster.startAll();
+            cluster.awaitReady(READY_DEADLINE_S);
+        } catch (AssertionError e) {
+            failures.add(tag + ": the cluster never became ready (no write resolves) — " + firstLine(e.getMessage()));
+            return null;
+        }
+        final ProcessCluster.LeaderEvent leader;
+        try {
+            leader = cluster.awaitLeader(INITIAL_LEADER_DEADLINE_S);
+        } catch (AssertionError e) {
+            failures.add(tag + ": no initial leader within " + INITIAL_LEADER_DEADLINE_S + " s — " + firstLine(e.getMessage()));
+            return null;
+        }
+        LOGGER.info("FO-LIVE r{}/{}: live leader node-{} at term {} — committing the canary, then failover with the leader ALIVE",
+                r, rounds, leader.port(), leader.term());
+        try {
+            cluster.put(tag + "-canary", KEY, VALUE);
+        } catch (AssertionError e) {
+            failures.add(tag + ": the canary write " + KEY + " did not resolve quorum-committed before the failover — "
+                    + firstLine(e.getMessage()));
+            return null;
+        }
+        return leader;
+    }
+
+    /**
+     * The explicit round's target: the first cluster-order port that is NOT the live leader —
+     * a live FOLLOWER the operator names (mirrors the kill-first round's survivor pick).
+     */
+    private static int liveFollowerPort(int leaderPort) {
+        for (final int p : new int[]{LPORT_A, LPORT_B, LPORT_C}) {
+            if (p != leaderPort) {
+                return p;
+            }
+        }
+        throw new AssertionError("no follower port to name (leaderPort=" + leaderPort + ")");
     }
 
     /**
