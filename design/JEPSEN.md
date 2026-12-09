@@ -98,14 +98,18 @@ Maven module (added to the root `pom.xml` `<modules>`; independent groupId
   - `open!` never throws; `setup!` does a Raft-committed `FLUSHALL` (retry to the
     same 30s deadline) so every key starts at `nil` — the Register model's assumed
     initial state.
-- **Generator shape** (register template, pinned from `linearizable_register.clj`):
-  `:generator (gen/clients (gen/reserve 1 r (gen/mix [w])) (gen/nemesis (gen/mix [{:f :start} {:f :stop}])))`
-  wrapped by `independent/concurrent-generator` with **group-size 2** — exactly
-  1 read + 1 write per key (the `reserve 2 r` form would make *both* threads
-  readers). `independent/concurrent-generator` asserts
-  `= thread-count (* group-size group-count)`, so `:concurrency` must be 10
-  (5 keys × 2) — the default (`:concurrency` = node count = 5) fails the assert.
-  Keys = `rand/long` from `(range)`.
+- **Generator shape.** Per-key generator `fgen` emits **10 random read/write
+  ops** per key (each op a mix of a write with a `rand/long 1000` value, or a
+  read). `independent/concurrent-generator <group-size> <keys> fgen` runs one
+  group of `<group-size>` threads per key and wraps every `:invoke` value as a
+  `[k v]` `MapEntry` tuple via `tuple-gen` — the exact form the checker's
+  `independent/checker` later unwraps to the raw `v` the Register model expects.
+  The 5-key suites use **group-size 2** over the **fixed key set** `[1 2 3 4 5]`
+  (the `register` baseline uses group-size 1 over `[1]`); the nemesis suites wrap
+  the data generator in `gen/any (… (gen/nemesis <nemesis-gen>))` so kill/partition
+  ops interleave with the data ops. `concurrent-generator` asserts
+  `= thread-count (* group-size group-count)`, so `:concurrency` must be a multiple
+  of the group size — 10 = 5 keys × 2 for the 5-key suites, 1 for the baseline.
 - **Checker:** `(independent/checker (nemesis-free (checker/linearizable {:algorithm :wgl :model (model/register)})))`.
   `independent/checker` splits the history into one subhistory per key and
   unwraps each op's `[k v]` tuple to the raw `v` the Register model expects.

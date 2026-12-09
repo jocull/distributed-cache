@@ -10,9 +10,11 @@
     mixed              – 5 keys, conc 10, interleaved kills + partitions
 
   Bar (checker):
-    WGL linearizability over the Register model (writes must be linearizable;
-    read values are NOT model-checked because the model never sees them —
-    the real bar is liveness: no :fail ops in the history)."
+    WGL linearizability over the Register model. Both writes AND the return
+    values of reads are validated: WGL rejects a read whose value no linearization
+    could produce (verified: a stale-after-write or never-written value is flagged
+    :valid? false). Liveness is enforced by the driver contract, not the checker:
+    ops retry to :ok and no :fail data op may ever reach the history)."
 
 (:require [jepsen.checker           :as checker]
           [jepsen.control.sshj     :as sshj]
