@@ -2,3 +2,6 @@
 *.iml
 target/
 out/
+
+# Jepsen harness artifacts (results, timelines, logs)
+jepsen/jepsen-data/
