@@ -6,7 +6,7 @@
          -m raftcache.runner <suite-name>
 
   Suite names: register | register-multi | kill-leader |
-               partition-halves | partition-random | mixed | all
+               partition-halves | partition-random | mixed | soak | all
 
   Exit code: 0 if the suite(s) validated (:valid? true), 1 otherwise,
   2 on a usage error.
@@ -46,7 +46,7 @@
   (let [name (or (first args)
                  (do (println "Usage: raftcache.runner <suite-name>")
                      (println "Available: register | register-multi | kill-leader |"
-                              "partition-halves | partition-random | mixed | all")
+                              "partition-halves | partition-random | mixed | soak | all")
                      (flush)
                      (System/exit 2)))
         name (if (= name "all") :all (keyword name))]

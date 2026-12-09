@@ -52,8 +52,10 @@ Maven module (added to the root `pom.xml` `<modules>`; independent groupId
   - `raftcache.nemesis` — custom `Nemesis`: `kill`/`start` (host `docker kill`/
     `docker start`) + `partition!`/`heal-partition` (`nsenter --net` + `iptables`
     inside each container's netns, §4).
-  - `raftcache.tests` — the six suite definitions (§5) + the `nemesis-free`
-    checker adapter (§3) + the per-suite nemesis branches.
+  - `raftcache.perf` — the informational perf checker (§3): always
+    `:valid? true`, exception-safe, never touches the bar.
+  - `raftcache.tests` — the seven suite definitions (§5) + the `nemesis-free`
+    checker adapter + the composed `checker` (§3) + the per-suite nemesis branches.
   - `raftcache.runner` — `clojure.main` entrypoint: runs one suite or `all`, prints
     results, and explicitly `System/exit`s (jepsen's independent checker fans out
     onto a non-daemon Clojure agent pool).
@@ -110,7 +112,19 @@ Maven module (added to the root `pom.xml` `<modules>`; independent groupId
   ops interleave with the data ops. `concurrent-generator` asserts
   `= thread-count (* group-size group-count)`, so `:concurrency` must be a multiple
   of the group size — 10 = 5 keys × 2 for the 5-key suites, 1 for the baseline.
-- **Checker:** `(independent/checker (nemesis-free (checker/linearizable {:algorithm :wgl :model (model/register)})))`.
+- **Checker — composed (bar + informational).** Jepsen 0.3.16 has a single
+  `:checker` slot, and any sub-checker that throws surfaces as `:valid? :unknown`
+  (a RED), so the bar and the measurements are composed explicitly
+  (`jepsen.checker/compose`) in `raftcache.tests`:
+
+  ```clojure
+  (checker/compose
+    {:linearizability (independent/checker
+                        (nemesis-free
+                          (checker/linearizable {:algorithm :wgl :model (model/register)})))
+     :perf            (perf/info-perf)})
+  ```
+
   `independent/checker` splits the history into one subhistory per key and
   unwraps each op's `[k v]` tuple to the raw `v` the Register model expects.
   Nemesis ops (non-tuple `:value`) would land in *every* subhistory, and
@@ -120,6 +134,15 @@ Maven module (added to the root `pom.xml` `<modules>`; independent groupId
   therefore strips `:process :nemesis` ops before delegating to WGL: they carry
   no read/write data semantics, so every data op is still validated and the bar
   is not weakened.
+
+  `perf/info-perf` is **informational only and cannot touch the bar**: it
+  computes an `InfoPerf` record (duration, throughput, ok/info/fail completion
+  mix per op, latency quantiles over the `:ok` ops, 10-way time windows) from
+  `jepsen.util/history->latencies`, and returns `{:valid? true, :perf …}`
+  unconditionally — every step is wrapped so it never throws (a throw would
+  poison the compose into `:unknown`). Jepsen's own `checker/perf` was
+  deliberately rejected: it shells out to `gnuplot`, and a missing binary
+  throws ⇒ `:unknown` ⇒ the gate broken.
 
 ## 4. Nemeses and network partitioning
 
@@ -162,9 +185,12 @@ Maven module (added to the root `pom.xml` `<modules>`; independent groupId
 | `partition-halves` | 2 v 3 partition (`[:node1 :node2]`) then heal, repeated twice — the stale-read gauntlet |
 | `partition-random` | one random node isolated (1 v 4) then heal, repeated — minority side fails reads (NOT_LEADER/no-quorum), never serves stale |
 | `mixed` | kills + partitions interleaved, 5 keys |
+| `soak` | long-duration soak: 5 keys × 20 ops (100 data ops, concurrency 10), 8 kill/start cycles + 2 partition/heal cycles (~82 s of fault injection) — consistency over a long fault tail; primary sustained throughput/latency sample |
 
-Throughput/latency are *out of scope* for the consistency gate (Jepsen measures them
-in passing; the bar is linearizability).
+Throughput/latency are **informational only, no SLA**: every suite records them
+via the `perf/info-perf` sub-checker (always `:valid? true`, cannot flip the
+verdict — §3) and they are reported in `jepsen/REPORT.md`. The bar remains
+linearizability.
 
 ## 6. Reads-via-Raft (the one server+client hardening)
 
@@ -228,4 +254,7 @@ acked after apply, then the leader resolves the value at the entry's log positio
 partition nemeses genuinely applied (verified in the journal: `:invoke`→`:info`
 nemesis pairs, zero `:fail` and zero `:info` data ops), on the 5-node cluster;
 product mutations that reintroduce a stale read are caught; harness green on a clean
-re-run. **Status: all six suites green (commit `cdac799`).**
+re-run. Informational throughput/latency are recorded per suite and reported in
+`jepsen/REPORT.md` (no SLA — the perf sub-checker cannot affect the verdict).
+**Status: all seven suites green, incl. the long-duration `soak`; verdict and
+stats in `jepsen/REPORT.md`.**

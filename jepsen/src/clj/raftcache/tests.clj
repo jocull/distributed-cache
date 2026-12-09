@@ -1,5 +1,5 @@
 (ns raftcache.tests
-  "Six Jepsen test suites for RaftCache (design/JEPSEN.md §5).
+  "Seven Jepsen test suites for RaftCache (design/JEPSEN.md §5).
 
   Suites (in recommended run order):
     register           – 1 key, conc 1, no nemesis (baseline linearizability)
@@ -8,13 +8,21 @@
     partition-halves   – 5 keys, conc 10, 2 v 3 partition then heal, repeat
     partition-random   – 5 keys, conc 10, single-node isolation then heal, repeat
     mixed              – 5 keys, conc 10, interleaved kills + partitions
+    soak               – 5 keys, conc 10, 20 ops/key, long interleaved
+                         kills + partitions (long-duration soak; also the
+                         primary source of sustained throughput/latency data)
 
   Bar (checker):
     WGL linearizability over the Register model. Both writes AND the return
     values of reads are validated: WGL rejects a read whose value no linearization
     could produce (verified: a stale-after-write or never-written value is flagged
     :valid? false). Liveness is enforced by the driver contract, not the checker:
-    ops retry to :ok and no :fail data op may ever reach the history)."
+    ops retry to :ok and no :fail data op may ever reach the history.
+
+  Informational (NOT a bar):
+    `raftcache.perf` composes alongside the consistency checker and records
+    throughput (ops/sec) and latency quantiles per op type in :results.perf.
+    It always returns :valid? true, so it can never flip the gate."
 
 (:require [jepsen.checker           :as checker]
           [jepsen.control.sshj     :as sshj]
@@ -27,7 +35,8 @@
           [knossos.model           :as model]
           [raftcache.client        :as client]
           [raftcache.db            :as db]
-          [raftcache.nemesis       :as nemy]))
+          [raftcache.nemesis       :as nemy]
+          [raftcache.perf          :as perf]))
 
 ;; ── Shared constants ──────────────────────────────────────────────────────────
 
@@ -58,7 +67,7 @@
     (check [this test history opts]
       (checker/check inner test (strip-nemesis history) opts))))
 
-(defn- checker []
+(defn- consistency-checker []
   "Wrap the single-register linearizable checker in `independent/checker`.
    That splits the history into one subhistory per key and unwraps each op's
    `[k v]` tuple to the raw `v` — the form the Register model expects. Nemesis
@@ -70,6 +79,17 @@
       (checker/linearizable
         {:algorithm :wgl
          :model     (model/register)}))))
+
+(defn- checker []
+  "Compose the consistency bar with the informational perf stats.
+
+   `checker/compose` runs each sub-checker (its own `check-safe`) and reports
+   `:valid?` only if ALL are valid. `perf/info-perf` is always valid by
+   construction, so the gate is exactly the WGL verdict; the perf numbers are
+   recorded under `:results.perf` for the report (no SLA, informational)."
+  (checker/compose
+    {:linearizability (consistency-checker)
+     :perf            (perf/info-perf)}))
 
 ;; ── Per-key generators (emit RAW values, not tuples) ────────────────────────
 
@@ -192,10 +212,56 @@
                (gen/nemesis (nemesis-mixed)))
              nemy/base))
 
+(defn- fgen-soak [_]
+  "Soak per-key generator: 20 random read/write ops (double the standard fgen)
+   so the run sustains enough data ops over a longer window for the perf
+   stats to be meaningful."
+  (vec (for [_ (range 20)]
+         (gen/limit 1
+                    (gen/mix [(fn [] {:type :invoke :f :write :value (rand/long 1000)})
+                              (fn [] {:type :invoke :f :read})])))))
+
+(defn- nemesis-soak []
+  "Long, repeating nemesis branch: 8 kill/start cycles (two different victims)
+   interleaved with two partition/heal cycles, spaced with 3-6s sleeps —
+   ~82s of fault injection so the run stays active for several minutes while
+   the 100 data ops (5 keys × 20) retry through the fault windows."
+  (let [n (rand/long 5)
+        m (rand/long 5)]
+    (concat
+     (for [i (range 4)]
+       [(assoc {:f :kill :value (nth nodes n)} :type :invoke)
+        (gen/sleep 4)
+        (assoc {:f :start :value (nth nodes n)} :type :invoke)
+        (gen/sleep 4)])
+     [(assoc {:f :partition :value [:node1 :node2]} :type :invoke)
+      (gen/sleep 6)
+      (assoc {:f :heal-partition} :type :invoke)
+      (gen/sleep 3)]
+     (for [i (range 4)]
+       [(assoc {:f :kill :value (nth nodes m)} :type :invoke)
+        (gen/sleep 4)
+        (assoc {:f :start :value (nth nodes m)} :type :invoke)
+        (gen/sleep 4)])
+     [(assoc {:f :partition :value [(nth nodes n)]} :type :invoke)
+      (gen/sleep 6)
+      (assoc {:f :heal-partition} :type :invoke)
+      (gen/sleep 3)])))
+
+(def soak
+  "5 keys, conc 10, 20 ops/key, long interleaved kills + partitions.
+   Long-duration soak; perf stats are its primary product (no SLA)."
+  (base-test "soak" 10
+             (gen/any
+               (independent/concurrent-generator 2 [1 2 3 4 5] fgen-soak)
+               (gen/nemesis (nemesis-soak)))
+             nemy/base))
+
 (def all
   {:register           register
    :register-multi     register-multi
    :kill-leader        kill-leader
    :partition-halves   partition-halves
    :partition-random   partition-random
-   :mixed              mixed})
+   :mixed              mixed
+   :soak               soak})
