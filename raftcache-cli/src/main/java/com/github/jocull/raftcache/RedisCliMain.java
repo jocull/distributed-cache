@@ -30,6 +30,7 @@ import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
+import java.util.concurrent.atomic.AtomicBoolean;
 
 /**
  * The redis-cli-shaped CLI of REDIS-CLI: the command names and response grammar people
@@ -65,6 +66,9 @@ import java.util.concurrent.TimeoutException;
  *       {@code --servers}/{@code --timeout}, unknown command, wrong arity, an unparseable
  *       {@code EXPIRE} seconds, a bench flag the shared parser rejects.</li>
  *   <li><b>3</b> — key absent ({@code GET} miss; {@code (nil)} on stdout).</li>
+ *   <li><b>130</b> — the command was interrupted by the operator (Ctrl+C / SIGINT).
+ *       A {@code BENCH} still reports its partial run; the session is left clean —
+ *       no stray processes, no cluster damage.</li>
  * </ul>
  *
  * <p>In the interactive REPL the same commands run on redis-style lines on stdout and the
@@ -90,6 +94,8 @@ public final class RedisCliMain {
     public static final int EXIT_VERB_FAILED = 1;
     public static final int EXIT_CONFIG_ERROR = 2;
     public static final int EXIT_KEY_ABSENT = 3;
+    /** 128 + SIGINT(2): the operator interrupted the command (Ctrl+C / SIGINT). */
+    public static final int EXIT_INTERRUPTED = 130;
 
     private static final String USAGE =
             "usage: RedisCliMain --servers <host:port[,host:port...]> [--timeout <iso8601>] [COMMAND [args]]\n"
@@ -120,6 +126,52 @@ public final class RedisCliMain {
     }
 
     // -----------------------------------------------------------------------
+    // Operator interrupt (Ctrl+C / SIGINT) — clean exit, no strays, no cluster damage
+    // -----------------------------------------------------------------------
+
+    /**
+     * Set by the SIGINT hook (both modes) and by the terminal Ctrl+C watcher (REPL, raw
+     * mode — there a Ctrl+C press is the byte 0x03, not a signal). Consumed exactly once
+     * per interrupted command, by the mode's command loop (one-shot: after the command;
+     * REPL: after each command — the session then continues clean).
+     */
+    private static final AtomicBoolean INTERRUPT_REQUESTED = new AtomicBoolean(false);
+
+    /**
+     * The SIGINT hook — the reliable Ctrl+C path. On this host the JVM does not stop on
+     * SIGINT by default, and in the REPL the running command owns the main thread while
+     * nobody reads stdin, so without an explicit hook (one-shot) or the terminal reader's
+     * 0x03 watcher (REPL raw mode) an interrupt would never reach the process. The hook
+     * only records the interrupt and wakes the command thread (the main thread, in both
+     * modes); unwinding the in-flight work is the command path's job (its clients get
+     * closed, which fails every in-flight request with a typed error).
+     *
+     * <p>Installed in {@link #main} ONLY — once per process (a second registration would
+     * throw), and the public test entries {@code run}/{@code repl} must not install it
+     * either. A registration fault is a WARN with the pre-hook behavior as the fallback.
+     */
+    private static void installInterruptHook() {
+        final Thread commandThread = Thread.currentThread();
+        try {
+            sun.misc.Signal.handle(new sun.misc.Signal("INT"), signal -> requestInterrupt(commandThread));
+        } catch (IllegalArgumentException | IllegalStateException e) {
+            LOGGER.warn("SIGINT hook unavailable ({}); Ctrl+C may not interrupt a running command",
+                    e.toString());
+        }
+    }
+
+    /**
+     * Records an operator interrupt and wakes the command thread. Shared by the SIGINT
+     * hook and the terminal Ctrl+C watcher; idempotent (a re-press is harmless).
+     *
+     * @param commandThread the thread running the command — the main thread in both modes
+     */
+    private static void requestInterrupt(Thread commandThread) {
+        INTERRUPT_REQUESTED.set(true);
+        commandThread.interrupt();
+    }
+
+    // -----------------------------------------------------------------------
     // Entry points
     // -----------------------------------------------------------------------
 
@@ -128,6 +180,7 @@ public final class RedisCliMain {
      * start the interactive REPL (which always exits {@link #EXIT_OK}).
      */
     public static void main(String[] args) {
+        installInterruptHook(); // first, before parsing: an interrupt during startup must be honored too
         final Invocation invocation;
         try {
             invocation = parseInvocation(args);
@@ -346,6 +399,17 @@ public final class RedisCliMain {
         } finally {
             session.close();
         }
+        if (INTERRUPT_REQUESTED.getAndSet(false)) {
+            // Operator interrupt: the outcome (if the command got far enough to produce
+            // one) carries the detail — a BENCH's partial report rides its ERROR message;
+            // otherwise the verb name says it. Exit 130 (128 + SIGINT), not 1: the
+            // operator asked, the cluster is untouched, the run did not fail on its own.
+            final String detail = outcome.message() != null
+                    ? outcome.message()
+                    : tokens.get(0).toUpperCase(Locale.ROOT) + " interrupted (Ctrl+C)";
+            System.err.println("RedisCliMain: " + detail);
+            return EXIT_INTERRUPTED;
+        }
         if (outcome.kind() == Kind.OK) {
             outcome.lines().forEach(line -> System.out.println(line));
             return EXIT_OK;
@@ -417,10 +481,43 @@ public final class RedisCliMain {
                 if (command.equals("QUIT") || command.equals("EXIT")) {
                     break; // REPL-only verbs (design §2)
                 }
+                // Raw-mode stdin: while the command runs, the Ctrl+C watcher (a daemon
+                // thread in the terminal reader) turns a 0x03 press into the same
+                // requestInterrupt the SIGINT hook does. Cooked-mode readers get the
+                // signal path alone.
+                final Thread commandThread = Thread.currentThread(); // captured NOW: the callback runs on the watcher
+                final TerminalLineReader terminal = reader instanceof TerminalLineReader t ? t : null;
+                final Runnable interrupt = terminal == null ? null : () -> requestInterrupt(commandThread);
                 final Outcome outcome;
                 try {
-                    outcome = execute(session, tokens);
+                    if (terminal != null) {
+                        terminal.beginCommandWatch(interrupt);
+                    }
+                    try {
+                        outcome = execute(session, tokens);
+                    } finally {
+                        if (terminal != null) {
+                            terminal.endCommandWatch();
+                        }
+                    }
+                    if (INTERRUPT_REQUESTED.getAndSet(false)) {
+                        // The interrupt landed while this command ran: the command itself
+                        // finished (BENCH: with its partial report — that rides the ERROR
+                        // message), so report the operator's intent and clear the command
+                        // thread's flag — the session continues, and the NEXT command must
+                        // start clean.
+                        Thread.interrupted();
+                        out.println("(error) " + (outcome.message() != null
+                                ? outcome.message()
+                                : command + " interrupted (Ctrl+C)"));
+                        continue; // a fault is data in a session — keep going
+                    }
                 } catch (RuntimeException e) {
+                    if (INTERRUPT_REQUESTED.getAndSet(false)) {
+                        Thread.interrupted(); // the flag belongs to the command that just ended
+                        out.println("(error) " + command + " interrupted (Ctrl+C)");
+                        continue; // a fault is data in a session — keep going
+                    }
                     out.println("(error) " + e.getClass().getSimpleName() + ": " + e.getMessage());
                     continue; // a fault is data in a session — keep going
                 }
@@ -892,6 +989,12 @@ public final class RedisCliMain {
         try {
             final WorkloadDriver driver = new WorkloadDriver(session.bootstrap(), options, WorkloadDriver.Listener.NOOP);
             final WorkloadDriver.RunReport report = driver.run();
+            if (INTERRUPT_REQUESTED.get()) {
+                // An operator interrupt mid-run: the driver returned its PARTIAL report
+                // (its interrupt contract — it never throws for an interrupt); the caller
+                // maps the flag (one-shot: exit 130; REPL: an (error) line, session goes on).
+                return Outcome.error("BENCH interrupted (Ctrl+C) — partial run: " + report);
+            }
             return Outcome.ok(List.of("BenchReport " + report));
         } catch (RuntimeException e) {
             // The driver reports workload outcomes as counts; a fault escaping it is a

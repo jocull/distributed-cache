@@ -414,6 +414,14 @@ public final class WorkloadDriver {
      * the report. Blocks for {@code duration} plus the probe and thread bring-up/drain.
      * All T clients are closed before returning, even if a writer thread faults. Does
      * not throw for workload outcomes — those surface as counts and listener calls.
+     *
+     * <p>Interrupt contract (Ctrl+C): an operator interrupt <em>never</em> throws — it
+     * unblocks every in-flight writer (their clients are closed, which fails each
+     * in-flight request with a typed error; an interrupt alone cannot unblock a
+     * {@code join()}), reaps the threads with a bounded join, and returns the PARTIAL
+     * report. The caller maps its own interrupt flag to the CLI's exit code / error
+     * line. A writer-client <em>construction</em> fault (before any thread starts) does
+     * throw, after closing the clients already built — a startup fault, not an outcome.
      */
     public RunReport run() {
         preflightKeyspaceCheck(); // before startNs: probe time is not part of the run's clock
@@ -429,13 +437,30 @@ public final class WorkloadDriver {
         final int T = options.threads();
         final WriterResult[] slots = new WriterResult[T];
         final List<Thread> writers = new ArrayList<>(T);
+        final List<RemoteCacheClient> writerClients = new ArrayList<>(T);
         final CyclicBarrier go = new CyclicBarrier(T + 1);
         for (int id = 0; id < T; id++) {
             slots[id] = new WriterResult();
+        }
+        // One client per thread (§4): shared-instance thread safety is unaudited. Built
+        // here, before any thread starts, so the interrupt-unwind ({@link #haltThreads})
+        // can close them — close() is what unblocks a writer stuck in a request join.
+        for (int id = 0; id < T; id++) {
+            try {
+                writerClients.add(new RemoteCacheClient(bootstrap, options.requestTimeout()));
+            } catch (RuntimeException constructionFault) {
+                for (RemoteCacheClient built : writerClients) {
+                    built.close();
+                }
+                throw constructionFault;
+            }
+        }
+        for (int id = 0; id < T; id++) {
             final int threadId = id;
             final WriterResult slot = slots[id];
             writers.add(new Thread(
-                    () -> writerLoop(threadId, slot, startNs, endNs, rampEndNs, burstStartNs, go),
+                    () -> writerLoop(threadId, slot, startNs, endNs, rampEndNs, burstStartNs, go,
+                            writerClients.get(threadId)),
                     "workload-writer-" + id));
         }
         writers.forEach(Thread::start);
@@ -455,6 +480,7 @@ public final class WorkloadDriver {
             go.await(); // release the writers together (the T+1th barrier party is this thread)
         } catch (InterruptedException interrupted) {
             Thread.currentThread().interrupt();
+            haltThreads(writers, writerClients); // operator interrupt: unblock the writers, bounded reap
         } catch (BrokenBarrierException impossible) {
             throw new AssertionError(impossible);
         }
@@ -464,6 +490,7 @@ public final class WorkloadDriver {
             }
         } catch (InterruptedException interrupted) {
             Thread.currentThread().interrupt();
+            haltThreads(writers, writerClients); // operator interrupt: unblock the writers, bounded reap
         }
         progressRunning.set(false);
         try {
@@ -498,6 +525,55 @@ public final class WorkloadDriver {
     }
 
     /**
+     * Interrupt-unwind (Ctrl+C contract): stop the running worker threads and their
+     * clients promptly. The order is deliberate —
+     * <ol>
+     *   <li>interrupt the threads, so any loop condition, pacing sleep, or barrier
+     *       release exits them;</li>
+     *   <li>close the clients — this is the unblock lever for a thread wedged inside
+     *       a request's {@code join()}: {@code close()} completes every pending
+     *       waiter with a typed {@code IllegalStateException}, and an interrupt
+     *       alone cannot unblock a {@code join()};</li>
+     *   <li>reap with a bounded join, so a straggler cannot hang the caller — the
+     *       caller then reports the partial run and moves on.</li>
+     * </ol>
+     * The caller's interrupt flag is cleared for the duration (it arrives set, the
+     * joins would otherwise each re-raise it and be misread as fresh interrupts) and
+     * restored afterwards, so the caller still sees its own flag.
+     */
+    private static void haltThreads(List<Thread> threads, List<RemoteCacheClient> clients) {
+        final boolean wasInterrupted = Thread.interrupted(); // clear; restore below
+        try {
+            for (Thread t : threads) {
+                t.interrupt();
+            }
+            for (RemoteCacheClient client : clients) {
+                try {
+                    client.close(); // idempotent — the workers close their own in finally too
+                } catch (RuntimeException closeFault) {
+                    log.warn("WorkloadDriver: interrupt-unwind: close failed: {}", closeFault);
+                }
+            }
+            for (Thread t : threads) {
+                try {
+                    t.join(2000);
+                } catch (InterruptedException interrupted) {
+                    Thread.currentThread().interrupt();
+                    return; // re-interrupted while reaping — stop, the flag is already set
+                }
+                if (t.isAlive()) {
+                    log.warn("WorkloadDriver: interrupt-unwind: thread {} still running after 2 s "
+                            + "— it will be reaped by its own loop exit", t.getName());
+                }
+            }
+        } finally {
+            if (wasInterrupted) {
+                Thread.currentThread().interrupt();
+            }
+        }
+    }
+
+    /**
      * Pre-flight keyspace probe (stale-data detection): before any work is generated, count
      * how many keys of this run's fixed keyspace already hold a value. The "no impossible
      * value" check ({@link #checkValue}) assumes a <em>fresh</em> keyspace — every value it
@@ -518,11 +594,14 @@ public final class WorkloadDriver {
         final AtomicLong probeFaults = new AtomicLong();
         final AtomicLong cursor = new AtomicLong();
         final List<Thread> pool = new ArrayList<>(probers);
+        final List<RemoteCacheClient> probeClients = new ArrayList<>(probers);
         for (int id = 0; id < probers; id++) {
             final RemoteCacheClient client = new RemoteCacheClient(bootstrap, options.requestTimeout());
+            probeClients.add(client); // tracked so an operator interrupt can close them (unblock lever)
             final Thread prober = new Thread(() -> {
                 try {
-                    for (long i = cursor.getAndIncrement(); i < K; i = cursor.getAndIncrement()) {
+                    for (long i = cursor.getAndIncrement(); i < K && !Thread.currentThread().isInterrupted();
+                         i = cursor.getAndIncrement()) {
                         try {
                             final KeyDataOutput view = client.get(keyOf((int) i)).join().orElse(null);
                             if (view != null && view.getData() != null && view.getData().get(VALUE_FIELD) != null) {
@@ -544,7 +623,8 @@ public final class WorkloadDriver {
                 prober.join();
             } catch (InterruptedException interrupted) {
                 Thread.currentThread().interrupt();
-                return;
+                haltThreads(pool, probeClients); // operator interrupt: unblock the probers, bounded reap
+                return; // skip the verdict line — the run is being interrupted anyway
             }
         }
         final long n = present.get();
@@ -597,9 +677,11 @@ public final class WorkloadDriver {
     // ---------------------------------------------------------------------------
 
     private void writerLoop(int id, WriterResult slot, long startNs, long endNs,
-                            long rampEndNs, long burstStartNs, CyclicBarrier go) {
-        // One client per thread (§4): shared-instance thread safety is unaudited.
-        final RemoteCacheClient client = new RemoteCacheClient(bootstrap, options.requestTimeout());
+                            long rampEndNs, long burstStartNs, CyclicBarrier go, RemoteCacheClient client) {
+        // The client is owned by the caller: run() builds it before this thread starts so
+        // the interrupt-unwind can close it — close() is what unblocks a writer wedged in
+        // a request join. The close() below stays (idempotent) so a thread exit still
+        // releases its own client on the normal path.
         try {
             try {
                 go.await();

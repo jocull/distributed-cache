@@ -6,6 +6,8 @@ import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 
 /**
  * The REPL's line reader for a real terminal (design §3, REPL quality of life): puts
@@ -26,6 +28,15 @@ import java.util.List;
  * {@code stty}, stdin not a TTY, …) {@link #open} throws and the caller falls back to
  * the line-buffered reader — so this reader only ever runs where it is guaranteed to
  * work.
+ *
+ * <p>While a command is <em>running</em> the REPL thread is blocked in the command and
+ * nobody reads stdin — and in raw mode a Ctrl+C press is the byte 0x03, not a SIGINT —
+ * so a long-running command (a {@code BENCH} of several minutes) would be uninterruptible.
+ * The REPL therefore brackets each command with {@link #beginCommandWatch(Runnable)} /
+ * {@link #endCommandWatch()}: a daemon thread drains stdin and fires the callback on the
+ * first 0x03 (the callback records the interrupt and wakes the command thread); every
+ * other byte is discarded — the command owns the session while it runs, the same contract
+ * as {@code redis-cli} during a long command.
  */
 final class TerminalLineReader implements LineReader {
 
@@ -33,7 +44,13 @@ final class TerminalLineReader implements LineReader {
     private final String savedStty;
     private volatile boolean closed;
 
-    private TerminalLineReader(LineEditor editor, String savedStty) {
+    // The Ctrl+C command watcher (class javadoc): active only while a command runs.
+    private final AtomicBoolean commandWatchActive = new AtomicBoolean(false);
+    private volatile Thread commandWatcher;
+    private volatile Runnable commandInterrupt;
+
+    // Package-private: the watcher unit test builds one without a terminal (open() requires a TTY).
+    TerminalLineReader(LineEditor editor, String savedStty) {
         this.editor = editor;
         this.savedStty = savedStty;
     }
@@ -104,8 +121,75 @@ final class TerminalLineReader implements LineReader {
         }
     }
 
+    /**
+     * Starts watching stdin for a Ctrl+C (byte 0x03) for the duration of one command:
+     * the callback fires on the first 0x03 (idempotent by design — re-presses are
+     * harmless), every other byte is discarded. Calling this while a previous watch is
+     * still draining stops the previous watch first, so overlapping calls are safe.
+     */
+    void beginCommandWatch(Runnable onCtrlC) {
+        endCommandWatch();
+        this.commandInterrupt = onCtrlC;
+        commandWatchActive.set(true);
+        final Thread watcher = new Thread(this::commandWatchLoop, "raftcache-cli-ctrlc");
+        watcher.setDaemon(true);
+        commandWatcher = watcher;
+        watcher.start();
+    }
+
+    /**
+     * Stops the watcher (if any) and gives it a bounded time to finish its drain.
+     * Idempotent; also stops a watch left running on {@link #close()}.
+     */
+    void endCommandWatch() {
+        commandWatchActive.set(false);
+        commandInterrupt = null;
+        final Thread watcher = commandWatcher;
+        commandWatcher = null;
+        if (watcher != null) {
+            try {
+                // Bounded: the active flag already ends its loop, the join is the safety net.
+                watcher.join(250);
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+            }
+        }
+    }
+
+    private void commandWatchLoop() {
+        try {
+            while (commandWatchActive.get()) {
+                while (commandWatchActive.get() && System.in.available() > 0) {
+                    final int b = System.in.read();
+                    if (b == 0x03) {
+                        final Runnable callback = commandInterrupt;
+                        // The active check is the guard: a Ctrl+C read just after the
+                        // command finished (endCommandWatch already cleared the callback)
+                        // must not stray-interrupt the next command.
+                        if (callback != null && commandWatchActive.get()) {
+                            try {
+                                callback.run();
+                            } catch (RuntimeException callbackFault) {
+                                // The callback is ours (record the interrupt + wake the
+                                // command thread); a fault here ends the watch, nothing more.
+                            }
+                        }
+                    }
+                    // anything else: input typed while the command owned the session — dropped
+                }
+                TimeUnit.MILLISECONDS.sleep(20);
+            }
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+        } catch (IOException ioFault) {
+            // stdin became unreadable (EOF, device gone) — the editor itself is broken
+            // by then; end the watch silently, the REPL loop sees the same condition.
+        }
+    }
+
     @Override
     public void close() {
+        endCommandWatch();
         restore();
     }
 

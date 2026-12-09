@@ -559,6 +559,80 @@ class RedisCliMainTest {
         assertTrue(bench.stdout.contains("rawViolations=0"), "expected zero raw violations; was: " + bench.stdout);
     }
 
+    @Test
+    void benchCtrlCMidRunExits130WithPartialReportAndTheClusterStaysQuorate() throws Exception {
+        // Ctrl+C mid-BENCH (one-shot): the signal hook records the interrupt and wakes the
+        // command thread; the driver unwinds (writers unblocked, bounded reap) and returns
+        // its PARTIAL report; runBench maps the flag to the ERROR detail and runOneShot
+        // exits 130 (128 + SIGINT) with the detail on stderr — never a data line on stdout,
+        // and the cluster left quorate and answering.
+        final List<String> command = new ArrayList<>(List.of(
+                javaExe(), "-cp", buildClasspath(),
+                "com.github.jocull.raftcache.RedisCliMain",
+                "--servers", servers,
+                "BENCH", "--duration", "60", "--rate", "20", "--mix", "6:2:1:1", "--seed", "42"));
+        final Process process = new ProcessBuilder(command).redirectErrorStream(false).start();
+        final StreamBox stdout = new StreamBox(process.getInputStream());
+        final StreamBox stderr = new StreamBox(process.getErrorStream());
+
+        // Let the run settle into its phase (preflight probe + ramp start are well under
+        // this on loopback); 60 s of duration means it CANNOT finish before the interrupt.
+        Thread.sleep(4000L);
+
+        // A child that has exited but not yet been reaped by us is a ZOMBIE: isAlive()
+        // still reads true and /proc/<pid> still exists, yet a signal to it fails with
+        // ESRCH. The /proc/<pid>/stat state letter is the unambiguous discriminator:
+        // Z = zombie (already dead), R/S/D = alive. Check it before delivering.
+        final long pid = process.pid();
+        final String state = procState(pid);
+        if ("Z".equals(state) || "(gone)".equals(state)) {
+            fail("the BENCH JVM exited before the interrupt (4 s in); procState=" + state
+                    + "; stderr: " + stderr.text());
+        }
+        assertTrue(process.isAlive(),
+                "the BENCH JVM must be mid-run at the interrupt; procState=" + state
+                        + "; stderr so far: " + stderr.snapshot());
+
+        // Ctrl+C: deliver a real SIGINT — exactly what a terminal sends to the foreground
+        // process. (ProcessHandle#destroy is SIGTERM on Unix and would exercise the
+        // JVM's fast-kill path, not our hook; the kill binary is the faithful carrier.)
+        // Absolute path: no PATH-resolution ambiguity in the surefire-forked JVM.
+        final Process kill = new ProcessBuilder("/usr/bin/kill", "-INT", String.valueOf(pid))
+                .redirectErrorStream(true).start();
+        final boolean killDone = kill.waitFor(5, TimeUnit.SECONDS);
+        final String killOutput = new String(kill.getInputStream().readAllBytes(), StandardCharsets.UTF_8).trim();
+        final int killRc = killDone ? kill.exitValue() : -1;
+        if (!killDone) {
+            kill.destroyForcibly();
+        }
+        assertEquals(0, killRc,
+                "SIGINT delivery to the running BENCH JVM must succeed; pid=" + pid + "; procState=" + state
+                        + "; kill output: [" + killOutput + "]; stderr so far: " + stderr.snapshot());
+
+        if (!process.waitFor(30, TimeUnit.SECONDS)) {
+            process.destroyForcibly();
+            fail("the interrupted BENCH JVM did not exit within 30 s — the interrupt unwind hung");
+        }
+        final int exit = process.exitValue();
+        final String out = stdout.text();
+        final String err = stderr.text();
+        assertEquals(130, exit,
+                "an operator Ctrl+C must exit 130 (128 + SIGINT), not a fault code; "
+                        + "exit " + exit + "; stdout: " + out + "; stderr: " + err);
+        assertTrue(err.contains("BENCH interrupted (Ctrl+C)"),
+                "the interrupt detail must ride stderr; was: " + err);
+        assertTrue(err.contains("RunReport{"),
+                "the partial run's report must ride the detail; was: " + err);
+        assertFalse(out.contains("BenchReport"),
+                "a partial run must not be reported as a completed data line on stdout; was: " + out);
+
+        // The shared cluster is in this JVM: it must still be quorate and answering.
+        final Result ping = run("--servers", servers, "PING");
+        assertEquals(0, ping.exit, () -> "PING after the interrupted BENCH; stderr: " + ping.stderr);
+        assertTrue(ping.stdout.contains("(status) PONG"),
+                "the cluster must answer after the interrupt; stdout: " + ping.stdout);
+    }
+
     // -----------------------------------------------------------------------
     // REPL (separate JVM, piped stdin): redis-style lines, survives failures, exits 0
     // -----------------------------------------------------------------------
@@ -765,6 +839,17 @@ class RedisCliMainTest {
         return System.getProperty("java.home") + File.separator + "bin" + File.separator + "java";
     }
 
+    /** The /proc/<pid>/stat state letter (R/S/D/Z/T), or "(gone)" if no such process. */
+    private static String procState(long pid) {
+        try {
+            final String line = Files.readString(Path.of("/proc/" + pid + "/stat"));
+            final int close = line.lastIndexOf(')'); // comm may contain spaces/parens
+            return close >= 0 && close + 2 <= line.length() ? line.substring(close + 2, close + 3) : "?";
+        } catch (IOException gone) {
+            return "(gone)";
+        }
+    }
+
     /** Drains one process stream into a buffer, on a daemon thread. */
     private static final class StreamBox {
         private final ByteArrayOutputStream buffer = new ByteArrayOutputStream();
@@ -784,6 +869,11 @@ class RedisCliMainTest {
 
         String text() throws InterruptedException {
             thread.join(TimeUnit.SECONDS.toMillis(60));
+            return buffer.toString(StandardCharsets.UTF_8);
+        }
+
+        /** Non-blocking: whatever the drain thread has buffered so far (pipe may still be open). */
+        String snapshot() {
             return buffer.toString(StandardCharsets.UTF_8);
         }
     }
