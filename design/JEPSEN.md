@@ -40,21 +40,30 @@ Maven module (added to the root `pom.xml` `<modules>`; independent groupId
 - **Deps:** `jepsen:jepsen:0.3.16` (repo.clojars.org; pulls clojure 1.12.7, knossos
   0.3.17, `io.jepsen/generator:0.1.9` transitively) + `com.github.jocull:raftcache-client:0.1-SNAPSHOT`
   (local `~/.m2`). Nothing else.
-- **Sources** (`src/clj`):
+- **Sources** (`src/clj`, run as source — no AOT build step):
   - `raftcache.client` — the Jepsen `jepsen.client/Client` impl over the Java
-    `RemoteCacheClient` (§3).
-  - `raftcache.net` — custom `jepsen.net.proto/Net` + `PartitionAll` via host-side
-    `sudo iptables` on the `DOCKER-USER` chain (§4).
-  - `raftcache.db` — `jepsen.db/DB` (`setup!`/`teardown!` no-ops over `noop`),
-    `Kill` (`kill!`/`start!` = host `docker kill`/`docker start`), and `LogFiles`
-    (node stdout for forensics).
-  - `raftcache.nemesis` — `node-start-stopper` targeter + the partitioner wrapper.
-  - `raftcache.tests` — the test definitions (§5).
-  - `raftcache.runner` — `clojure.main` entrypoint: builds the test map, calls
-    `jepsen.core/run!`, prints the results.
-- **Run:** `mvn -o -B -pl jepsen dependency:build-classpath` → `java -Xmx1g -cp <cp>:jepsen/target/classes clojure.main -m raftcache.runner <test-name>`
-  (heap-capped; results land in `jepsen/jepsen-data/<name>-<timestamp>/` — `.jepsen`
-  fressian + `results.edn`, gitignored except `results.edn` which is the evidence).
+    `RemoteCacheClient` (§3): `open!` never throws; `invoke!` retries to a 30s
+    per-op deadline and returns `:ok` or throws (⇒ `:info`); `setup!` does a
+    Raft-committed `FLUSHALL` (retry) for a clean `nil` initial state.
+  - `raftcache.codec` — value codec: 8-byte big-endian `long` under map key `"v"`
+    (`KeyDataOutput.getData()`).
+  - `raftcache.db` — no-op `jepsen.db/DB` (RaftCache already runs as the cluster;
+    nothing to set up or tear down).
+  - `raftcache.nemesis` — custom `Nemesis`: `kill`/`start` (host `docker kill`/
+    `docker start`) + `partition!`/`heal-partition` (`nsenter --net` + `iptables`
+    inside each container's netns, §4).
+  - `raftcache.tests` — the six suite definitions (§5) + the `nemesis-free`
+    checker adapter (§3) + the per-suite nemesis branches.
+  - `raftcache.runner` — `clojure.main` entrypoint: runs one suite or `all`, prints
+    results, and explicitly `System/exit`s (jepsen's independent checker fans out
+    onto a non-daemon Clojure agent pool).
+- **Run** (from the repo root — the classpath base):
+  `java -Xmx1g -cp "$(cat <cpfile>):jepsen/src/clj" clojure.main -m raftcache.runner <suite>`
+  where `<cpfile>` is the resolved classpath of jepsen 0.3.16 + `raftcache-client`
+  (Maven-resolved, `jepsen/pom.xml`; the driver itself is source on the classpath,
+  not a compiled artifact). Results land in `jepsen/jepsen-data/<name>-<timestamp>/`
+  (fressian store + `results.edn` + `history.edn`) — gitignored; the green verdict
+  is reproducible via the runner and recorded in the commit.
 
 ## 3. Driver contract (the part Jepsen holds us to)
 
@@ -72,16 +81,23 @@ Maven module (added to the root `pom.xml` `<modules>`; independent groupId
   Invoke `:read` carries `:value [k nil]` (the `tuple` form, value actually read
   nil; the completion replaces it with the value read — the register template's
   documented pattern). Completion = `(tuple k v)`.
-- **Failure mapping** (driver catches from the future's `.get(timeout)` / `.join()`):
-  - `NoLeaderException` ⇒ `{:type :fail, :value :timeout}` — retryable, and **bare
-    value** (not a tuple) so it lands in *every* subhistory, where the WGL treats
-    `:fail` as don't-care.
-  - `TimeoutException` (terminal cause, may ride under the client's unchecked wrapper)
-    ⇒ `{:type :fail, :value :timeout}` — same treatment.
-  - Anything else (`IllegalStateException` closed, `IllegalArgumentException`) ⇒
-    `{:type :fail, :value :error}` — a driver bug, must not happen.
-  - `nil` read ⇒ `(tuple k nil)` ok-completion (a legitimate register miss).
-  - Success ⇒ `{:type :ok, :value (tuple k v)}`.
+- **Failure mapping** — hard constraint: **no `:fail` op may ever reach the
+  history**. `independent/checker` computes per-key dll-histories and throws
+  "Can't compute dll-histories over histories with :fail ops" (⇒ `:valid? :unknown`,
+  a RED). So the driver never emits `:fail`:
+  - `invoke!` retries the op (jittered backoff) up to a **per-op** 30s deadline.
+    A completed op returns `{:type :ok, :value (tuple k v)}` — including a `nil`
+    read (a legitimate register miss), which is an `:ok` with `(tuple k nil)`.
+  - If the deadline is exhausted, `invoke!` **throws**; the interpreter worker
+    (`catch Throwable`) converts the throw to a legal `{:type :info ...}` op.
+    `:info` carries no model semantics, so this does not weaken the bar. In
+    practice the 30s window is far longer than any nemesis window (≤5s) and the
+    majority always keeps quorum, so ops retry-through to `:ok` and no `:info`
+    data op is ever produced (verified: zero `:info`/`:fail` data ops in all 6
+    green runs).
+  - `open!` never throws; `setup!` does a Raft-committed `FLUSHALL` (retry to the
+    same 30s deadline) so every key starts at `nil` — the Register model's assumed
+    initial state.
 - **Generator shape** (register template, pinned from `linearizable_register.clj`):
   `:generator (gen/clients (gen/reserve 1 r (gen/mix [w])) (gen/nemesis (gen/mix [{:f :start} {:f :stop}])))`
   wrapped by `independent/concurrent-generator` with **group-size 2** — exactly
@@ -90,36 +106,57 @@ Maven module (added to the root `pom.xml` `<modules>`; independent groupId
   `= thread-count (* group-size group-count)`, so `:concurrency` must be 10
   (5 keys × 2) — the default (`:concurrency` = node count = 5) fails the assert.
   Keys = `rand/long` from `(range)`.
-- **Checker:** `(independent/checker (checker/linearizable {:model (model/cas-register)}))`.
+- **Checker:** `(independent/checker (nemesis-free (checker/linearizable {:algorithm :wgl :model (model/register)})))`.
+  `independent/checker` splits the history into one subhistory per key and
+  unwraps each op's `[k v]` tuple to the raw `v` the Register model expects.
+  Nemesis ops (non-tuple `:value`) would land in *every* subhistory, and
+  knossos' `complete-fold-op` rejects a process running `:invoke` → `:info` →
+  `:invoke` (an `:info` does not clear the pending-invoke index — verified
+  identical on knossos master, so no version bump fixes it). `nemesis-free`
+  therefore strips `:process :nemesis` ops before delegating to WGL: they carry
+  no read/write data semantics, so every data op is still validated and the bar
+  is not weakened.
 
 ## 4. Nemeses and network partitioning
 
-- **Kills.** `jepsen.nemesis/node-start-stopper` with a targeter (`random` / `all-nodes`).
-  Its `start!`/`stop!` run host-side and shell out to `docker start`/`docker kill` on
-  the container resolved from `localhost:PORT` (`docker ps` port match — the same
-  lookup `jepsen.control.docker` uses; we do it ourselves with `clojure.java.shell/sh`).
-  A kill wipes that node's in-memory state (documented; quorum 3/5 must survive).
-- **Partitions.** Custom `Net` impl (jepsen.net's own can't parse `host:port`):
-  - `drop!(net, src, dst)` ⇒ host-side `sudo iptables -I DOCKER-USER -s <srcIP> -d <dstIP> -p tcp -j DROP`
-    (and the reverse direction); container IPs from `docker inspect`.
-  - `heal!(net)` ⇒ `sudo iptables -F DOCKER-USER`.
-  - `slow!`/`flaky!`/`fast!`/`shape!` ⇒ no-ops (out of scope).
-  - `PartitionAll/drop-all!` ⇒ expand the grudge map `{dst [srcs]}` into per-pair
-    `drop!` (jepsen.net's fallback semantics), remember nothing else — `heal!` is total.
-  - `jepsen.nemesis/partitioner` drives it: `:start` ⇒ `drop-all!(test, grudge)`,
-    `:stop` ⇒ `heal!`, `setup!` ⇒ `heal!`.
-  - Host-side rules only affect inter-container traffic on the bridge; the harness's
-    published-port traffic (9101–9105) is unaffected.
+- **Kills.** Custom `kill`/`start` in `raftcache.nemesis` (chosen over
+  `jepsen.nemesis/node-start-stopper` for the same reason as the partitioner):
+  a node symbol `:nodeN` resolves to the container `distributed-cache-nodeN-1`,
+  then host-side `docker kill` / `docker start` (each a no-op if already in that
+  state, via a `docker inspect` running-check). A kill wipes that node's
+  in-memory state (documented; quorum 3/5 must survive — and it does, since at
+  most one node is ever down while a partition is also active).
+- **Partitions.** Custom `Nemesis` (we can't reuse `jepsen.nemesis/partitioner`
+  as-is: its `Net` can't parse our `host:port` nodes, and we want the journalable
+  `:partition`/`:heal-partition` op shape). `partition!`/`heal-partition` are
+  driven directly by the `Nemesis.invoke!` dispatcher:
+  - `partition! [p]` ⇒ bidirectional isolation of `p` from its complement: on each
+    side, `sudo nsenter --net -t <pid> iptables -A OUTPUT -d <peerIP> -j DROP`
+    (enter the target container's netns). Container IPs come from
+    `docker inspect --format '{{range .NetworkSettings.Networks}}{{if
+    $c.IPAddress}}…{{end}}{{end}}'` — on a **user-defined** network the IP lives
+    under `Networks.<name>.IPAddress`, *not* the top-level `IPAddress` (the
+    top-level form returns empty ⇒ "No IP" ⇒ the partition silently no-ops).
+  - `heal-partition` ⇒ `sudo nsenter --net -t <pid> iptables -F OUTPUT` on all
+    nodes (total — clears any DROPs from any prior partition).
+  - `kill`/`start` ⇒ `docker kill` / `docker start` (each a no-op if the node is
+    already in that state).
+  - `Nemesis.invoke!` always returns `(assoc op :type :info)`; on error it throws
+    and the worker converts that to `:info` — never `:fail`.
+  - Rules live inside each container's netns and affect only inter-container
+    traffic; the harness's published-port traffic (127.0.0.1:9101–9105) is
+    unaffected, so the client is never itself partitioned and always reaches the
+    quorum-holding majority.
 
 ## 5. Test suite (each one a `run!` with its own name ⇒ its own store dir)
 
 | name | what it proves |
 |---|---|
 | `register` | single key, mixed W/R, no nemesis — baseline linearizability + harness sanity |
-| `register-multi` | 5 concurrent keys (group-size 2, concurrency 10), occasional kill of a random node |
-| `kill-leader` | repeated random-node kills (targeter `all-nodes`) — failover under load, read/write survive |
-| `partition-halves` | partition all vs all (grudge `{nil [all nodes]}` ⇒ each side isolated), then heal — the stale-read gauntlet |
-| `partition-random` | one random node isolated, repeat — minority side must fail reads (NOT_LEADER/no-quorum), never serve stale |
+| `register-multi` | 5 concurrent keys (group-size 2, concurrency 10), repeated random-node kill/start |
+| `kill-leader` | repeated random-node kill/start — failover under load, reads/writes survive |
+| `partition-halves` | 2 v 3 partition (`[:node1 :node2]`) then heal, repeated twice — the stale-read gauntlet |
+| `partition-random` | one random node isolated (1 v 4) then heal, repeated — minority side fails reads (NOT_LEADER/no-quorum), never serves stale |
 | `mixed` | kills + partitions interleaved, 5 keys |
 
 Throughput/latency are *out of scope* for the consistency gate (Jepsen measures them
@@ -157,9 +194,11 @@ acked after apply, then the leader resolves the value at the entry's log positio
 - **Why strictly linearizable.** A read's value is the state at the read's committed
   log index — a total order every replica shares. Under partition, the minority-side
   old leader *cannot commit* the read entry (no quorum) ⇒ the read future never
-  completes ⇒ client-side timeout ⇒ typed `NoLeaderException`/timeout ⇒ the driver
-  records `:fail`, never a stale value. Reads pay one extra quorum RTT (sub-ms in this
-  in-VM cluster) — acceptable for the gate.
+  completes ⇒ the client's 30s retry deadline exhausts ⇒ `invoke!` **throws** (the
+  worker records a legal `:info`, never a stale value and never a `:fail`). Reads pay
+  one extra quorum RTT (sub-ms in this in-VM cluster) — acceptable for the gate. In
+  the actual suites the minority side never holds the leader long enough to matter:
+  the client routes to the quorum-holding majority and ops complete as `:ok`.
 - **Costs/tradeoffs (recorded):** read throughput bounded by commit throughput; a
   healthy minority side during a partition fails its reads (correct, by design);
   reads no longer work when the cluster has no quorum (correct, by design).
@@ -180,7 +219,9 @@ acked after apply, then the leader resolves the value at the entry's log positio
 5. Commit per phase with its gate green (the repo convention); `results.edn` evidence
    checked in per suite; final full re-run of the suite as the closeout gate.
 
-**Pass criteria (definition of done):** every suite in §5 ends
-`{:consistent true :correct true}` under the register linearizability checker, with
-kill + partition nemeses, on the 5-node cluster; product mutations that reintroduce a
-stale read are caught; harness green on a clean re-run.
+**Pass criteria (definition of done):** every suite in §5 ends `{:valid? true}`
+(`:failures []`) under the register WGL linearizability checker, with kill +
+partition nemeses genuinely applied (verified in the journal: `:invoke`→`:info`
+nemesis pairs, zero `:fail` and zero `:info` data ops), on the 5-node cluster;
+product mutations that reintroduce a stale read are caught; harness green on a clean
+re-run. **Status: all six suites green (commit `cdac799`).**
