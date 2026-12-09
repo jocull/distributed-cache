@@ -4,6 +4,8 @@ import com.github.jocull.raftcache.lib.communication.KeyDataDeleteInput;
 import com.github.jocull.raftcache.lib.communication.KeyDataExpireInput;
 import com.github.jocull.raftcache.lib.communication.KeyDataFlushInput;
 import com.github.jocull.raftcache.lib.communication.KeyDataInput;
+import com.github.jocull.raftcache.lib.communication.KeyDataOutput;
+import com.github.jocull.raftcache.lib.communication.KeyDataReadInput;
 import com.github.jocull.raftcache.lib.event.EventSubscriber;
 import com.github.jocull.raftcache.lib.raft.events.AppendLog;
 import com.github.jocull.raftcache.lib.raft.events.LogsCommitted;
@@ -13,6 +15,8 @@ import com.github.jocull.raftcache.lib.raft.messages.CacheDeleteRequest;
 import com.github.jocull.raftcache.lib.raft.messages.CacheExpireRequest;
 import com.github.jocull.raftcache.lib.raft.messages.CacheFlushRequest;
 import com.github.jocull.raftcache.lib.raft.messages.CachePutRequest;
+import com.github.jocull.raftcache.lib.raft.messages.CacheReadRequest;
+import com.github.jocull.raftcache.lib.raft.messages.CacheReadResponse;
 import com.github.jocull.raftcache.lib.raft.messages.CacheStatus;
 import com.github.jocull.raftcache.lib.raft.messages.CacheWriteResponse;
 import com.github.jocull.raftcache.lib.raft.messages.InstallSnapshot;
@@ -1018,6 +1022,54 @@ class RaftNodeBehaviorLeader extends RaftNodeBehavior {
                     } else {
                         LOGGER.debug("{} CacheExpire (key={}) committed and applied — replying OK", self.getId(), payload.getKey());
                         sender.sendCacheWriteResponse(new CacheWriteResponse(request, CacheStatus.OK, null));
+                    }
+                });
+    }
+
+    /**
+     * READS-VIA-RAFT (JEPSEN.md §6, 2026-12-09): the leader's read verb — the SAME commit
+     * path as the key verbs, with the READ-ONLY entry as the log payload. The state machine
+     * mutates nothing for it (there is nothing to apply — the bridge acknowledges and skips
+     * it, advancing {@code lastApplied}); what it consumes is the LOG INDEX, which is the
+     * whole point.
+     *
+     * <p>The {@code submit} future completes only once the entry is committed by a majority
+     * AND applied (commit → synchronous apply → client ack, the order the commit path
+     * guarantees for every verb), so resolving the key from the state machine at that
+     * instant is EXACTLY the log state at and before the read's index — a total order every
+     * replica shares. That makes the served value linearizable by construction: it is the
+     * answer at a committed position in the replicated log, not a local view.
+     *
+     * <p>On the minority side of a partition the entry can never reach a majority, so the
+     * future fails the request's budget instead — the reply is the retryable NOT_LEADER
+     * shape (the client rotates to the next candidate) and a STALE local view is never
+     * served: a failed read is the correct outcome there. This closes the stale-read hole
+     * of the pre-reads-via-Raft local-serving base handler (JEPSEN.md §6 / the
+     * HARDENING-PLAN.md gap-1 exception, which this change supersedes).
+     */
+    @Override
+    public void onCacheRead(NodeConnectionOutbound sender, CacheReadRequest request) {
+        final String key = request.getKey();
+        LOGGER.debug("{} CacheReadRequest from {} (key={}) — submitting the read entry to the commit log",
+                self.getId(), sender.getRemoteNodeId(), key);
+        self.submit(new KeyDataReadInput(key))
+                .whenComplete((ignored, error) -> {
+                    if (error != null) {
+                        LOGGER.warn("{} CacheRead (key={}) did not commit ({}: {}) — replying NOT_LEADER (retryable)",
+                                self.getId(), key, error.getClass().getSimpleName(), error.getMessage());
+                        sender.sendCacheReadResponse(new CacheReadResponse(request, CacheStatus.NOT_LEADER, false, null, null));
+                    } else {
+                        // Committed AND applied: the reader's view is the log state at the
+                        // read's index (nothing applied between the read and the ack).
+                        final Function<String, Object> reader = self.cacheReader();
+                        final Object view = reader == null ? null : reader.apply(key);
+                        if (view instanceof KeyDataOutput output) {
+                            LOGGER.debug("{} CacheRead (key={}) committed and applied — replying found", self.getId(), key);
+                            sender.sendCacheReadResponse(new CacheReadResponse(request, CacheStatus.OK, true, output, null));
+                        } else {
+                            LOGGER.debug("{} CacheRead (key={}) committed and applied — replying not-found", self.getId(), key);
+                            sender.sendCacheReadResponse(new CacheReadResponse(request, CacheStatus.OK, false, null, null));
+                        }
                     }
                 });
     }

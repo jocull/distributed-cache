@@ -82,6 +82,18 @@ message KeyDataDeleteInput {
   string key = 1;
 }
 
+// Read (JEPSEN.md §6, 2026-12-09): a READ-ONLY log entry — reads-via-Raft. The state
+// machine mutates nothing for it (there is nothing to apply), but it consumes a log
+// index, which is the whole point: the leader's ack arrives only after this index is
+// committed by a majority AND applied, so the value the leader resolves for `key` at
+// that moment is the log state at exactly this index — a total-order read position
+// (Raft reads at a commit index, the strictly-safe variant). On a minority side of a
+// partition this entry can never commit, so the read fails the client's budget instead
+// of serving a stale local view.
+message KeyDataReadInput {
+  string key = 1;
+}
+
 // Flush (FLUSHALL): an empty marker payload (FLUSHALL.md, 2026-12-07).
 // Deliberately field-less — proto3 has no `void`, and the state machine needs
 // nothing to clear itself: no key, no data, no TTL to serialize. The entry's
@@ -131,6 +143,9 @@ message RaftLog {
     // FLUSHALL (2026-12-07, FLUSHALL.md): the replicated flush entry — the
     // next unused number (1–6 frozen), per the append-only rule.
     KeyDataFlushInput   key_data_flush      = 7;
+    // READS-VIA-RAFT (2026-12-09, JEPSEN.md §6): the read-only entry — next unused
+    // number (1–7 frozen), per the append-only rule.
+    KeyDataReadInput    key_data_read       = 8;
   }
 }
 
@@ -293,13 +308,18 @@ message CacheWriteResponse {
   NodeAddress leader_hint = 3;
 }
 
-// Read response: `found` false = the key is not in this node's local view
-// (eventually consistent under B §4.3's local-serving reads); `found` true
-// means `value` carries key + data + version.
+// Read response: `found` false = the key is absent at the resolved read position;
+// `found` true means `value` carries key + data + version. `status` NOT_LEADER
+// (JEPSEN.md §6, reads-via-Raft) = this node could not commit the read (it stepped
+// down, or is on the minority side of a partition): `found`/`value` carry NO meaning
+// in that case — the client must abandon the leadership claim and retry elsewhere.
+// `leader_hint` is additive and optional, mirroring CacheWriteResponse.
 message CacheReadResponse {
   string        request_id = 1;   // Response base: echoes the request's id
   bool          found      = 2;
   KeyDataOutput value      = 3;
+  CacheStatus   status     = 4;   // UNSPECIFIED = pre-reads-via-Raft reply (legacy local-serving)
+  NodeAddress   leader_hint = 5;
 }
 
 // Result of a failover verb (FAILOVER.md, 2026-12-08). INITIATED: the node
