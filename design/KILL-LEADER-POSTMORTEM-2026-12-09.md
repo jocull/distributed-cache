@@ -1,9 +1,10 @@
 # kill-leader Linearizability Post-Mortem — 2026-12-09
 
-**Status: OPEN product bug — the Jepsen gate is correct; RaftCache is not.**
+**Status: FIXED — the Jepsen gate was correct; the product bug is fixed (§9).**
 Recorded on `finish-jepsen` alongside the `kill-leader` nemesis differentiation
-that exposed it. The product read path is the follow-up work item; this document
-is the evidence and the mechanism, not the fix.
+that exposed it. The root cause was subsequently confirmed (§4) and fixed in the
+product: the leader now serves the value pinned at the read entry's own log
+position, never the live map sampled at ack time (§9).
 
 **Run analyzed:** `jepsen/jepsen-data/kill-leader/2026-12-09T20:37:14.656079328-05:00/`
 (full `all` run of 2026-12-09 ~20:37; this is the only RED suite of the seven).
@@ -93,7 +94,7 @@ an uncommitted entry, surfacing across a leader change.
   skew. The anomaly is server-side (the *values* returned vs. the *commit order*),
   not a measurement problem.
 
-## 4. Mechanism (code-grounded, leading hypothesis — root-cause in the product fix)
+## 4. Mechanism (root cause confirmed 2026-12-09)
 
 The client is strict and was not the source of the bad value:
 
@@ -110,29 +111,32 @@ The client is strict and was not the source of the bad value:
   `invoke` → one `ok`, same index), so the 10 s span is the client's own
   timeout+rotate, not the Jepsen driver's loop.
 
-The defect class: **a read is answered by whatever node holds the value locally,
-without requiring that value to be durably (majority-)committed at the read's
-time.** During the failover, a node that had `write227` in its local log/cache
-served `read₁` **227** before `write227`'s commit landed on the (new) leader
-(~112 ms later), and meanwhile `write67`/`write21` committed in between. Client-
-observable result: the read sees a value "ahead" of the durable commit order —
-exactly the cycle in §1.
+**Confirmed root cause** (supersedes the pre-fix hypothesis below): the
+leader's read reply resolved the value from the **live `PartitionMap` at
+submit-future completion time**, not at the read's log position. The future
+completes in `RaftLogs.notifyCommitted` → `CompletableRaftLog.commit()`, which
+the commit path calls **after** the state-machine bridge has applied the
+*entire* committed batch (apply-then-ack; `EventBus.publish` is synchronous, so
+on the leader the batch is fully applied before any future completes). A Raft
+commit event commits a contiguous entry range **atomically**, so a read entry at
+index *i* and a write at index *j > i* can land in the **same batch**: by the
+time the future completes and the reply is assembled, the bridge has already
+applied the higher-index write, and the reply read the live map — leaking
+`write227`'s value into `read₁` although `write227` sits **after** the read in
+the durable order. Both entries were properly committed; the violation is the
+*position* of the served value, not its commit. Non-leader reads were already
+refused (`NOT_LEADER`), so the defect was **leader-only, in the read's value
+source**: the leader served post-batch state for a read committed mid-batch.
 
-Two candidate server-side sub-mechanisms (disambiguate in the fix; both land on
-the same client-observable defect):
+> Pre-fix hypotheses, kept for the record (both now ruled out): (a) the read
+> served a not-yet-committed log-tail entry while a demoted/ex-leader still
+> answered — i.e. a read served before commit; (b) a retried `write227`
+> re-committed after `write67`/`write21` while the serving node answered from
+> its pre-kill local state.
 
-- (a) The read-only-entry / read-index path captured the **last log value including
-  a not-yet-committed entry** (served from log tail, not committed index) while a
-  demoted/ex-leader still answered — i.e. a read served before commit.
-- (b) A retried `write227` re-committed on the new leader at a position *after*
-  `write67`/`write21`, but the serving node still had `227` from its pre-kill log
-  and answered the read from local state, so the read's value and the write's
-  commit order disagree.
-
-Either way the product must ensure **a read only returns a value that is
-majority-committed at or before the read's linearization point** (read-index /
-lease / leader-only serving of a committed index), or the write-retry path must
-not change the client-observable commit order of an already-acknowledged op.
+The invariant the product must hold (and now does, §9): **a read serves the
+state at its own committed log index — every lower-index entry applied, no
+higher-index one — never the live map sampled at ack time.**
 
 ## 5. Why the gate caught it (this is the gate working, not failing)
 
@@ -186,11 +190,44 @@ Evidence for this run:
 - **Not the harness no-op'ing.** `negctl` (Task 1) proves the same composed
   checker hard-rejects a stale read and accepts a valid one.
 
-## 8. Follow-up (separate work item — the product fix)
+## 8. Follow-up
 
-Root-cause the read path so a read only returns majority-committed state
-(read-index/lease or leader-only committed-index serving), or make the
-write-retry path preserve the client-observable commit order across a leader
-change. Then re-run `kill-leader` repeatedly (it is racy) until the violation
-stops appearing, and confirm `negctl` still passes. Re-generate `jepsen/REPORT.md`
-so the verdict reflects the fixed product.
+The product fix landed the same day — see §9.
+
+## 9. Fix (2026-12-09)
+
+**READ-VALUE-PIN.** The leader no longer samples the live map at ack time. The
+served value is captured at the read entry's *apply position* — state at index
+*i*: every lower-index entry applied, no higher-index one yet — and stashed on
+the entry; the reply serves exactly that pinned value.
+
+Changed (all in the product; the harness, nemesis, gate, and checker are
+untouched):
+
+- `raftcache-core/.../communication/KeyDataReadInput.java` — new
+  `transient volatile` `servedValue` / `servedValueCaptured` pin on the read
+  entry (`transient` keeps the pin out of the wire payload; the flag
+  distinguishes "captured as absent" from "not captured").
+- `raftcache-server/.../data/StateMachineBridge.java` — `applyLog` captures the
+  key's value into the read entry at apply time, from the authoritative
+  `PartitionMap`. Batch apply is synchronous and in index order, so the capture
+  *is* the state at the entry's index; no lock needed.
+- `raftcache-server/.../raft/RaftNodeBehaviorLeader.java` — `onCacheRead` serves
+  the pinned value (found vs. not-found), with a defensive `NOT_LEADER`
+  retryable reply if the pin is somehow missing; it no longer calls
+  `cacheReader()`.
+
+Regression tests: `StateMachineBridgeTest` — a read in the middle of a batch
+pins the pre-write state (exactly the postmortem shape), a read of an absent key
+pins an explicit absence, and a re-delivered read entry does not overwrite the
+original pin.
+
+Verification (same day; cluster image rebuilt from the fixed code and the 5-node
+cluster recreated):
+
+- 587/587 unit tests pass (`mvn -o -B test`, `BUILD SUCCESS`).
+- `kill-leader` **GREEN 7 consecutive** standalone re-runs (the race is
+  non-deterministic; it RED'd on the 2nd–3rd run pre-fix).
+- `negctl` negative control **PASS** — the untouched gate still hard-rejects a
+  synthetic stale read and accepts the valid shape.
+- `all` suite: **7/7 GREEN**; `jepsen/REPORT.md` regenerated → **GREEN, exit 0**.

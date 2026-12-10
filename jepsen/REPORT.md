@@ -14,20 +14,19 @@ is enforced by the client (ops retry to `:ok`).
 
 ## Verdict
 
-**RED — one or more suites failed or are missing:**
-- kill-leader: not valid
+**GREEN — all 7 suites validate linearizability** under WGL, with zero `:fail` data ops.
 
 ## Summary
 
 | suite | verdict | linearizability | ok read/write | info ops | run (s) | data span (s) | throughput (ops/s) | read p50/p99 (ms) | write p50/p99 (ms) | fault ops |
 |---|---|---|---|---|---|---|---|---|---|---|
-| register | GREEN | valid | 5/5 | 0 | 0.2 | 0.2 | 51.2 | 8.0/19.1 | 10.2/104.5 | 0 |
-| register-multi | GREEN | valid | 28/22 | 0 | 4.0 | 0.5 | 107.9 | 62.7/210.3 | 63.4/211.0 | 2 |
-| kill-leader | RED | INVALID | 26/24 | 0 | 17.1 | 10.4 | 4.8 | 36.9/10052.4 | 39.1/10189.4 | 6 |
-| partition-halves | GREEN | valid | 17/33 | 0 | 15.4 | 0.4 | 113.2 | 52.9/228.1 | 44.5/241.4 | 4 |
-| partition-random | GREEN | valid | 26/24 | 0 | 14.7 | 0.3 | 150.2 | 49.1/120.4 | 44.5/162.7 | 4 |
-| mixed | GREEN | valid | 19/31 | 0 | 14.9 | 0.4 | 137.1 | 44.9/152.1 | 51.8/198.9 | 6 |
-| soak | GREEN | valid | 59/41 | 0 | 85.9 | 0.4 | 238.6 | 29.2/143.3 | 31.6/162.4 | 20 |
+| register | GREEN | valid | 5/5 | 0 | 0.2 | 0.2 | 59.4 | 9.6/63.5 | 11.3/18.6 | 0 |
+| register-multi | GREEN | valid | 23/27 | 0 | 4.0 | 0.4 | 134.0 | 38.9/161.5 | 42.4/227.0 | 2 |
+| kill-leader | GREEN | valid | 24/26 | 0 | 17.2 | 0.3 | 145.6 | 48.6/163.5 | 51.3/192.5 | 6 |
+| partition-halves | GREEN | valid | 20/30 | 0 | 15.3 | 0.4 | 135.9 | 47.5/143.3 | 48.3/214.6 | 4 |
+| partition-random | GREEN | valid | 22/28 | 0 | 14.6 | 0.3 | 168.7 | 43.3/142.6 | 39.3/143.8 | 4 |
+| mixed | GREEN | valid | 27/23 | 0 | 14.3 | 0.3 | 149.3 | 45.7/97.8 | 47.0/192.2 | 6 |
+| soak | GREEN | valid | 41/59 | 0 | 85.6 | 0.5 | 207.9 | 32.6/143.3 | 35.1/166.4 | 20 |
 
 `run` is the full wall-clock span of the run (first to last op, including fault
 injection); `data span` is the span over which data ops were issued, which is the
@@ -44,15 +43,15 @@ Baseline: 1 key, concurrency 1, no faults (10 ops).
 
 | op | n | min | mean | p50 | p75 | p90 | p99 | p99.9 | max |
 |---|---|---|---|---|---|---|---|---|---|
-| read | 5 | 5.7 | 9.8 | 8.0 | 9.0 | 19.1 | 19.1 | 19.1 | 19.1 |
-| write | 5 | 8.0 | 28.6 | 10.2 | 11.2 | 104.5 | 104.5 | 104.5 | 104.5 |
+| read | 5 | 6.5 | 19.5 | 9.6 | 10.1 | 63.5 | 63.5 | 63.5 | 63.5 |
+| write | 5 | 8.7 | 12.9 | 11.3 | 14.8 | 18.6 | 18.6 | 18.6 | 18.6 |
 
 **Throughput over time (10 equal windows of 0.02s):**
 
 | window | 1 | 2 | 3 | 4 | 5 | 6 | 7 | 8 | 9 | 10 |
 |---|---|---|---|---|---|---|---|---|---|---|
-| ops | 0 | 0 | 0 | 0 | 0 | 1 | 2 | 2 | 2 | 3 |
-| ops/s | 0 | 0 | 0 | 0 | 0 | 51.2 | 102.3 | 102.3 | 102.3 | 153.5 |
+| ops | 0 | 0 | 0 | 1 | 2 | 2 | 1 | 0 | 2 | 2 |
+| ops/s | 0 | 0 | 0 | 59.4 | 118.8 | 118.8 | 59.4 | 0 | 118.8 | 118.8 |
 
 Completions — read: 5 ok / 0 info / 0 fail; write: 5 ok / 0 info / 0 fail; nemesis ops: 0.
 
@@ -60,7 +59,7 @@ Completions — read: 5 ok / 0 info / 0 fail; write: 5 ok / 0 info / 0 fail; nem
 
 5 keys x 10 ops, concurrency 10, occasional node kill/start cycle.
 
-Data ops were issued within a 0.5s span of a 4.0s-long run: the clients
+Data ops were issued within a 0.4s span of a 4.0s-long run: the clients
 blocked and retried through the fault windows, then completed in bursts —
 the window table below is therefore relative to the data span, not the full run.
 
@@ -68,23 +67,23 @@ the window table below is therefore relative to the data span, not the full run.
 
 | op | n | min | mean | p50 | p75 | p90 | p99 | p99.9 | max |
 |---|---|---|---|---|---|---|---|---|---|
-| read | 28 | 34.3 | 75.3 | 62.7 | 81.0 | 151.5 | 210.3 | 210.3 | 210.3 |
-| write | 22 | 35.8 | 79.9 | 63.4 | 69.6 | 177.8 | 211.0 | 211.0 | 211.0 |
+| read | 23 | 25.8 | 50.8 | 38.9 | 56.5 | 98.1 | 161.5 | 161.5 | 161.5 |
+| write | 27 | 19.5 | 73.8 | 42.4 | 77.4 | 184.2 | 227.0 | 227.0 | 227.0 |
 
-**Throughput over time (10 equal windows of 0.05s):**
+**Throughput over time (10 equal windows of 0.04s):**
 
 | window | 1 | 2 | 3 | 4 | 5 | 6 | 7 | 8 | 9 | 10 |
 |---|---|---|---|---|---|---|---|---|---|---|
-| ops | 0 | 1 | 2 | 5 | 7 | 8 | 2 | 9 | 7 | 9 |
-| ops/s | 0 | 21.6 | 43.2 | 107.9 | 151.1 | 172.7 | 43.2 | 194.3 | 151.1 | 194.3 |
+| ops | 0 | 0 | 2 | 1 | 5 | 7 | 10 | 13 | 4 | 8 |
+| ops/s | 0 | 0 | 53.6 | 26.8 | 134.0 | 187.6 | 267.9 | 348.3 | 107.2 | 214.4 |
 
-Completions — read: 28 ok / 0 info / 0 fail; write: 22 ok / 0 info / 0 fail; nemesis ops: 2.
+Completions — read: 23 ok / 0 info / 0 fail; write: 27 ok / 0 info / 0 fail; nemesis ops: 2.
 
 ### kill-leader
 
 5 keys x 10 ops, concurrency 10, repeated random-node kill/start cycles.
 
-Data ops were issued within a 10.4s span of a 17.1s-long run: the clients
+Data ops were issued within a 0.3s span of a 17.2s-long run: the clients
 blocked and retried through the fault windows, then completed in bursts —
 the window table below is therefore relative to the data span, not the full run.
 
@@ -92,71 +91,71 @@ the window table below is therefore relative to the data span, not the full run.
 
 | op | n | min | mean | p50 | p75 | p90 | p99 | p99.9 | max |
 |---|---|---|---|---|---|---|---|---|---|
-| read | 26 | 17.1 | 1204.0 | 36.9 | 107.7 | 10026.9 | 10052.4 | 10052.4 | 10052.4 |
-| write | 24 | 15.1 | 2575.2 | 39.1 | 10111.9 | 10179.0 | 10189.4 | 10189.4 | 10189.4 |
-
-**Throughput over time (10 equal windows of 1.0s):**
-
-| window | 1 | 2 | 3 | 4 | 5 | 6 | 7 | 8 | 9 | 10 |
-|---|---|---|---|---|---|---|---|---|---|---|
-| ops | 31 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 19 |
-| ops/s | 29.8 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 18.2 |
-
-Completions — read: 26 ok / 0 info / 0 fail; write: 24 ok / 0 info / 0 fail; nemesis ops: 6.
-
-### partition-halves
-
-5 keys x 10 ops, concurrency 10, two 2v3 partition/heal cycles.
-
-Data ops were issued within a 0.4s span of a 15.4s-long run: the clients
-blocked and retried through the fault windows, then completed in bursts —
-the window table below is therefore relative to the data span, not the full run.
-
-**Latency (ms, `:ok` ops only):**
-
-| op | n | min | mean | p50 | p75 | p90 | p99 | p99.9 | max |
-|---|---|---|---|---|---|---|---|---|---|
-| read | 17 | 30.4 | 76.0 | 52.9 | 57.3 | 179.0 | 228.1 | 228.1 | 228.1 |
-| write | 33 | 29.8 | 76.6 | 44.5 | 60.8 | 227.4 | 241.4 | 241.4 | 241.4 |
-
-**Throughput over time (10 equal windows of 0.04s):**
-
-| window | 1 | 2 | 3 | 4 | 5 | 6 | 7 | 8 | 9 | 10 |
-|---|---|---|---|---|---|---|---|---|---|---|
-| ops | 0 | 0 | 0 | 2 | 3 | 8 | 10 | 9 | 10 | 8 |
-| ops/s | 0 | 0 | 0 | 45.3 | 67.9 | 181.2 | 226.4 | 203.8 | 226.4 | 181.2 |
-
-Completions — read: 17 ok / 0 info / 0 fail; write: 33 ok / 0 info / 0 fail; nemesis ops: 4.
-
-### partition-random
-
-5 keys x 10 ops, concurrency 10, two single-node isolation/heal cycles.
-
-Data ops were issued within a 0.3s span of a 14.7s-long run: the clients
-blocked and retried through the fault windows, then completed in bursts —
-the window table below is therefore relative to the data span, not the full run.
-
-**Latency (ms, `:ok` ops only):**
-
-| op | n | min | mean | p50 | p75 | p90 | p99 | p99.9 | max |
-|---|---|---|---|---|---|---|---|---|---|
-| read | 26 | 26.8 | 51.8 | 49.1 | 55.3 | 88.9 | 120.4 | 120.4 | 120.4 |
-| write | 24 | 17.7 | 65.7 | 44.5 | 59.0 | 159.0 | 162.7 | 162.7 | 162.7 |
+| read | 24 | 28.0 | 62.1 | 48.6 | 57.1 | 121.9 | 163.5 | 163.5 | 163.5 |
+| write | 26 | 19.7 | 62.6 | 51.3 | 62.0 | 136.4 | 192.5 | 192.5 | 192.5 |
 
 **Throughput over time (10 equal windows of 0.03s):**
 
 | window | 1 | 2 | 3 | 4 | 5 | 6 | 7 | 8 | 9 | 10 |
 |---|---|---|---|---|---|---|---|---|---|---|
-| ops | 0 | 0 | 3 | 4 | 8 | 8 | 6 | 10 | 4 | 7 |
-| ops/s | 0 | 0 | 90.1 | 120.2 | 240.4 | 240.4 | 180.3 | 300.5 | 120.2 | 210.3 |
+| ops | 0 | 1 | 1 | 5 | 6 | 6 | 5 | 8 | 8 | 10 |
+| ops/s | 0 | 29.1 | 29.1 | 145.6 | 174.7 | 174.7 | 145.6 | 233.0 | 233.0 | 291.2 |
 
-Completions — read: 26 ok / 0 info / 0 fail; write: 24 ok / 0 info / 0 fail; nemesis ops: 4.
+Completions — read: 24 ok / 0 info / 0 fail; write: 26 ok / 0 info / 0 fail; nemesis ops: 6.
+
+### partition-halves
+
+5 keys x 10 ops, concurrency 10, two 2v3 partition/heal cycles.
+
+Data ops were issued within a 0.4s span of a 15.3s-long run: the clients
+blocked and retried through the fault windows, then completed in bursts —
+the window table below is therefore relative to the data span, not the full run.
+
+**Latency (ms, `:ok` ops only):**
+
+| op | n | min | mean | p50 | p75 | p90 | p99 | p99.9 | max |
+|---|---|---|---|---|---|---|---|---|---|
+| read | 20 | 28.2 | 54.8 | 47.5 | 55.7 | 116.2 | 143.3 | 143.3 | 143.3 |
+| write | 30 | 22.7 | 75.6 | 48.3 | 67.4 | 174.9 | 214.6 | 214.6 | 214.6 |
+
+**Throughput over time (10 equal windows of 0.04s):**
+
+| window | 1 | 2 | 3 | 4 | 5 | 6 | 7 | 8 | 9 | 10 |
+|---|---|---|---|---|---|---|---|---|---|---|
+| ops | 0 | 0 | 1 | 3 | 6 | 8 | 4 | 9 | 8 | 11 |
+| ops/s | 0 | 0 | 27.2 | 81.5 | 163.1 | 217.4 | 108.7 | 244.6 | 217.4 | 299.0 |
+
+Completions — read: 20 ok / 0 info / 0 fail; write: 30 ok / 0 info / 0 fail; nemesis ops: 4.
+
+### partition-random
+
+5 keys x 10 ops, concurrency 10, two single-node isolation/heal cycles.
+
+Data ops were issued within a 0.3s span of a 14.6s-long run: the clients
+blocked and retried through the fault windows, then completed in bursts —
+the window table below is therefore relative to the data span, not the full run.
+
+**Latency (ms, `:ok` ops only):**
+
+| op | n | min | mean | p50 | p75 | p90 | p99 | p99.9 | max |
+|---|---|---|---|---|---|---|---|---|---|
+| read | 22 | 26.8 | 53.7 | 43.3 | 59.3 | 88.5 | 142.6 | 142.6 | 142.6 |
+| write | 28 | 25.7 | 51.1 | 39.3 | 42.5 | 142.8 | 143.8 | 143.8 | 143.8 |
+
+**Throughput over time (10 equal windows of 0.03s):**
+
+| window | 1 | 2 | 3 | 4 | 5 | 6 | 7 | 8 | 9 | 10 |
+|---|---|---|---|---|---|---|---|---|---|---|
+| ops | 0 | 1 | 2 | 4 | 8 | 8 | 7 | 6 | 8 | 6 |
+| ops/s | 0 | 33.7 | 67.5 | 134.9 | 269.9 | 269.9 | 236.2 | 202.4 | 269.9 | 202.4 |
+
+Completions — read: 22 ok / 0 info / 0 fail; write: 28 ok / 0 info / 0 fail; nemesis ops: 4.
 
 ### mixed
 
 5 keys x 10 ops, concurrency 10, interleaved kill/start + partition/heal.
 
-Data ops were issued within a 0.4s span of a 14.9s-long run: the clients
+Data ops were issued within a 0.3s span of a 14.3s-long run: the clients
 blocked and retried through the fault windows, then completed in bursts —
 the window table below is therefore relative to the data span, not the full run.
 
@@ -164,23 +163,23 @@ the window table below is therefore relative to the data span, not the full run.
 
 | op | n | min | mean | p50 | p75 | p90 | p99 | p99.9 | max |
 |---|---|---|---|---|---|---|---|---|---|
-| read | 19 | 28.4 | 53.9 | 44.9 | 55.9 | 108.3 | 152.1 | 152.1 | 152.1 |
-| write | 31 | 24.9 | 78.5 | 51.8 | 145.6 | 170.6 | 198.9 | 198.9 | 198.9 |
+| read | 27 | 23.6 | 48.7 | 45.7 | 57.8 | 86.1 | 97.8 | 97.8 | 97.8 |
+| write | 23 | 19.6 | 75.3 | 47.0 | 133.5 | 166.3 | 192.2 | 192.2 | 192.2 |
 
-**Throughput over time (10 equal windows of 0.04s):**
+**Throughput over time (10 equal windows of 0.03s):**
 
 | window | 1 | 2 | 3 | 4 | 5 | 6 | 7 | 8 | 9 | 10 |
 |---|---|---|---|---|---|---|---|---|---|---|
-| ops | 0 | 0 | 0 | 1 | 7 | 13 | 2 | 8 | 11 | 8 |
-| ops/s | 0 | 0 | 0 | 27.4 | 192.0 | 356.6 | 54.9 | 219.4 | 301.7 | 219.4 |
+| ops | 0 | 0 | 1 | 4 | 6 | 6 | 6 | 7 | 11 | 9 |
+| ops/s | 0 | 0 | 29.9 | 119.5 | 179.2 | 179.2 | 179.2 | 209.1 | 328.5 | 268.8 |
 
-Completions — read: 19 ok / 0 info / 0 fail; write: 31 ok / 0 info / 0 fail; nemesis ops: 6.
+Completions — read: 27 ok / 0 info / 0 fail; write: 23 ok / 0 info / 0 fail; nemesis ops: 6.
 
 ### soak
 
 Long-duration soak: 5 keys x 20 ops (100 data ops), concurrency 10, 8 kill/start cycles + 2 partition/heal cycles (~82 s of fault injection).
 
-Data ops were issued within a 0.4s span of a 85.9s-long run: the clients
+Data ops were issued within a 0.5s span of a 85.6s-long run: the clients
 blocked and retried through the fault windows, then completed in bursts —
 the window table below is therefore relative to the data span, not the full run.
 
@@ -188,17 +187,17 @@ the window table below is therefore relative to the data span, not the full run.
 
 | op | n | min | mean | p50 | p75 | p90 | p99 | p99.9 | max |
 |---|---|---|---|---|---|---|---|---|---|
-| read | 59 | 17.7 | 36.5 | 29.2 | 38.6 | 58.2 | 143.3 | 143.3 | 143.3 |
-| write | 41 | 14.4 | 42.4 | 31.6 | 42.7 | 61.2 | 162.4 | 162.4 | 162.4 |
+| read | 41 | 19.2 | 39.8 | 32.6 | 37.0 | 55.4 | 143.3 | 143.3 | 143.3 |
+| write | 59 | 20.4 | 48.4 | 35.1 | 40.1 | 147.7 | 166.4 | 166.4 | 166.4 |
 
-**Throughput over time (10 equal windows of 0.04s):**
+**Throughput over time (10 equal windows of 0.05s):**
 
 | window | 1 | 2 | 3 | 4 | 5 | 6 | 7 | 8 | 9 | 10 |
 |---|---|---|---|---|---|---|---|---|---|---|
-| ops | 0 | 2 | 7 | 10 | 8 | 13 | 15 | 16 | 16 | 13 |
-| ops/s | 0 | 47.7 | 167.0 | 238.6 | 190.9 | 310.2 | 357.9 | 381.8 | 381.8 | 310.2 |
+| ops | 0 | 0 | 3 | 11 | 13 | 15 | 14 | 14 | 17 | 13 |
+| ops/s | 0 | 0 | 62.4 | 228.7 | 270.3 | 311.9 | 291.1 | 291.1 | 353.5 | 270.3 |
 
-Completions — read: 59 ok / 0 info / 0 fail; write: 41 ok / 0 info / 0 fail; nemesis ops: 20.
+Completions — read: 41 ok / 0 info / 0 fail; write: 59 ok / 0 info / 0 fail; nemesis ops: 20.
 
 ## Reproduction & evidence
 

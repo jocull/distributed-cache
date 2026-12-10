@@ -1033,12 +1033,18 @@ class RaftNodeBehaviorLeader extends RaftNodeBehavior {
      * it, advancing {@code lastApplied}); what it consumes is the LOG INDEX, which is the
      * whole point.
      *
-     * <p>The {@code submit} future completes only once the entry is committed by a majority
-     * AND applied (commit → synchronous apply → client ack, the order the commit path
-     * guarantees for every verb), so resolving the key from the state machine at that
-     * instant is EXACTLY the log state at and before the read's index — a total order every
-     * replica shares. That makes the served value linearizable by construction: it is the
-     * answer at a committed position in the replicated log, not a local view.
+     * <p>The {@code submit} future completes only once the entry is committed by a
+     * majority AND applied (commit → synchronous apply → client ack, the order the commit
+     * path guarantees for every verb). The value is NOT read from the live state machine
+     * at that instant — by ack time the bridge has applied the WHOLE committed batch,
+     * which includes writes at HIGHER indices than this read (KILL-LEADER-POSTMORTEM-
+     * 2026-12-09: sampling the live map there is exactly how a read at index i served a
+     * write committed at j &gt; i in the same batch and broke linearizability). Instead
+     * the bridge pins the key's value at the instant THIS entry is applied — every
+     * lower-index entry already applied, no higher-index one yet — and stashes it on the
+     * entry, and the reply serves that captured value. It is exactly the log state at the
+     * read's index — a total order every replica shares — so the served value is
+     * linearizable by construction.
      *
      * <p>On the minority side of a partition the entry can never reach a majority, so the
      * future fails the request's budget instead — the reply is the retryable NOT_LEADER
@@ -1052,18 +1058,35 @@ class RaftNodeBehaviorLeader extends RaftNodeBehavior {
         final String key = request.getKey();
         LOGGER.debug("{} CacheReadRequest from {} (key={}) — submitting the read entry to the commit log",
                 self.getId(), sender.getRemoteNodeId(), key);
-        self.submit(new KeyDataReadInput(key))
+        final KeyDataReadInput read = new KeyDataReadInput(key);
+        self.submit(read)
                 .whenComplete((ignored, error) -> {
                     if (error != null) {
                         LOGGER.warn("{} CacheRead (key={}) did not commit ({}: {}) — replying NOT_LEADER (retryable)",
                                 self.getId(), key, error.getClass().getSimpleName(), error.getMessage());
                         sender.sendCacheReadResponse(new CacheReadResponse(request, CacheStatus.NOT_LEADER, false, null, null));
                     } else {
-                        // Committed AND applied: the reader's view is the log state at the
-                        // read's index (nothing applied between the read and the ack).
-                        final Function<String, Object> reader = self.cacheReader();
-                        final Object view = reader == null ? null : reader.apply(key);
-                        if (view instanceof KeyDataOutput output) {
+                        // READ-VALUE-PIN (KILL-LEADER-POSTMORTEM-2026-12-09): serve the
+                        // value the bridge pinned at THIS entry's apply position — the
+                        // state at the read's log index: every lower-index entry applied,
+                        // no higher-index one yet. NOT the live map sampled at ack time:
+                        // by then the WHOLE committed batch is applied, so a write at
+                        // j > i from the same batch is already in it — serving that is
+                        // exactly how the 2026-12-09 kill-leader read leaked a later
+                        // write's value into an earlier read.
+                        if (!read.hasServedValue()) {
+                            // Defensive: a successful completion means committed AND
+                            // applied, and the bridge pins every read entry it applies —
+                            // reaching here would mean the apply path was bypassed, in
+                            // which case no live-map guess is safe to serve. NOT_LEADER
+                            // is the retryable shape (the client rotates and retries).
+                            LOGGER.warn("{} CacheRead (key={}) committed but no value was pinned at apply — replying NOT_LEADER (retryable)",
+                                    self.getId(), key);
+                            sender.sendCacheReadResponse(new CacheReadResponse(request, CacheStatus.NOT_LEADER, false, null, null));
+                            return;
+                        }
+                        final KeyDataOutput output = read.getServedValue();
+                        if (output != null) {
                             LOGGER.debug("{} CacheRead (key={}) committed and applied — replying found", self.getId(), key);
                             sender.sendCacheReadResponse(new CacheReadResponse(request, CacheStatus.OK, true, output, null));
                         } else {

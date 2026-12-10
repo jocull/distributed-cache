@@ -4,6 +4,7 @@ import com.github.jocull.raftcache.lib.communication.KeyDataDeleteInput;
 import com.github.jocull.raftcache.lib.communication.KeyDataExpireInput;
 import com.github.jocull.raftcache.lib.communication.KeyDataFlushInput;
 import com.github.jocull.raftcache.lib.communication.KeyDataInput;
+import com.github.jocull.raftcache.lib.communication.KeyDataReadInput;
 import com.github.jocull.raftcache.lib.event.EventBus;
 import com.github.jocull.raftcache.lib.event.EventSubscriber;
 import com.github.jocull.raftcache.lib.raft.RaftLog;
@@ -145,6 +146,19 @@ public class StateMachineBridge extends EventSubscriber implements AutoCloseable
             // several-node shared bus) is safe under the replay guard above.
             partitionMap.flush();
             LOGGER.debug("Applied flush log @ index {} to the state machine", index);
+        } else if (entry instanceof KeyDataReadInput) {
+            // READS-VIA-RAFT (JEPSEN.md §6): the read entry mutates nothing — what it
+            // pins is its position. Capture the key's value HERE, on this apply thread,
+            // at exactly this index: every lower-index entry is already applied and no
+            // higher-index one yet, so this is the state at the read's log position. The
+            // leader's reply serves THIS captured value (KILL-LEADER-POSTMORTEM-2026-12-09:
+            // the whole batch is applied before the client futures are notified, so
+            // sampling the live map at ack time can reflect higher-index writes from this
+            // same batch — exactly how a read at index i served a write committed at
+            // j > i and broke linearizability).
+            final KeyDataReadInput input = (KeyDataReadInput) entry;
+            input.setServedValue(partitionMap.getData(input.getKey()).orElse(null));
+            LOGGER.debug("Applied read log @ index {} (key={}) — pinned served value", index, input.getKey());
         } else {
             // No state-machine handling for this entry type; acknowledge it by
             // advancing the applied index so later entries are not blocked behind it
