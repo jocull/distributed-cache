@@ -106,16 +106,28 @@
 
 ;; ── Nemesis branches (plain Clojure lists of op maps + gen/sleep) ───────────
 
+;; One kill → sleep → start → sleep cycle on a node. Each suite composes the
+;; number of cycles it wants, so `register-multi` (occasional) and
+;; `kill-leader` (repeated failover) are genuinely different workloads.
+(defn- kill-start-cycle [node]
+  [(assoc {:f :kill  :value node} :type :invoke)
+   (gen/sleep 3)
+   (assoc {:f :start :value node} :type :invoke)
+   (gen/sleep 3)])
+
+(defn- nemesis-kill-occasional []
+  "A single random-node kill/start cycle: enough failover to exercise one
+   leader election under concurrent traffic without dominating the run."
+  (kill-start-cycle (nth nodes (rand/long 5))))
+
 (defn- nemesis-kill-leader []
-  (let [n (rand/long 5)]
-    [(assoc {:f :kill  :value (nth nodes n)} :type :invoke)
-     (gen/sleep 3)
-     (assoc {:f :start :value (nth nodes n)} :type :invoke)
-     (gen/sleep 3)
-     (assoc {:f :kill  :value (nth nodes n)} :type :invoke)
-     (gen/sleep 3)
-     (assoc {:f :start :value (nth nodes n)} :type :invoke)
-     (gen/sleep 3)]))
+  "Repeated random-node kills: three kill/start cycles, each on a freshly
+   random node, so several leader elections fire back-to-back under load —
+   the kill-leader suite's failover gauntlet (vs register-multi's single
+   occasional kill)."
+  (vec (apply concat
+               (map kill-start-cycle
+                    (repeatedly 3 #(nth nodes (rand/long 5)))))))
 
 (defn- nemesis-partition-halves []
   [(assoc {:f :partition :value [:node1 :node2]} :type :invoke)
@@ -177,15 +189,17 @@
              nem/noop))
 
 (def register-multi
-  "5 keys, conc 10, occasional node kill."
+  "5 keys, conc 10, one occasional random-node kill."
   (base-test "register-multi" 10
              (gen/any
                (independent/concurrent-generator 2 [1 2 3 4 5] fgen)
-               (gen/nemesis (nemesis-kill-leader)))
+               (gen/nemesis (nemesis-kill-occasional)))
              nemy/base))
 
 (def kill-leader
-  "5 keys, conc 10, repeated random-node kills."
+  "5 keys, conc 10, repeated random-node kill/start — three cycles, each a
+   different random node (failover gauntlet; distinct from register-multi's
+   single occasional kill)."
   (base-test "kill-leader" 10
              (gen/any
                (independent/concurrent-generator 2 [1 2 3 4 5] fgen)

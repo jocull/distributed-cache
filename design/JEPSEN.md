@@ -180,8 +180,8 @@ Maven module (added to the root `pom.xml` `<modules>`; independent groupId
 | name | what it proves |
 |---|---|
 | `register` | single key, mixed W/R, no nemesis — baseline linearizability + harness sanity |
-| `register-multi` | 5 concurrent keys (group-size 2, concurrency 10), repeated random-node kill/start |
-| `kill-leader` | repeated random-node kill/start — failover under load, reads/writes survive |
+| `register-multi` | 5 concurrent keys (group-size 2, concurrency 10), single random-node kill/start (occasional) |
+| `kill-leader` | repeated random-node kill/start (three cycles, freshly random node each) — failover under load, reads/writes survive |
 | `partition-halves` | 2 v 3 partition (`[:node1 :node2]`) then heal, repeated twice — the stale-read gauntlet |
 | `partition-random` | one random node isolated (1 v 4) then heal, repeated — minority side fails reads (NOT_LEADER/no-quorum), never serves stale |
 | `mixed` | kills + partitions interleaved, 5 keys |
