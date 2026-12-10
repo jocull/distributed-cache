@@ -1,10 +1,12 @@
 (ns raftcache.tests
-  "Seven Jepsen test suites for RaftCache (design/JEPSEN.md §5).
+  "Nine Jepsen test suites for RaftCache (design/JEPSEN.md §5).
 
   Suites (in recommended run order):
     register           – 1 key, conc 1, no nemesis (baseline linearizability)
     register-multi     – 5 keys, conc 10, occasional kill
     kill-leader        – 5 keys, conc 10, repeated random-node kills
+    double-kill        – 5 keys, conc 10, two nodes killed concurrently (quorum edge)
+    churn              – 5 keys, conc 10, rapid kill/start flapping
     partition-halves   – 5 keys, conc 10, 2 v 3 partition then heal, repeat
     partition-random   – 5 keys, conc 10, single-node isolation then heal, repeat
     mixed              – 5 keys, conc 10, interleaved kills + partitions
@@ -129,6 +131,38 @@
                (map kill-start-cycle
                     (repeatedly 3 #(nth nodes (rand/long 5)))))))
 
+(defn- nemesis-double-kill []
+  "Quorum-edge failover: kill TWO distinct random nodes back-to-back, then
+   bring both back. Three of five remain — still a majority, but the thinnest
+   possible one — and two leadership transitions can race while the client is
+   mid-op. Harsher than kill-leader's sequential single-node kills: the client
+   must redirect to a new leader with two peers down at once, and any stale
+   read served from a demoted node is now likelier to survive long enough to
+   be observed."
+  (let [pairs (repeatedly 2 (fn [] (take 2 (shuffle nodes))))]
+    (vec (apply concat
+          (for [[a b] pairs]
+            [(assoc {:f :kill  :value a} :type :invoke)
+             (assoc {:f :kill  :value b} :type :invoke)
+             (gen/sleep 4)
+             (assoc {:f :start :value a} :type :invoke)
+             (assoc {:f :start :value b} :type :invoke)
+             (gen/sleep 4)])))))
+
+(defn- nemesis-churn []
+  "Rapid flapping: six quick kill/start cycles on random nodes with only
+   1-2 s of breathing room, so the cluster is almost permanently in the middle
+   of a leadership change. This drives the client's retry/redirect path and
+   the read-entry commit path harder than the 3-6 s spacing of the other
+   suites: ops must survive faster election churn than Raft's own timeouts."
+  (vec (apply concat
+        (repeatedly 6 (fn []
+                        (let [n (nth nodes (rand/long 5))]
+                          [(assoc {:f :kill  :value n} :type :invoke)
+                           (gen/sleep 1)
+                           (assoc {:f :start :value n} :type :invoke)
+                           (gen/sleep 2)]))))))
+
 (defn- nemesis-partition-halves []
   [(assoc {:f :partition :value [:node1 :node2]} :type :invoke)
    (gen/sleep 5)
@@ -206,6 +240,25 @@
                (gen/nemesis (nemesis-kill-leader)))
              nemy/base))
 
+(def double-kill
+  "5 keys, conc 10, two distinct nodes killed concurrently — the thinnest
+   possible quorum (3 of 5) must carry the run; two failovers can race."
+  (base-test "double-kill" 10
+             (gen/any
+               (independent/concurrent-generator 2 [1 2 3 4 5] fgen)
+               (gen/nemesis (nemesis-double-kill)))
+             nemy/base))
+
+(def churn
+  "5 keys, conc 10, six rapid kill/start flaps with 1-2 s spacing —
+   leadership changes faster than Raft's election timeout; the client's
+   retry/redirect path is the workload."
+  (base-test "churn" 10
+             (gen/any
+               (independent/concurrent-generator 2 [1 2 3 4 5] fgen)
+               (gen/nemesis (nemesis-churn)))
+             nemy/base))
+
 (def partition-halves
   "5 keys, conc 10, 2 v 3 partition then heal, twice."
   (base-test "partition-halves" 10
@@ -279,6 +332,8 @@
   {:register           register
    :register-multi     register-multi
    :kill-leader        kill-leader
+   :double-kill        double-kill
+   :churn              churn
    :partition-halves   partition-halves
    :partition-random   partition-random
    :mixed              mixed

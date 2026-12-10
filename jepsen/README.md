@@ -9,13 +9,15 @@ The spec behind this harness is [`design/JEPSEN.md`](../design/JEPSEN.md).
 
 ## What it covers
 
-Seven suites, all over the same 5-node cluster (`node1`–`node5`, quorum 3/5):
+Nine suites, all over the same 5-node cluster (`node1`–`node5`, quorum 3/5):
 
 | suite             | shape                                    | faults injected                          |
 |-------------------|------------------------------------------|------------------------------------------|
 | `register`        | 1 key, concurrency 1, 10 ops             | none (baseline)                          |
 | `register-multi`  | 5 keys, concurrency 10                   | occasional node kill/start               |
 | `kill-leader`     | 5 keys, concurrency 10                   | repeated random-node kill/start          |
+| `double-kill`     | 5 keys, concurrency 10                   | two nodes killed concurrently (quorum edge 3/5) |
+| `churn`           | 5 keys, concurrency 10                   | six rapid kill/start flaps (1-2 s spacing) |
 | `partition-halves`| 5 keys, concurrency 10                   | two 2 v 3 partition/heal cycles          |
 | `partition-random`| 5 keys, concurrency 10                   | two single-node isolation/heal cycles    |
 | `mixed`           | 5 keys, concurrency 10                   | interleaved kills + partitions           |
