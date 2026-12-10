@@ -1,0 +1,100 @@
+# raftcache — a 5-node Raft cluster for the Jepsen test suite (design/JEPSEN.md).
+#
+#   docker build -t raftcache .
+#   docker compose -f docker-compose.jepsen.yml up -d
+#   docker compose -f docker-compose.jepsen.yml ps
+#   docker compose -f docker-compose.jepsen.yml down      # wipes the cluster
+#
+# Why five nodes (and not three): with quorum 3/5, Jepsen nemeses can KILL a node
+# or PARTITION the minority side and the majority must keep committing — a 3-node
+# cluster survives a single-node kill but a 2-of-3 partition drops availability,
+# so the classic "kill the minority / partition 1v2" shapes are only visible as
+# total outages there. Five nodes makes liveness and safety independently testable:
+#   * kill one node            -> 4/5, quorum holds, all verbs must succeed
+#   * partition 1v4 / 2v3      -> minority side loses the leader (NOT_LEADER /
+#                                 election timeout -> typed :timeout failures),
+#                                 majority must keep serving — exactly the
+#                                 stale-read hole reads-via-Raft (§6) closes
+#   * full stop/start cycles   -> fresh incarnations rejoin by quorum re-replication
+#
+# State is in-memory (Raft-committed, not persisted to disk): killing a node
+# wipes ITS copy; the quorum re-replicates to any node that returns. A restarted
+# node is a FRESH INCARNATION (empty log) that adopts the cluster's state from
+# its peers — the same join path as a cold start. This is the documented,
+# deliberate durability contract of the service under test.
+#
+# Memory budget (host: 4 CPU / 7.9 GiB total, plus the unrelated web-scrape
+# container at ~1.5 GiB): five node JVMs capped at 320 MiB heap each
+# (5 x ~400 MiB RSS ceiling incl. metaspace/code/threads ≈ 2 GiB) + the Jepsen
+# harness JVM at ~1 GiB. Comfortably inside the ~4.5 GiB the host can lend us.
+
+services:
+  node1:
+    image: raftcache
+    command: ["--port", "9101", "--host", "0.0.0.0",
+              "--address", "node1:9101",
+              "--peers", "node2:9102,node3:9103,node4:9104,node5:9105",
+              "--id", "node-1"]
+    environment:
+      # Defer start until the topology names all peers, so the first election
+      # never sees a 1-of-1 self-majority (the documented split-brain startup
+      # window). Bounded: degrades to normal behavior after 10 s.
+      # Heap capped for the memory budget above; metaspace default (~1/4 of the
+      # 4 GiB JVM max is far larger than needed — cap it so the RSS ceiling is
+      # real on this small host).
+      JAVA_TOOL_OPTIONS: "-Xmx320m -Xms128m -XX:MaxMetaspaceSize=96m -Dnode.awaitPeersBeforeStart=true"
+    ports:
+      - "9101:9101"
+    networks: [raftcache-jepsen]
+
+  node2:
+    image: raftcache
+    command: ["--port", "9102", "--host", "0.0.0.0",
+              "--address", "node2:9102",
+              "--peers", "node1:9101,node3:9103,node4:9104,node5:9105",
+              "--id", "node-2"]
+    environment:
+      JAVA_TOOL_OPTIONS: "-Xmx320m -Xms128m -XX:MaxMetaspaceSize=96m -Dnode.awaitPeersBeforeStart=true"
+    ports:
+      - "9102:9102"
+    networks: [raftcache-jepsen]
+
+  node3:
+    image: raftcache
+    command: ["--port", "9103", "--host", "0.0.0.0",
+              "--address", "node3:9103",
+              "--peers", "node1:9101,node2:9102,node4:9104,node5:9105",
+              "--id", "node-3"]
+    environment:
+      JAVA_TOOL_OPTIONS: "-Xmx320m -Xms128m -XX:MaxMetaspaceSize=96m -Dnode.awaitPeersBeforeStart=true"
+    ports:
+      - "9103:9103"
+    networks: [raftcache-jepsen]
+
+  node4:
+    image: raftcache
+    command: ["--port", "9104", "--host", "0.0.0.0",
+              "--address", "node4:9104",
+              "--peers", "node1:9101,node2:9102,node3:9103,node5:9105",
+              "--id", "node-4"]
+    environment:
+      JAVA_TOOL_OPTIONS: "-Xmx320m -Xms128m -XX:MaxMetaspaceSize=96m -Dnode.awaitPeersBeforeStart=true"
+    ports:
+      - "9104:9104"
+    networks: [raftcache-jepsen]
+
+  node5:
+    image: raftcache
+    command: ["--port", "9105", "--host", "0.0.0.0",
+              "--address", "node5:9105",
+              "--peers", "node1:9101,node2:9102,node3:9103,node4:9104",
+              "--id", "node-5"]
+    environment:
+      JAVA_TOOL_OPTIONS: "-Xmx320m -Xms128m -XX:MaxMetaspaceSize=96m -Dnode.awaitPeersBeforeStart=true"
+    ports:
+      - "9105:9105"
+    networks: [raftcache-jepsen]
+
+networks:
+  raftcache-jepsen:
+    driver: bridge

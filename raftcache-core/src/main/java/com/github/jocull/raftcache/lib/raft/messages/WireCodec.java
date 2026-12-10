@@ -5,6 +5,7 @@ import com.github.jocull.raftcache.lib.communication.KeyDataExpireInput;
 import com.github.jocull.raftcache.lib.communication.KeyDataFlushInput;
 import com.github.jocull.raftcache.lib.communication.KeyDataInput;
 import com.github.jocull.raftcache.lib.communication.KeyDataOutput;
+import com.github.jocull.raftcache.lib.communication.KeyDataReadInput;
 import com.github.jocull.raftcache.lib.raft.NodeStates;
 import com.github.jocull.raftcache.lib.raft.middleware.Acknowledgement;
 import com.github.jocull.raftcache.lib.raft.middleware.Handshake;
@@ -122,7 +123,7 @@ public final class WireCodec {
         roundTrip(new PreVoteResponse(2, true));
         roundTrip(new AcknowledgeEntries(1, true, new TermIndex(1, 1L)));
         // The replication frame is the hot path that paid the cold cost — exercise it with
-        // ALL six RaftLog entry variants so every nested type (KeyData* payloads, String,
+        // ALL seven RaftLog entry variants so every nested type (KeyData* payloads, String,
         // membership) is class-loaded, not just the one the cluster happens to send first.
         roundTrip(new AppendEntries(1, new TermIndex(0, 0L), new TermIndex(1, 1L), List.of(
                 new AppendEntries.RaftLog(new TermIndex(1, 1L),
@@ -135,7 +136,10 @@ public final class WireCodec {
                         new KeyDataFlushInput()),
                 new AppendEntries.RaftLog(new TermIndex(1, 5L), "warm-string-entry"),
                 new AppendEntries.RaftLog(new TermIndex(1, 6L),
-                        clusterJoinSample()))));
+                        clusterJoinSample()),
+                // READS-VIA-RAFT (2026-12-09): the read-only entry variant.
+                new AppendEntries.RaftLog(new TermIndex(1, 7L),
+                        new KeyDataReadInput("warm")))));
         roundTrip(new InstallSnapshot(1, "warm", 1L, 1, 0L, new byte[]{1, 2, 3}, true));
         roundTrip(new InstallSnapshotResponse(1, 1L, 0L));
         roundTrip(new Handshake(new NodeAddress("loopback:1"), new NodeAddress("loopback:2")));
@@ -147,6 +151,10 @@ public final class WireCodec {
         roundTrip(new CacheWriteResponse(new Request(), CacheStatus.OK, new NodeAddress("loopback:1")));
         roundTrip(new CacheReadResponse(new Request(), true,
                 new KeyDataOutput("warm", Map.of("d", new byte[]{1}), 1L)));
+        // READS-VIA-RAFT (2026-12-09): the NOT_LEADER reply shape (found/value must be
+        // absent — the client rotates on the status, never trusts the payload).
+        roundTrip(new CacheReadResponse(new Request(), CacheStatus.NOT_LEADER, false, null,
+                new NodeAddress("loopback:3")));
         roundTrip(new CacheFlushRequest(new KeyDataFlushInput()));
         roundTrip(clusterJoinSample());
         // FAILOVER (2026-12-08, FAILOVER.md): the operator-initiated handover frame pair.
@@ -397,6 +405,13 @@ public final class WireCodec {
         return com.github.jocull.raftcache.lib.raft.messages.proto.KeyDataFlushInput.getDefaultInstance();
     }
 
+    // READS-VIA-RAFT (2026-12-09, JEPSEN.md §6): the read-only entry — key only.
+    private static com.github.jocull.raftcache.lib.raft.messages.proto.KeyDataReadInput toProto(KeyDataReadInput input) {
+        return com.github.jocull.raftcache.lib.raft.messages.proto.KeyDataReadInput.newBuilder()
+                .setKey(input.getKey())
+                .build();
+    }
+
     private static com.github.jocull.raftcache.lib.raft.messages.proto.KeyDataOutput toProto(KeyDataOutput output) {
         com.github.jocull.raftcache.lib.raft.messages.proto.KeyDataOutput.Builder builder =
                 com.github.jocull.raftcache.lib.raft.messages.proto.KeyDataOutput.newBuilder()
@@ -426,11 +441,14 @@ public final class WireCodec {
         } else if (value instanceof ClusterJoinRequest) {
             // MEMBERSHIP Stage 1 (OQ-2 = (a)): the replicated membership entry.
             builder.setClusterJoinRequest(toProto((ClusterJoinRequest) value));
+        } else if (value instanceof KeyDataReadInput) {
+            // READS-VIA-RAFT (2026-12-09, JEPSEN.md §6): the read-only entry.
+            builder.setKeyDataRead(toProto((KeyDataReadInput) value));
         } else {
             throw new IllegalArgumentException(
                     "Unsupported RaftLog entry type: " + value.getClass().getName()
                             + " — the state machine applies KeyDataInput / KeyDataDeleteInput /"
-                            + " KeyDataExpireInput / KeyDataFlushInput / String /"
+                            + " KeyDataExpireInput / KeyDataFlushInput / KeyDataReadInput / String /"
                             + " ClusterJoinRequest entries only (see wire.proto RaftLog.oneof entry)");
         }
         return builder.build();
@@ -614,9 +632,13 @@ public final class WireCodec {
         com.github.jocull.raftcache.lib.raft.messages.proto.CacheReadResponse.Builder builder =
                 com.github.jocull.raftcache.lib.raft.messages.proto.CacheReadResponse.newBuilder()
                         .setRequestId(response.getRequestId().toString())
-                        .setFound(response.isFound());
+                        .setFound(response.isFound())
+                        .setStatus(toProto(response.getStatus()));
         if (response.getValue() != null) {
             builder.setValue(toProto(response.getValue()));
+        }
+        if (response.getLeaderHint() != null) {
+            builder.setLeaderHint(toProto(response.getLeaderHint()));
         }
         return builder.build();
     }
@@ -725,8 +747,10 @@ public final class WireCodec {
 
     private static CacheReadResponse fromProto(com.github.jocull.raftcache.lib.raft.messages.proto.CacheReadResponse response) {
         return new CacheReadResponse(new Request(UUID.fromString(response.getRequestId())),
+                fromProto(response.getStatus()),
                 response.getFound(),
-                response.hasValue() ? fromProto(response.getValue()) : null);
+                response.hasValue() ? fromProto(response.getValue()) : null,
+                response.hasLeaderHint() ? fromProto(response.getLeaderHint()) : null);
     }
 
     // MEMBERSHIP Stage 1 (2026-11-27): the membership verb frame + its op discriminator.
@@ -857,6 +881,9 @@ public final class WireCodec {
             case CLUSTER_JOIN_REQUEST:
                 value = fromProto(entry.getClusterJoinRequest());
                 break;
+            case KEY_DATA_READ:
+                value = fromProto(entry.getKeyDataRead());
+                break;
             case ENTRY_NOT_SET:
             default:
                 throw new com.google.protobuf.InvalidProtocolBufferException(
@@ -871,6 +898,10 @@ public final class WireCodec {
 
     private static KeyDataDeleteInput fromProto(com.github.jocull.raftcache.lib.raft.messages.proto.KeyDataDeleteInput input) {
         return new KeyDataDeleteInput(input.getKey());
+    }
+
+    private static KeyDataReadInput fromProto(com.github.jocull.raftcache.lib.raft.messages.proto.KeyDataReadInput input) {
+        return new KeyDataReadInput(input.getKey());
     }
 
     private static KeyDataExpireInput fromProto(com.github.jocull.raftcache.lib.raft.messages.proto.KeyDataExpireInput input) {

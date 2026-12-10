@@ -159,17 +159,23 @@ public interface RaftNode {
     }
 
     /**
-     * Supplies this node's local state-machine view for remote cache reads
-     * (Client B §3.4, 2026-11-25): a function of key to the entry currently visible on this
+     * Supplies this node's state-machine view for remote cache reads (reads-via-Raft,
+     * JEPSEN.md §6, 2026-12-09): a function of key to the entry currently visible on this
      * node, or {@code null} when the key is not there. The value crosses as a loose
      * {@code Object} the same way {@link #setSnapshotSupplier(Supplier) snapshot payloads}
-     * do — the raft layer stays state-machine-agnostic, and a read handler that cannot name
-     * the supplied view replies "not found" (with a warning) instead of failing the link.
+     * do — the raft layer stays state-machine-agnostic.
      *
-     * <p>Default is a no-op: {@link RaftNode} implementations that carry no state machine to
-     * read (test doubles, middleware fakes) simply never have their {@link #cacheReader()
-     * reader} consulted, and cache reads reaching such a node reply "not found" (see
-     * {@code RaftNodeBehavior#onCacheRead}).
+     * <p>Only the LEADER's read handler consults it, and only AFTER the read's log entry
+     * has committed and applied — the commit-then-ack ordering guarantees the view is the
+     * log state at the read's index, so what it serves is a total-order position, not a
+     * local view. A leader whose reader is {@code null} (or whose view it cannot name)
+     * replies "not found"; a non-leader replying to a read at all answers NOT_LEADER
+     * instead (see {@code RaftNodeBehavior#onCacheRead} and
+     * {@code RaftNodeBehaviorLeader#onCacheRead}).
+     *
+     * <p>Default is a no-op: {@link RaftNode} implementations that carry no state machine
+     * to read (test doubles, middleware fakes) simply never have their {@link #cacheReader()
+     * reader} consulted.
      */
     default void setCacheReader(Function<String, Object> cacheReader) {
         // Intentionally empty: see above.
@@ -177,9 +183,10 @@ public interface RaftNode {
 
     /**
      * The cache reader installed via {@link #setCacheReader(Function)}, or {@code null}
-     * when this node has no state-machine view to read from. Readers must treat
-     * {@code null} as "no local view" and reply not-found rather than failing the request
-     * (a {@code null} ENTRY from the reader itself means "key absent on this node").
+     * when this node has no state-machine view to read from. The leader's read handler
+     * must treat {@code null} as "no view to resolve" and reply not-found rather than
+     * failing the request (a {@code null} ENTRY from the reader itself means "key absent
+     * at the resolved position").
      */
     default Function<String, Object> cacheReader() {
         return null;

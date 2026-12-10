@@ -1,0 +1,67 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- Jepsen test harness module (design/JEPSEN.md).
+     Packaging is pom on purpose: this module compiles nothing. It exists so
+     Maven resolves the full Clojure classpath (jepsen 0.3.16 + transitive deps
+     + the in-repo raftcache-client) offline, and the driver sources under
+     src/clj/ are loaded straight from the classpath by clojure.main:
+
+         cd jepsen
+         java -Xmx1g -cp "$(mvn -o -B -q dependency:build-classpath -Dmdep.outputFile=/dev/stdout)..." \
+             clojure.main -m raftcache.runner <suite>
+
+     The Clojure driver is source (not AOT-compiled): every contract in
+     design/JEPSEN.md §3 was verified against the 0.3.16 jars and the 0.1.9
+     generator/history sources, and source lets us iterate without a build step. -->
+<project xmlns="http://maven.apache.org/POM/4.0.0"
+         xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
+         xsi:schemaLocation="http://maven.apache.org/POM/4.0.0 http://maven.apache.org/xsd/maven-4.0.0.xsd">
+    <modelVersion>4.0.0</modelVersion>
+
+    <parent>
+        <groupId>com.github.jocull</groupId>
+        <artifactId>raftcache</artifactId>
+        <version>0.1-SNAPSHOT</version>
+    </parent>
+
+    <artifactId>raftcache-jepsen</artifactId>
+    <packaging>pom</packaging>
+
+    <properties>
+        <project.build.sourceEncoding>UTF-8</project.build.sourceEncoding>
+        <jepsen.version>0.3.16</jepsen.version>
+        <clojure.version>1.12.7</clojure.version>
+    </properties>
+
+    <!-- jepsen lives on Clojars, not Maven Central; declared here (not in the
+         root pom) so the product modules never need it. -->
+    <repositories>
+        <repository>
+            <id>clojars</id>
+            <url>https://repo.clojars.org</url>
+        </repository>
+    </repositories>
+
+    <dependencies>
+        <!-- Jepsen core: pulls jepsen.generator 0.1.9 / jepsen.history 0.1.9,
+             knossos 0.3.17, fressian, dom-top, etc. (all verified in ~/.m2). -->
+        <dependency>
+            <groupId>jepsen</groupId>
+            <artifactId>jepsen</artifactId>
+            <version>${jepsen.version}</version>
+        </dependency>
+        <!-- Clojure runtime (jepsen depends on it; pinned explicitly so the
+             classpath is stable if jepsen ever relaxes its floor). -->
+        <dependency>
+            <groupId>org.clojure</groupId>
+            <artifactId>clojure</artifactId>
+            <version>${clojure.version}</version>
+        </dependency>
+        <!-- The RaftCache client library the driver talks to. Version from the
+             root dependencyManagement (in-repo GAV). Rebuild + `mvn install`
+             after product-side changes. -->
+        <dependency>
+            <groupId>com.github.jocull</groupId>
+            <artifactId>raftcache-client</artifactId>
+        </dependency>
+    </dependencies>
+</project>

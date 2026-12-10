@@ -187,11 +187,13 @@ class ClientBWireServiceTest {
                         "c3: node " + i + " must read the key as expired on its checked-read path");
             }
 
-            // And the wire read agrees with the facade's checked view — same local-serving
-            // path (B §4.3), expired entries are absent reads, not errors.
+            // And the wire read agrees with the facade's checked view — reads-via-Raft
+            // (JEPSEN.md §6): the leader commits the read entry, and at the resolved
+            // position the expired entry is absent; an expired read is a miss, not an error.
             try (ClientConnection client = openClient(kit, leader)) {
                 final CacheReadResponse response = client.sendCacheRead(new CacheReadRequest("ttl-key"))
                         .get(WAIT_SECONDS, UNIT);
+                assertEquals(CacheStatus.OK, response.getStatus(), "c3: a committed read acks OK");
                 assertFalse(response.isFound(), "c3: the expired key must be a wire read miss");
                 assertNull(response.getValue(), "c3: no value on a miss");
             }
@@ -199,7 +201,7 @@ class ClientBWireServiceTest {
     }
 
     @Test
-    void c4ClientReadServesTheLocalView() throws Exception {
+    void c4ReadIsARaftCommittedPosition() throws Exception {
         try (ClusterKit kit = new ClusterKit()) {
             final RaftNode leader = kit.awaitLeader("c4: no leader before the writes", WAIT_SECONDS, UNIT);
             final int leaderIdx = kit.indexOf(leader);
@@ -213,10 +215,12 @@ class ClientBWireServiceTest {
                         .sendCachePut(new CachePutRequest(new KeyDataInput("read-key", Map.of("a", a, "b", b))))
                         .get(WAIT_SECONDS, UNIT).getStatus(), "c4: the seed PUT must ack OK");
 
-                // Hit over the wire: the reply carries the entry itself (key + data), not a
-                // status flag alone.
+                // Hit over the wire: the reply carries the entry itself (key + data) plus
+                // the OK status — the read committed through the log (reads-via-Raft,
+                // JEPSEN.md §6), so read-your-own-write holds the moment the reply lands.
                 final CacheReadResponse hit = client.sendCacheRead(new CacheReadRequest("read-key"))
                         .get(WAIT_SECONDS, UNIT);
+                assertEquals(CacheStatus.OK, hit.getStatus(), "c4: a committed leader read acks OK");
                 assertTrue(hit.isFound(), "c4: the wire read must find the key it just wrote (read-your-own-write)");
                 final KeyDataOutput value = hit.getValue();
                 assertNotNull(value, "c4: a hit carries its value");
@@ -225,22 +229,30 @@ class ClientBWireServiceTest {
                 assertArrayEquals(a, value.getData().get("a"), "c4: value of data key a");
                 assertArrayEquals(b, value.getData().get("b"), "c4: value of data key b");
 
-                // Miss over the wire: not-found, no value — a reply, not an error.
+                // Miss over the wire: a committed read position at which the key is absent —
+                // not-found, no value, OK status: a reply, not an error.
                 final CacheReadResponse miss = client.sendCacheRead(new CacheReadRequest("never-written"))
                         .get(WAIT_SECONDS, UNIT);
+                assertEquals(CacheStatus.OK, miss.getStatus(), "c4: a committed miss still acks OK");
                 assertFalse(miss.isFound(), "c4: an absent key must miss");
                 assertNull(miss.getValue(), "c4: no value on a miss");
             }
 
-            // Local-serving (B §4.3): once the seed has converged, even a FOLLOWER answers
-            // with its own replicated view.
+            // THE BAR (mutation proof, JEPSEN.md §6): once the seed has converged, a
+            // FOLLOWER must REFUSE the read with a typed NOT_LEADER and no payload — not
+            // serve its local view. The demoted-leader local view is the stale-read hole
+            // this change closes; a regression that reinstates local-serving fails here.
             final long index = kit.cache(leaderIdx).getLastAppliedIndex();
             kit.awaitAppliedAll(index, "c4: the seed PUT not applied on every node", WAIT_SECONDS, UNIT);
             try (ClientConnection followerClient = openClient(kit, follower)) {
-                final CacheReadResponse hit = followerClient.sendCacheRead(new CacheReadRequest("read-key"))
+                final CacheReadResponse refused = followerClient.sendCacheRead(new CacheReadRequest("read-key"))
                         .get(WAIT_SECONDS, UNIT);
-                assertTrue(hit.isFound(), "c4: the follower serves its replicated local view");
-                assertArrayEquals(b, hit.getValue().getData().get("b"), "c4: follower value of data key b");
+                assertEquals(CacheStatus.NOT_LEADER, refused.getStatus(),
+                        "c4: a follower must refuse the read with NOT_LEADER, not serve its local view");
+                assertFalse(refused.isFound(), "c4: a NOT_LEADER reply carries no found flag");
+                assertNull(refused.getValue(), "c4: a NOT_LEADER reply carries no value");
+                assertEquals(leader.getNodeAddress(), refused.getLeaderHint(),
+                        "c4: the hint names the leader the follower's view knows");
             }
         }
     }

@@ -20,6 +20,11 @@
         <module>raftcache-client</module>
         <module>raftcache-server</module>
         <module>raftcache-cli</module>
+        <!-- Jepsen test harness: a dependency-only module (packaging=pom, no compiled
+             code) that pulls jepsen 0.3.16 + raftcache-client from Maven, so the
+             Clojure driver under jepsen/src/clj runs against the installed jars.
+             Not part of the product build gate (design/JEPSEN.md §7). -->
+        <module>jepsen</module>
     </modules>
 
     <properties>

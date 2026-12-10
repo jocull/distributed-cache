@@ -1,0 +1,142 @@
+# Jepsen test harness
+
+A [Jepsen](https://github.com/jepsen-io/jepsen) suite that tests **RaftCache** for
+**linearizability** on a live 5-node Docker cluster, under node kills and network
+partitions. It reports the consistency verdict as the pass/fail gate, plus
+informational throughput and latency numbers (no SLA).
+
+The spec behind this harness is [`design/JEPSEN.md`](../design/JEPSEN.md).
+
+## What it covers
+
+Seven suites, all over the same 5-node cluster (`node1`–`node5`, quorum 3/5):
+
+| suite             | shape                                    | faults injected                          |
+|-------------------|------------------------------------------|------------------------------------------|
+| `register`        | 1 key, concurrency 1, 10 ops             | none (baseline)                          |
+| `register-multi`  | 5 keys, concurrency 10                   | occasional node kill/start               |
+| `kill-leader`     | 5 keys, concurrency 10                   | repeated random-node kill/start          |
+| `partition-halves`| 5 keys, concurrency 10                   | two 2 v 3 partition/heal cycles          |
+| `partition-random`| 5 keys, concurrency 10                   | two single-node isolation/heal cycles    |
+| `mixed`           | 5 keys, concurrency 10                   | interleaved kills + partitions           |
+| `soak`            | 5 keys, concurrency 10, 20 ops/key (100) | long: 8 kill/start + 2 partition/heal    |
+
+**The bar (pass/fail):** WGL linearizability over the Knossos `Register` model,
+checked **per key**. It validates both the writes *and* the values reads return,
+so a stale-after-write or never-written value is flagged as invalid. Liveness is
+enforced by the client (ops retry to `:ok`; a `:fail` data op may never reach the
+history).
+
+**Informational (never the gate):** throughput (ops/s) and latency quantiles,
+recorded per suite under `:results.perf`. The perf checker always reports
+`:valid? true` by construction, so it can never flip the verdict.
+
+## Negative control (proof the gate is not a no-op)
+
+`negctl` feeds two hand-built single-key histories through the *same*
+`tests/checker` object the suites use — no cluster required:
+
+- `negctl-stale` — write 100 → write 200 → read returns **100** (stale). The
+  read's `:invoke` is strictly after the second write's `:ok`, so no
+  linearization can justify that value: the bar **must** return
+  `:valid? false`.
+- `negctl-valid` — the identical shape with a legitimate read of 200: the bar
+  **must** return `:valid? true`.
+
+```sh
+java -Xmx1g -cp "$CP" clojure.main -m raftcache.runner negctl   # exit 0 iff both assertions hold
+```
+
+Passing both at once is the negative control from `design/JEPSEN.md`'s
+definition of done ("product mutations that reintroduce a stale read are
+caught"): it fails if the gate passes everything, fails everything, or silently
+degrades to `:valid? :unknown` (the state `check-safe` reports when a checker
+throws).
+
+## Prerequisites
+
+- Java 17 and Maven (both offline — the build uses `mvn -o`)
+- Docker, with `docker compose` available
+- `sudo` access (the nemesis applies faults from the host via `docker` + `nsenter`)
+
+## Quick start
+
+From the repo root:
+
+```sh
+# 1. Build the image and start the 5-node cluster
+docker build -t raftcache .
+docker compose -f docker-compose.jepsen.yml up -d
+docker compose -f docker-compose.jepsen.yml ps
+
+# 2. Run the suites (from the jepsen/ directory)
+cd jepsen
+CP="$(mvn -o -B -q dependency:build-classpath -Dmdep.outputFile=/dev/stdout 2>/dev/null):$PWD/src/clj"
+java -Xmx1g -cp "$CP" clojure.main -m raftcache.runner all
+
+# 3. Generate the report (exits 0 iff every suite is green)
+python3 report_gen.py
+```
+
+`all` runs all seven suites in order and prints `ALL SUITES COMPLETE: GREEN` (or
+`RED`) at the end. Run one suite in isolation by replacing `all` with its name,
+e.g. `register`, `kill-leader`, `soak`. `negctl` runs the cluster-free negative
+control described above.
+
+**Exit codes:** `0` = validated (or negative control passed), `1` = not valid,
+`2` = usage error.
+
+## Commands
+
+Build the classpath once (from the `jepsen/` directory):
+
+```sh
+cd jepsen
+CP="$(mvn -o -B -q dependency:build-classpath -Dmdep.outputFile=/dev/stdout 2>/dev/null):$PWD/src/clj"
+```
+
+Run a single suite (or `all`):
+
+```sh
+java -Xmx1g -cp "$CP" clojure.main -m raftcache.runner register
+java -Xmx1g -cp "$CP" clojure.main -m raftcache.runner all
+```
+
+Regenerate the Markdown report from the on-disk evidence:
+
+```sh
+python3 report_gen.py        # rewrites REPORT.md; exit 0 green / 1 red
+```
+
+Cluster lifecycle (from the repo root):
+
+```sh
+docker compose -f docker-compose.jepsen.yml ps    # status
+docker compose -f docker-compose.jepsen.yml down  # tear down (wipes the cluster)
+```
+
+## Reading the results
+
+- **Live output** — `runner.clj` pretty-prints each suite's full result map,
+  including the `:linearizability` verdict and `:perf` stats.
+- **`REPORT.md`** — the rendered report: a verdict line, a summary table, and a
+  per-suite detail section (latency quantiles, a throughput-over-time window
+  table, and the completion mix).
+- **Raw evidence** — every suite leaves its history and result on disk under
+  `jepsen/jepsen-data/<suite>/latest/` (gitignored):
+  - `results.edn` — the checker's verdict and perf stats.
+  - `history.edn` — the timestamped op history WGL analyzed.
+
+`report_gen.py` re-derives the verdict directly from `results.edn`, so the report
+and exit code are the gate: it fails (exit 1) if any suite is missing, invalid, or
+carries failures.
+
+## Notes
+
+- **`run` vs `data span`.** In the report, `run` is the full wall-clock span of
+  the suite (including fault injection); `data span` is the window over which data
+  ops were issued and is the basis for the throughput/latency numbers. Under
+  sustained faults the clients block-retry, so the two differ — most visibly in
+  `soak`, which runs ~85 s of faults against a ~0.5 s data span.
+- **Fault ops** are counted for context only; they carry no read/write semantics
+  and are stripped before WGL runs, so they do not affect the consistency verdict.

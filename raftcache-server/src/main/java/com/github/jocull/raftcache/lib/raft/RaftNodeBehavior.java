@@ -8,6 +8,7 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 import java.util.List;
+import java.util.Optional;
 import java.util.concurrent.CompletableFuture;
 import java.util.function.Function;
 import java.util.stream.Collectors;
@@ -363,6 +364,16 @@ abstract class RaftNodeBehavior implements NodeCommunicationReceiver {
     }
 
     /**
+     * The leader this node's OWN view names, when it does (JEPSEN.md §6 hardening, 2026-12-09):
+     * a follower installs it from AppendEntries, so the NOT_LEADER reply's hint can be
+     * resolved with ZERO RPC instead of a whole-cluster poll. Overridden by
+     * {@link RaftNodeBehaviorFollower}; the other roles name no leader from their own view.
+     */
+    Optional<String> knownLeaderId() {
+        return Optional.empty();
+    }
+
+    /**
      * The NOT_LEADER reply's leader hint (C §5 DECISION, 2026-11-25 — Redirect variant):
      * this node's current leader view, resolved ASYNCHRONOUSLY — the node executor runs
      * the fan-out, so the dispatch thread that invoked the handler never blocks (no
@@ -370,8 +381,30 @@ abstract class RaftNodeBehavior implements NodeCommunicationReceiver {
      * {@link NodeAddress} so a remote client can re-target immediately instead of
      * re-discovering; when the view names no leader (or resolution itself fails) the hint
      * is {@code null} and the client falls back to re-discovery.
+     *
+     * <p>JEPSEN.md §6 hardening (2026-12-09): a node that already KNOWS its leader
+     * (a follower, via AppendEntries) resolves the hint straight from the local topology
+     * view — zero RPC, and immune to the whole-cluster state poll failing all-or-nothing
+     * on any single non-responding connection (a killed peer whose 5 s request timeout
+     * fires, or a client side that never answers a {@code StateRequest} at all). The
+     * tolerant cluster poll is the fallback for roles with no local leader (a candidate)
+     * or a stale/unresolvable one.
      */
     private CompletableFuture<NodeAddress> leaderHint() {
+        final Optional<String> localLeader = knownLeaderId();
+        if (localLeader.isPresent()) {
+            final String leaderId = localLeader.get();
+            final NodeAddress resolved = self.clusterTopology.getTopology().stream()
+                    .filter(i -> leaderId.equals(i.getId()))
+                    .map(NodeIdentifier::getNodeAddress)
+                    .findFirst()
+                    .orElse(null);
+            if (resolved != null) {
+                return CompletableFuture.completedFuture(resolved);
+            }
+            // Known leader id but no address in the topology view (a peer never
+            // introduced/announced it): fall through to the cluster poll below.
+        }
         return self.getLeader()
                 .thenApply(opt -> opt
                         .map(s -> s.getIdentifier().getNodeAddress())
@@ -425,40 +458,24 @@ abstract class RaftNodeBehavior implements NodeCommunicationReceiver {
     }
 
     /**
-     * Client B §3.4 (2026-11-25, B2): a cache read is served from this node's LOCAL
-     * state-machine view when one is wired (the facade's {@code setCacheReader} seam):
-     * the entry currently visible here, or not-found when the key is absent. A node with
-     * no reader, or whose reader yields a view a cache handler cannot name, replies
-     * not-found rather than failing the link — reads are best-effort and
-     * local-serving first (B §4.3), so a follower (or a laggard view) may serve a value
-     * that slightly trails a very recent leader write; that's the eventual-consistency
-     * trade of LWW reads, not a defect (B §4.5). An absent key is a normal, high-frequency
-     * miss under read-mixed load, so it logs at DEBUG; the two genuine fault signals
-     * (no reader wired, or a view a handler cannot name) stay at WARN.
+     * READS-VIA-RAFT (JEPSEN.md §6, 2026-12-09): a cache read reaching a node that is NOT
+     * the leader is a typed retryable error — the leader alone can commit the read entry,
+     * and only a committed read has a position in the total order (commit index ⇒ value).
+     * A local-serving reply here is exactly the stale-read hole this change closes: a
+     * demoted-but-undiscovered leader (or any lagging follower) would serve its own view,
+     * which may trail the log the cluster has already agreed on.
+     *
+     * <p>Reply NOT_LEADER (and warn), with a leader hint when this node's view names one
+     * ({@link #leaderHint()}), mirroring the write verbs' contract; the client abandons
+     * the leadership claim and rotates to the next candidate. The leader-side handler
+     * overrides this and commits the read instead ({@code RaftNodeBehaviorLeader}).
      */
     @Override
     public void onCacheRead(NodeConnectionOutbound sender, CacheReadRequest request) {
-        final Function<String, Object> reader = self.cacheReader();
-        if (reader == null) {
-            LOGGER.warn("{} CacheReadRequest from {} (key={}) reaches a node with no wired cache reader; replying not-found",
-                    self.getId(), sender.getRemoteNodeId(), request.getKey());
-            sender.sendCacheReadResponse(new CacheReadResponse(request, false, null));
-            return;
-        }
-        final Object view = reader.apply(request.getKey());
-        if (view == null) {
-            LOGGER.debug("{} CacheReadRequest from {} (key={}) — absent from local view; replying not-found",
-                    self.getId(), sender.getRemoteNodeId(), request.getKey());
-            sender.sendCacheReadResponse(new CacheReadResponse(request, false, null));
-            return;
-        }
-        if (!(view instanceof KeyDataOutput output)) {
-            LOGGER.warn("{} CacheReadRequest from {} (key={}) produced a view of type {} — no cache handler can serve it; replying not-found",
-                    self.getId(), sender.getRemoteNodeId(), request.getKey(), view.getClass().getName());
-            sender.sendCacheReadResponse(new CacheReadResponse(request, false, null));
-            return;
-        }
-        sender.sendCacheReadResponse(new CacheReadResponse(request, true, output));
+        LOGGER.warn("{} CacheReadRequest from {} (key={}) — {} does not serve reads; replying NOT_LEADER (leader hint when discoverable)",
+                self.getId(), sender.getRemoteNodeId(), request.getKey(), state);
+        leaderHint().thenAccept(hint ->
+                sender.sendCacheReadResponse(new CacheReadResponse(request, CacheStatus.NOT_LEADER, false, null, hint)));
     }
 
     /**

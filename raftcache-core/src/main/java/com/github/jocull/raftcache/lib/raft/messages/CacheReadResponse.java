@@ -1,21 +1,56 @@
 package com.github.jocull.raftcache.lib.raft.messages;
 
 import com.github.jocull.raftcache.lib.communication.KeyDataOutput;
+import com.github.jocull.raftcache.lib.topology.NodeAddress;
 
 import java.io.Serializable;
 
 public class CacheReadResponse extends Response implements Serializable {
     private static final long serialVersionUID = 1L;
 
+    private final CacheStatus status;
     private final boolean found;
     private final KeyDataOutput value;
+    private final NodeAddress leaderHint;
 
-    // `value` is null when {@code found} is false (the key is not in this node's local
-    // view — B §4.3 local-serving reads); when found it carries key + data + version.
-    public CacheReadResponse(Request request, boolean found, KeyDataOutput value) {
+    /**
+     * Full constructor (JEPSEN.md §6, 2026-12-09, reads-via-Raft).
+     *
+     * <p>{@code status} is {@link CacheStatus#OK} when this reply resolved a read position
+     * (commit + apply done) — {@code found}/{@code value} then carry the answer; it is
+     * {@link CacheStatus#NOT_LEADER} when this node could not commit the read (stepped down,
+     * or minority side of a partition) — in which case {@code found} MUST be {@code false}
+     * and {@code value} MUST be {@code null}: the client must abandon the leadership claim
+     * and retry on another candidate, never trusting the payload.
+     *
+     * <p>{@code leaderHint} is nullable, mirroring {@link CacheWriteResponse}.
+     */
+    public CacheReadResponse(Request request, CacheStatus status, boolean found,
+                             KeyDataOutput value, NodeAddress leaderHint) {
         super(request);
+        this.status = status;
         this.found = found;
         this.value = value;
+        this.leaderHint = leaderHint;
+    }
+
+    // Legacy 3-arg form: pre-reads-via-Raft local-serving replies (legacy test doubles,
+    // old peers). Status stays UNSPECIFIED, which the client treats as "trust found/value"
+    // — the wire's documented legacy semantics.
+    public CacheReadResponse(Request request, boolean found, KeyDataOutput value) {
+        this(request, CacheStatus.UNSPECIFIED, found, value, null);
+    }
+
+    public CacheStatus getStatus() {
+        return status;
+    }
+
+    /**
+     * True when this node could not commit the read and the client must rotate to the next
+     * candidate (abandoning the leadership claim), never trusting {@link #isFound()}.
+     */
+    public boolean isNotLeader() {
+        return status == CacheStatus.NOT_LEADER;
     }
 
     public boolean isFound() {
@@ -26,11 +61,17 @@ public class CacheReadResponse extends Response implements Serializable {
         return value;
     }
 
+    public NodeAddress getLeaderHint() {
+        return leaderHint;
+    }
+
     @Override
     public String toString() {
         return "CacheReadResponse{" +
-                "found=" + found +
+                "status=" + status +
+                ", found=" + found +
                 ", value=" + value +
+                ", leaderHint=" + leaderHint +
                 "} " + super.toString();
     }
 }

@@ -239,18 +239,26 @@ public final class RemoteCacheClient implements AutoCloseable {
     }
 
     /**
-     * Reads {@code key}. Local-serving (B §4.3): served from whichever node answers — the
-     * confirmed leader when one is known (read-your-own-write preference), otherwise the
-     * bootstrap nodes. An absent or already-expired key is an EMPTY optional, not an error.
+     * Reads {@code key} (JEPSEN.md §6, reads-via-Raft, 2026-12-09): the value at a
+     * COMMITTED position in the replicated log — only the leader can commit the read
+     * entry, so a read that lands on a non-leader is a typed NOT_LEADER reply, and this
+     * call abandons the leadership claim and re-targets: straight to the leader the reply
+     * NAMES when it does (the Redirect fast path — the only way a client bootstrapped on
+     * a single follower ever reaches a leader), else to the next candidate like a failed
+     * hop. A reply whose status is NOT_LEADER is NEVER trusted for its payload —
+     * {@code found}/{@code value} carry no meaning there. Each node is dialed at most
+     * once per call (the B §3.5 anti-loop bound), so the rotation terminates.
+     *
+     * <p>An absent or already-expired key (at the resolved read position) is an EMPTY
+     * optional, not an error. Only when every known candidate has failed or refused does
+     * the call surface the last hop's TYPED failure; a subsequent call re-discovers.
      *
      * <p>Leader-failure recovery (2026-12-05): a read the confirmed leader never answers —
-     * a silent partition, a hung process — must not PIN the client to that node. On a failed
-     * hop the leadership claim is abandoned (and, when the hop timed out, the cached side
-     * is dropped — the request went out and never came back, so the side or the peer behind
-     * it is suspect: the same hygiene as the write path), and the SAME call rotates to the
-     * next known candidate — the confirmed leader first, then the bootstrap order, each node
-     * at most once (the B §3.5 anti-loop bound). Only when every candidate has failed does
-     * the call surface the last hop's TYPED failure; a subsequent call re-discovers.
+     * a silent partition, a hung process — must not PIN the client to that node. When the
+     * hop timed out the cached side is also dropped — the request went out and never came
+     * back, so the side or the peer behind it is suspect (the same hygiene as the write
+     * path). The confirmed leader is the FIRST candidate (read-your-own-write preference);
+     * then the bootstrap order.
      */
     public CompletableFuture<Optional<KeyDataOutput>> get(String key) {
         if (key == null) {
@@ -293,6 +301,29 @@ public final class RemoteCacheClient implements AutoCloseable {
                     ? lastFailure
                     : new NoLeaderException("No candidate node to serve the read — retry"));
         }
+        return readHop(key, candidates, target, tried, lastFailure);
+    }
+
+    /**
+     * One dial of {@link #get(String)}: send the read to {@code target} and return its
+     * decoded reply; on a failed hop abandon the leadership claim, drop the cached side
+     * when the hop timed out, and rotate to the next candidate — or surface
+     * {@code lastFailure} as the typed terminal error when none remain.
+     *
+     * <p>NOT_LEADER with a usable leader hint takes the Redirect fast path (mirroring
+     * {@link #attemptWrite}): the reply NAMES the only node that can commit this read, so
+     * re-target straight to it — even when it is NOT among this client's own candidates.
+     * Without this, a client bootstrapped on a single follower would rotate on that
+     * follower forever and never reach the leader. Each distinct node is dialed at most
+     * once per verb call (marked in {@code tried} on entry — the B §3.5 anti-loop bound),
+     * so the redirect chain terminates.
+     */
+    private CompletableFuture<Optional<KeyDataOutput>> readHop(String key,
+                                                               List<NodeAddress> candidates,
+                                                               NodeAddress target,
+                                                               Set<NodeAddress> tried,
+                                                               RuntimeException lastFailure) {
+        tried.add(target);
         final CompletableFuture<Response> sent;
         try {
             sent = sendTo(target, new CacheReadRequest(key));
@@ -307,6 +338,29 @@ public final class RemoteCacheClient implements AutoCloseable {
         return sent.handle((response, failure) -> {
             if (failure == null) {
                 final CacheReadResponse reply = (CacheReadResponse) response;
+                if (reply.isNotLeader()) {
+                    // READS-VIA-RAFT (JEPSEN.md §6): this node could not commit the read —
+                    // its found/value carry NO meaning (a read's position is a leader-only
+                    // property: a committed index in the total order). Abandon the
+                    // leadership claim; never trust the payload.
+                    abandonLeaderIf(target);
+                    final NodeAddress hint = reply.getLeaderHint();
+                    if (hint != null && !tried.contains(hint)) {
+                        // REDIRECT (JEPSEN.md §6, mirroring attemptWrite's C §5 fast path):
+                        // the reply NAMES the leader — re-target straight to it, even when
+                        // it is outside this client's bootstrap list (a single-follower
+                        // bootstrap would otherwise never find a leader to commit the read).
+                        currentLeader.set(hint);
+                        LOGGER.debug("Read of {} from {} replied NOT_LEADER naming leader {}; re-targeting",
+                                key, target, hint);
+                        return readHop(key, candidates, hint, tried, lastFailure);
+                    }
+                    LOGGER.debug("Read of {} from {} replied NOT_LEADER (hint={}); rotating to the next candidate",
+                            key, target, hint);
+                    return attemptRead(key, candidates, tried, new NoLeaderException(
+                            "Node " + target + " refused to commit the read of " + key
+                                    + " (not the leader) — a leader may be electing; retry"));
+                }
                 return CompletableFuture.<Optional<KeyDataOutput>>completedFuture(
                         reply.isFound() ? Optional.ofNullable(reply.getValue()) : Optional.empty());
             }

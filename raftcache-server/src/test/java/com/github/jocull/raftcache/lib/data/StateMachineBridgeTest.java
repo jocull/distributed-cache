@@ -6,6 +6,7 @@ import com.github.jocull.raftcache.lib.communication.KeyDataExpireInput;
 import com.github.jocull.raftcache.lib.communication.KeyDataFlushInput;
 import com.github.jocull.raftcache.lib.communication.KeyDataInput;
 import com.github.jocull.raftcache.lib.communication.KeyDataOutput;
+import com.github.jocull.raftcache.lib.communication.KeyDataReadInput;
 import com.github.jocull.raftcache.lib.event.EventBus;
 import com.github.jocull.raftcache.lib.event.events.SetDataEvent;
 import com.github.jocull.raftcache.lib.raft.RaftLog;
@@ -339,6 +340,79 @@ public class StateMachineBridgeTest {
         final long versionAfter = partitionMap.getData("key1").orElseThrow().getVersion();
         assertTrue(versionAfter > versionBefore,
                 "The shared version counter must stay monotonic across a flush");
+    }
+
+    // ---- READ-VALUE-PIN (KILL-LEADER-POSTMORTEM-2026-12-09) ----
+    //
+    // The commit path applies the WHOLE committed batch before completing the client
+    // futures, so at "ack time" every entry in the batch is already in the live map.
+    // A read entry must therefore pin the state at ITS OWN index — every lower-index
+    // entry applied, no higher-index one yet — and the leader's reply serves that
+    // pinned value, never the live map sampled at ack time. That is exactly the
+    // mechanism by which the 2026-12-09 kill-leader read at index i served a write
+    // committed at j > i in the same batch and broke linearizability.
+
+    @Test
+    void testReadEntryPinsTheStateAtItsOwnIndexNotTheEndOfTheBatch() {
+        // put -> read -> put in one committed batch (the postmortem shape):
+        final KeyDataReadInput read = new KeyDataReadInput("key1");
+        commit(new RaftLog<>(new TermIndex(1, 1), input("key1", "value1")),
+                new RaftLog<>(new TermIndex(1, 2), read),
+                new RaftLog<>(new TermIndex(1, 3), input("key1", "value2")));
+
+        // At "ack time" the live map already carries the HIGHER-index write:
+        assertArrayEquals("value2".getBytes(StandardCharsets.UTF_8),
+                partitionMap.getData("key1").orElseThrow().getData().get("value"),
+                "Setup: the whole batch must be applied by now");
+
+        // But the read entry pinned the state at ITS index — the lower-index put, not
+        // the higher-index one (serving the latter is the linearizability violation):
+        assertTrue(read.hasServedValue(), "The read entry's apply must pin a served value");
+        final KeyDataOutput pinned = read.getServedValue();
+        assertArrayEquals("value1".getBytes(StandardCharsets.UTF_8), pinned.getData().get("value"),
+                "The read at index 2 must pin the state at index 2, not the end of the batch");
+
+        assertEquals(3L, bridge.getLastAppliedIndex(), "The read entry must still advance the applied index");
+    }
+
+    @Test
+    void testReadOfAbsentKeyPinsAnExplicitAbsence() {
+        // "Not found" is a captured value too: the state at the read's index, not the
+        // live map at ack time (a later-index put must not leak into it).
+        final KeyDataReadInput read = new KeyDataReadInput("never-written");
+        commit(new RaftLog<>(new TermIndex(1, 1), read),
+                new RaftLog<>(new TermIndex(1, 2), input("never-written", "value1")));
+
+        assertTrue(read.hasServedValue(), "A read of an absent key must still pin a value (absence is a state)");
+        assertNull(read.getServedValue(), "The read's index predates the put, so the pinned value is absent");
+        assertTrue(partitionMap.getData("never-written").isPresent(), "The later-index put must be applied to the live map");
+    }
+
+    @Test
+    void testReplayedReadEntryDoesNotOverwriteThePinnedValue() {
+        // put -> read, then the live map moves on (a newer put), then the SAME batch is
+        // re-delivered (a shared in-process bus emits every node's commit): the replay
+        // guard must skip the re-delivered read, leaving the original pin intact.
+        final KeyDataReadInput read = new KeyDataReadInput("key1");
+        commit(new RaftLog<>(new TermIndex(1, 1), input("key1", "v1")),
+                new RaftLog<>(new TermIndex(1, 2), read));
+        final KeyDataOutput pinned = read.getServedValue();
+        assertArrayEquals("v1".getBytes(StandardCharsets.UTF_8), pinned.getData().get("value"),
+                "Setup: the read pinned the state at its index");
+        final long pinnedVersion = pinned.getVersion();
+
+        commit(new RaftLog<>(new TermIndex(1, 3), input("key1", "v2")));
+        commit(new RaftLog<>(new TermIndex(1, 1), input("key1", "v1")),
+                new RaftLog<>(new TermIndex(1, 2), read));
+
+        assertArrayEquals("v1".getBytes(StandardCharsets.UTF_8), read.getServedValue().getData().get("value"),
+                "A replayed read entry must not re-pin at the new state");
+        assertEquals(pinnedVersion, read.getServedValue().getVersion(),
+                "A replayed read entry must not re-stamp the pinned value");
+        assertArrayEquals("v2".getBytes(StandardCharsets.UTF_8),
+                partitionMap.getData("key1").orElseThrow().getData().get("value"),
+                "The live map must reflect the later put");
+        assertEquals(3L, bridge.getLastAppliedIndex(), "The replayed batch must not move the applied position");
     }
 
     // ---- SNAPSHOTS.md stage 1 (capture/replace) ----

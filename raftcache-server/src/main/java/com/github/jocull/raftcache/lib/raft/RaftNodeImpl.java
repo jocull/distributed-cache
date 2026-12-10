@@ -19,6 +19,7 @@ import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.ScheduledThreadPoolExecutor;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Function;
 import java.util.function.Supplier;
 import java.util.stream.Collectors;
@@ -76,8 +77,9 @@ class RaftNodeImpl implements RaftNode {
     // volatile: wired from outside the node executor, read on it afterwards.
     private volatile SnapshotStore snapshotStore = null;
 
-    // volatile: wired from outside the node executor (the cache facade supplies its local
-    // state machine, Client B §3.4) and read on it during onCacheRead dispatch.
+    // volatile: wired from outside the node executor (the cache facade supplies its state
+    // machine) and read on the node executor during the leader's onCacheRead dispatch,
+    // AFTER the read entry committed and applied (reads-via-Raft, JEPSEN.md §6).
     private volatile Function<String, Object> cacheReader = null;
 
     RaftNodeImpl(String id,
@@ -481,10 +483,64 @@ class RaftNodeImpl implements RaftNode {
 
     @Override
     public CompletableFuture<Optional<StateResponse>> getLeader() {
-        return getClusterNodeStates()
-                .thenApply(states -> states.stream()
-                        .filter(x -> x.getState().equals(NodeStates.LEADER))
-                        .max(Comparator.comparingInt(StateResponse::getTerm)));
+        // JEPSEN.md §6 hardening (2026-12-09): the leader query is PEER-TOLERANT. It fans
+        // out the same StateRequest poll as getClusterNodeStates(), and a single
+        // non-responding connection — a killed peer still sitting in activeConnections, or
+        // a client side that never answers a StateRequest at all — is simply absent from
+        // the answers; the leader is resolved from the responders (plus our own state,
+        // exactly as before).
+        //
+        // EAGER SETTLE (S1 canary fix, 2026-12-09): the query completes the MOMENT any
+        // responder reports LEADER, instead of the old allOf() gate that held the answer
+        // hostage to the SLOWEST fanned-out future. That gate is exactly what stalled the
+        // S1 canary: the follower's NOT_LEADER reply (with its leader hint) only left the
+        // node after the killed peer's 5 s request timeout fired, outliving the client's
+        // 5 s read budget. A leader answer IS the answer — it is unique per term; the
+        // highest-term one seen settles (a stale self-proclaimed leader is at worst a
+        // wasted redirect: its read cannot commit without quorum, and the client rotates
+        // on the typed failure, exactly as before). Only when NO responder is a leader do
+        // we wait for every future to settle (each bounded by the 5 s request timeout)
+        // and resolve empty.
+        return CompletableFuture.completedFuture(null)
+                .thenComposeAsync(_void -> {
+                    final StateResponse self = behavior.getStateResponse(new StateRequest());
+                    if (self.getState().equals(NodeStates.LEADER)) {
+                        // Self IS the leader — the unique answer; no fan-out needed.
+                        return CompletableFuture.completedFuture(Optional.of(self));
+                    }
+                    final List<CompletableFuture<StateResponse>> futures = activeConnections.stream()
+                            .map(c -> c.sendStateRequest(new StateRequest()))
+                            .collect(Collectors.toList());
+                    final CompletableFuture<Optional<StateResponse>> result = new CompletableFuture<>();
+                    if (futures.isEmpty()) {
+                        result.complete(Optional.empty());
+                        return result;
+                    }
+                    final AtomicReference<StateResponse> bestLeader = new AtomicReference<>();
+                    for (final CompletableFuture<StateResponse> future : futures) {
+                        future.whenComplete((response, failure) -> {
+                            if (failure == null && response != null
+                                    && response.getState().equals(NodeStates.LEADER)) {
+                                bestLeader.updateAndGet(current -> current == null
+                                        || response.getTerm() > current.getTerm()
+                                        ? response : current);
+                            }
+                            if (result.isDone()) {
+                                return;
+                            }
+                            final StateResponse leader = bestLeader.get();
+                            if (leader != null) {
+                                // A leader has answered — settle now, without the stragglers.
+                                result.complete(Optional.of(leader));
+                            } else if (futures.stream().allMatch(CompletableFuture::isDone)) {
+                                // No responder is a leader, and none is left to answer:
+                                // resolve empty (self is not a leader by the check above).
+                                result.complete(Optional.empty());
+                            }
+                        });
+                    }
+                    return result;
+                }, nodeExecutor);
     }
 
     @Override

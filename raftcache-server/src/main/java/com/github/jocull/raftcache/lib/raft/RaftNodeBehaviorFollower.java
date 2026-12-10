@@ -19,6 +19,7 @@ import java.io.ByteArrayOutputStream;
 import java.io.ObjectInputStream;
 import java.util.HashSet;
 import java.util.List;
+import java.util.Optional;
 import java.util.Set;
 import java.util.concurrent.*;
 import java.util.function.Function;
@@ -89,6 +90,11 @@ class RaftNodeBehaviorFollower extends RaftNodeBehavior {
 
     public String getLeaderId() {
         return leaderId;
+    }
+
+    @Override
+    Optional<String> knownLeaderId() {
+        return Optional.ofNullable(leaderId);
     }
 
     public void setLeaderId(String leaderId) {
