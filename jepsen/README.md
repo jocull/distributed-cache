@@ -31,6 +31,28 @@ history).
 recorded per suite under `:results.perf`. The perf checker always reports
 `:valid? true` by construction, so it can never flip the verdict.
 
+## Negative control (proof the gate is not a no-op)
+
+`negctl` feeds two hand-built single-key histories through the *same*
+`tests/checker` object the suites use — no cluster required:
+
+- `negctl-stale` — write 100 → write 200 → read returns **100** (stale). The
+  read's `:invoke` is strictly after the second write's `:ok`, so no
+  linearization can justify that value: the bar **must** return
+  `:valid? false`.
+- `negctl-valid` — the identical shape with a legitimate read of 200: the bar
+  **must** return `:valid? true`.
+
+```sh
+java -Xmx1g -cp "$CP" clojure.main -m raftcache.runner negctl   # exit 0 iff both assertions hold
+```
+
+Passing both at once is the negative control from `design/JEPSEN.md`'s
+definition of done ("product mutations that reintroduce a stale read are
+caught"): it fails if the gate passes everything, fails everything, or silently
+degrades to `:valid? :unknown` (the state `check-safe` reports when a checker
+throws).
+
 ## Prerequisites
 
 - Java 17 and Maven (both offline — the build uses `mvn -o`)
@@ -58,9 +80,11 @@ python3 report_gen.py
 
 `all` runs all seven suites in order and prints `ALL SUITES COMPLETE: GREEN` (or
 `RED`) at the end. Run one suite in isolation by replacing `all` with its name,
-e.g. `register`, `kill-leader`, `soak`.
+e.g. `register`, `kill-leader`, `soak`. `negctl` runs the cluster-free negative
+control described above.
 
-**Exit codes:** `0` = validated, `1` = not valid, `2` = usage error.
+**Exit codes:** `0` = validated (or negative control passed), `1` = not valid,
+`2` = usage error.
 
 ## Commands
 

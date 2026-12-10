@@ -80,13 +80,17 @@
         {:algorithm :wgl
          :model     (model/register)}))))
 
-(defn- checker []
+(defn checker []
   "Compose the consistency bar with the informational perf stats.
 
    `checker/compose` runs each sub-checker (its own `check-safe`) and reports
    `:valid?` only if ALL are valid. `perf/info-perf` is always valid by
    construction, so the gate is exactly the WGL verdict; the perf numbers are
-   recorded under `:results.perf` for the report (no SLA, informational)."
+   recorded under `:results.perf` for the report (no SLA, informational).
+
+    Public (unlike the other `defn-`s here) because `raftcache.negctl`
+    feeds synthetic histories through this exact object to prove the bar
+    adjudicates rather than no-ops."
   (checker/compose
     {:linearizability (consistency-checker)
      :perf            (perf/info-perf)}))

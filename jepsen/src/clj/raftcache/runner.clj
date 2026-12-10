@@ -8,8 +8,13 @@
   Suite names: register | register-multi | kill-leader |
                partition-halves | partition-random | mixed | soak | all
 
-  Exit code: 0 if the suite(s) validated (:valid? true), 1 otherwise,
-  2 on a usage error.
+   negctl  the negative control: proves the consistency gate is not a
+           no-op by feeding a stale-read counterexample (must be
+           :valid? false) and a valid history (must be :valid? true)
+           through the suites' real checker. No cluster required.
+
+   Exit code: 0 if the suite(s) validated (:valid? true) -- or the
+   negative control passed -- 1 otherwise, 2 on a usage error.
 
   The JVM is exited explicitly at the end. jepsen's independent checker fans
   its per-key analysis out onto Clojure agents, and the agent pool thread is
@@ -19,13 +24,13 @@
              [jepsen.store        :as store]
              [clojure.pprint      :as pp]
              [clojure.string      :as str]
+             [raftcache.negctl    :as negctl]
              [raftcache.tests     :as tests]))
 
 ;; :start-time is intentionally NOT set here: jepsen.core/prepare-test fills
 ;; it with a java.time.OffsetDateTime (the one type both store/path's
 ;; :iso-offset-date-time formatter and jepsen's fressian handlers accept).
 (defn- run-suite! [suite]
-  (alter-var-root (var store/base-dir) (fn [_] "jepsen/jepsen-data"))
   (jc/run! suite))
 
 ;; jepsen.core/run! returns the full *test map*; the checker's verdict is
@@ -43,24 +48,33 @@
     result))
 
 (defn -main [& args]
+  ;; Jepsen's store writes under its base-dir; point it at the gitignored
+  ;; data directory for every invocation (suite or negative control).
+  (alter-var-root (var store/base-dir) (fn [_] "jepsen/jepsen-data"))
   (let [name (or (first args)
-                 (do (println "Usage: raftcache.runner <suite-name>")
+                 (do (println "Usage: raftcache.runner <suite-name> [negctl]")
                      (println "Available: register | register-multi | kill-leader |"
-                              "partition-halves | partition-random | mixed | soak | all")
+                              "partition-halves | partition-random | mixed | soak | all | negctl")
                      (flush)
                      (System/exit 2)))
         name (if (= name "all") :all (keyword name))]
-    (if (= name :all)
+    (cond
+      (= name :negctl)
+      (System/exit (if (negctl/run) 0 1))
+
+      (= name :all)
       (let [results      (doall (map run-one! (keys tests/all)))
             any-invalid? (some (comp false? suite-valid?) results)]
         (println (str "=== ALL SUITES COMPLETE: " (if any-invalid? "RED" "GREEN") " ==="))
         (flush)
         (System/exit (if any-invalid? 1 0)))
+
+      :else
       (if-let [suite (tests/all name)]
         (let [result (run-one! name)]
           (System/exit (if (suite-valid? result) 0 1)))
         (do
           (println (str "Unknown suite: " name))
-          (println (str "Available: " (str/join " " (keys tests/all))))
+          (println (str "Available: " (str/join " " (keys tests/all)) " | negctl"))
           (flush)
           (System/exit 2))))))
