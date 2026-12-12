@@ -9,7 +9,7 @@ The spec behind this harness is [`design/JEPSEN.md`](../design/JEPSEN.md).
 
 ## What it covers
 
-Ten suites, all over the same 5-node cluster (`node1`–`node5`, quorum 3/5):
+Eleven suites, all over the same 5-node cluster (`node1`–`node5`, quorum 3/5):
 
 | suite             | shape                                    | faults injected                          |
 |-------------------|------------------------------------------|------------------------------------------|
@@ -23,6 +23,7 @@ Ten suites, all over the same 5-node cluster (`node1`–`node5`, quorum 3/5):
 | `mixed`           | 5 keys, concurrency 10                   | interleaved kills + partitions           |
 | `snapshot-install`| 5 keys, concurrency 10, 200 ops/key (1000) | target node down 15 s until the leader compacts past it; on restart it must adopt a snapshot (state + idempotency tokens) |
 | `soak`            | 5 keys, concurrency 10, 20 ops/key (100) | long: 8 kill/start + 2 partition/heal    |
+| `marathon`        | 5 keys, concurrency 10, 400 ops/key (2000) | long gauntlet: every node a fault victim (shuffled), three 15 s holds (each forces compaction + snapshot install), double-kills at quorum 3/5, 2v3 + single-node partitions, churn bursts (~2½-3 min of faults) |
 
 **The bar (pass/fail):** WGL linearizability over the Knossos `Register` model,
 checked **per key**. It validates both the writes *and* the values reads return,
@@ -81,7 +82,7 @@ java -Xmx1g -cp "$CP" clojure.main -m raftcache.runner all
 python3 report_gen.py
 ```
 
-`all` runs all ten suites in order and prints `ALL SUITES COMPLETE: GREEN` (or
+`all` runs all eleven suites in order and prints `ALL SUITES COMPLETE: GREEN` (or
 `RED`) at the end. Run one suite in isolation by replacing `all` with its name,
 e.g. `register`, `kill-leader`, `soak`. `negctl` runs the cluster-free negative
 control described above.
@@ -140,6 +141,7 @@ carries failures.
   the suite (including fault injection); `data span` is the window over which data
   ops were issued and is the basis for the throughput/latency numbers. Under
   sustained faults the clients block-retry, so the two differ — most visibly in
-  `soak`, which runs ~85 s of faults against a ~0.5 s data span.
+  `soak` (~85 s of faults against a ~0.5 s data span) and `marathon`
+  (~2½-3 min of faults against a data span of a few seconds).
 - **Fault ops** are counted for context only; they carry no read/write semantics
   and are stripped before WGL runs, so they do not affect the consistency verdict.

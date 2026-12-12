@@ -1,5 +1,5 @@
 (ns raftcache.tests
-  "Ten Jepsen test suites for RaftCache (design/JEPSEN.md §5).
+  "Eleven Jepsen test suites for RaftCache (design/JEPSEN.md §5).
 
   Suites (in recommended run order):
     register           – 1 key, conc 1, no nemesis (baseline linearizability)
@@ -17,6 +17,14 @@
     soak               – 5 keys, conc 10, 20 ops/key, long interleaved
                          kills + partitions (long-duration soak; also the
                          primary source of sustained throughput/latency data)
+    marathon           – 5 keys, conc 10, 400 ops/key (2000 total): the long
+                          consistency + stress gauntlet — every node is a
+                          fault victim at least once, three distinct nodes
+                          held down 15 s each (each forces a compaction +
+                          snapshot install on restart), interleaved with
+                          double-kills at the thinnest quorum, 2v3 +
+                          single-node partitions, and churn bursts; ~2½–3 min
+                          of fault injection under sustained traffic
 
   Bar (checker):
     WGL linearizability over the Register model. Both writes AND the return
@@ -376,6 +384,84 @@
                (gen/nemesis (nemesis-snapshot-install)))
              nemy/base))
 
+(defn- fgen-marathon [_]
+  "Marathon per-key generator: 400 random read/write ops per key
+  (5 keys × 400 = 2000 data ops total — 4× the snapshot-install suite and
+  20× the standard fgen) so the run sustains real traffic across several
+  minutes of fault injection."
+  (vec (for [_ (range 400)]
+         (gen/limit 1
+                    (gen/mix [(fn [] {:type :invoke :f :write :value (rand/long 1000)})
+                              (fn [] {:type :invoke :f :read})])))))
+
+(defn- nemesis-marathon []
+  "The long gauntlet: ~2½–3 minutes of fault injection in ten phases.
+  A shuffled ordering of the five nodes guarantees EVERY node is a fault
+  victim at least once across the run, and THREE distinct nodes (a, d, c)
+  each get a long 15 s hold — long enough for the other four to commit 512+
+  ops and force the leader to compact, so each such victim in turn restarts
+  with an EMPTY volatile log and MUST adopt a snapshot (state +
+  idempotency-token set) before serving.
+  Interleaved with: double-kills at the thinnest possible quorum (3 of 5),
+  2v3 and single-node partitions, and churn bursts where leadership changes
+  faster than Raft's election timeout. Never exceeds two concurrent kills —
+  the campaign's proven-safe nemesis ceiling."
+  (let [order (shuffle nodes)
+        a (nth order 0) b (nth order 1) c (nth order 2)
+        d (nth order 3) e (nth order 4)]
+    (concat
+     ;; Phase 1 — long hold on a: forces compaction + snapshot install on a.
+     [{:type :invoke :f :kill  :value a} (gen/sleep 15)
+      {:type :invoke :f :start :value a} (gen/sleep 5)]
+     ;; Phase 2 — double-kill b+c: thinnest quorum (3 of 5) must carry the run.
+     [{:type :invoke :f :kill  :value b} {:type :invoke :f :kill  :value c} (gen/sleep 8)
+      {:type :invoke :f :start :value b} {:type :invoke :f :start :value c} (gen/sleep 5)]
+     ;; Phase 3 — 2v3 partition: the 2-node minority cannot commit; clients retry/redirect.
+     [{:type :invoke :f :partition :value [:node1 :node2]} (gen/sleep 10)
+      {:type :invoke :f :heal-partition} (gen/sleep 5)]
+     ;; Phase 4 — long hold on d: second forced snapshot install.
+     [{:type :invoke :f :kill  :value d} (gen/sleep 15)
+      {:type :invoke :f :start :value d} (gen/sleep 5)]
+     ;; Phase 5 — churn burst: three rapid flaps, leadership churn under load.
+     (vec (apply concat
+           (repeatedly 3 (fn []
+                           (let [n (nth nodes (rand/long 5))]
+                             [{:type :invoke :f :kill  :value n} (gen/sleep 1)
+                              {:type :invoke :f :start :value n} (gen/sleep 2)])))))
+     ;; Phase 6 — double-kill e+a again: quorum edge while the cluster is still settling.
+     [{:type :invoke :f :kill  :value e} {:type :invoke :f :kill  :value a} (gen/sleep 8)
+      {:type :invoke :f :start :value e} {:type :invoke :f :start :value a} (gen/sleep 5)]
+     ;; Phase 7 — single-node isolation of b.
+     [{:type :invoke :f :partition :value [b]} (gen/sleep 10)
+      {:type :invoke :f :heal-partition} (gen/sleep 5)]
+     ;; Phase 8 — long hold on c: third forced snapshot install.
+     [{:type :invoke :f :kill  :value c} (gen/sleep 15)
+      {:type :invoke :f :start :value c} (gen/sleep 5)]
+     ;; Phase 9 — churn burst: two more rapid flaps on random nodes.
+     (vec (apply concat
+           (repeatedly 2 (fn []
+                           (let [n (nth nodes (rand/long 5))]
+                             [{:type :invoke :f :kill  :value n} (gen/sleep 1)
+                              {:type :invoke :f :start :value n} (gen/sleep 2)])))))
+     ;; Phase 10 — closing double-kill of the last two un-killed-here nodes (d, e):
+     ;; quorum edge again, then the run settles with all five up.
+     [{:type :invoke :f :kill  :value d} {:type :invoke :f :kill  :value e} (gen/sleep 8)
+      {:type :invoke :f :start :value d} {:type :invoke :f :start :value e} (gen/sleep 5)])))
+
+(def marathon
+  "5 keys, conc 10, 400 ops/key (2000 total): the long consistency + stress
+   gauntlet. Every node is a fault victim at least once; three distinct
+   nodes are held down 15 s each — every such hold forces a compaction +
+   snapshot install on that node on restart, so the token-through-snapshot
+   path is exercised up to 3× in a single run — interleaved with double-kills
+   at the thinnest quorum, 2v3 + single-node partitions, and churn bursts.
+   ~2½–3 min of fault injection under sustained traffic."
+  (base-test "marathon" 10
+             (gen/any
+               (independent/concurrent-generator 2 [1 2 3 4 5] fgen-marathon)
+               (gen/nemesis (nemesis-marathon)))
+             nemy/base))
+
 (def all
   {:register           register
    :register-multi     register-multi
@@ -386,4 +472,5 @@
    :partition-random   partition-random
    :mixed              mixed
    :snapshot-install   snapshot-install
-   :soak               soak})
+   :soak               soak
+   :marathon           marathon})

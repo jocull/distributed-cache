@@ -7,7 +7,7 @@
 
   Suite names: register | register-multi | kill-leader | double-kill |
                churn | partition-halves | partition-random | mixed |
-               snapshot-install | soak | all
+               snapshot-install | soak | marathon | all
 
    negctl  the negative control: proves the consistency gate is not a
            no-op by feeding a stale-read counterexample (must be
@@ -55,7 +55,7 @@
   (let [name (or (first args)
                  (do (println "Usage: raftcache.runner <suite-name> [negctl]")
                      (println "Available: register | register-multi | kill-leader | double-kill |"
-                              "churn | partition-halves | partition-random | mixed | soak | all | negctl")
+                              "churn | partition-halves | partition-random | mixed | snapshot-install | soak | marathon | all | negctl")
                      (flush)
                      (System/exit 2)))
         name (if (= name "all") :all (keyword name))]

@@ -24,6 +24,7 @@ SUITE_ORDER = [
     "mixed",
     "snapshot-install",
     "soak",
+    "marathon",
 ]
 
 SUITE_DESC = {
@@ -37,6 +38,7 @@ SUITE_DESC = {
     "mixed": "5 keys x 10 ops, concurrency 10, interleaved kill/start + partition/heal.",
     "snapshot-install": "5 keys x 200 ops (1000 data ops), concurrency 10: one node is killed at t~0 and held down 15 s so the other four commit 512+ ops and the leader compacts past its index; on restart the target's volatile log is empty, so it MUST adopt a snapshot (state + idempotency-token set) and traffic keeps flowing through it — the only suite that exercises the InstallSnapshot path end-to-end.",
     "soak": "Long-duration soak: 5 keys x 20 ops (100 data ops), concurrency 10, 8 kill/start cycles + 2 partition/heal cycles (~82 s of fault injection).",
+    "marathon": "Long consistency + stress gauntlet: 5 keys x 400 ops (2000 data ops), concurrency 10, ~2.5-3 min of fault injection — every node is a fault victim at least once, three distinct nodes held down 15 s each (each forces a leader compaction + snapshot install on restart, so the token-through-snapshot path runs up to 3x per run), interleaved with double-kills at the thinnest quorum (3 of 5), 2v3 + single-node partitions, and churn bursts.",
 }
 
 # ── Minimal EDN reader (sufficient for Jepsen results.edn) ────────────────────

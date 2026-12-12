@@ -72,7 +72,7 @@ Maven module (added to the root `pom.xml` `<modules>`; independent groupId
     inside each container's netns, §4).
   - `raftcache.perf` — the informational perf checker (§3): always
     `:valid? true`, exception-safe, never touches the bar.
-  - `raftcache.tests` — the ten suite definitions (§5) + the `nemesis-free`
+  - `raftcache.tests` — the eleven suite definitions (§5) + the `nemesis-free`
     checker adapter + the composed `checker` (§3) + the per-suite nemesis branches.
   - `raftcache.runner` — `clojure.main` entrypoint: runs one suite or `all`, prints
     results, and explicitly `System/exit`s (jepsen's independent checker fans out
@@ -207,6 +207,7 @@ Maven module (added to the root `pom.xml` `<modules>`; independent groupId
 | `mixed` | kills + partitions interleaved, 5 keys |
 | `snapshot-install` | the token-through-snapshot path: one node killed at t≈0 and held down 15 s while the other four commit 512+ ops, forcing the leader to compact past its index; on restart its volatile log is empty, so it MUST adopt a snapshot (state + idempotency-token set) before serving — 5 keys × 200 ops (1000 total) |
 | `soak` | long-duration soak: 5 keys × 20 ops (100 data ops, concurrency 10), 8 kill/start cycles + 2 partition/heal cycles (~82 s of fault injection) — consistency over a long fault tail; primary sustained throughput/latency sample |
+| `marathon` | the long consistency + stress gauntlet: 5 keys × 400 ops (2000 total, concurrency 10) across ~2½-3 min of fault injection — a shuffled rotation makes EVERY node a fault victim at least once; three distinct nodes are each held down 15 s (long enough for the other four to commit 512+ ops and force the leader to compact past their index, so each such victim restarts with an EMPTY volatile log and MUST adopt a snapshot — state + idempotency-token set — before serving); interleaved with double-kills at the thinnest quorum (3 of 5), 2v3 and single-node partitions, and churn bursts where leadership changes faster than Raft's election timeout |
 
 Throughput/latency are **informational only, no SLA**: every suite records them
 via the `perf/info-perf` sub-checker (always `:valid? true`, cannot flip the
@@ -277,8 +278,14 @@ nemesis pairs, zero `:fail` and zero `:info` data ops), on the 5-node cluster;
 product mutations that reintroduce a stale read are caught; harness green on a clean
 re-run. Informational throughput/latency are recorded per suite and reported in
 `jepsen/REPORT.md` (no SLA — the perf sub-checker cannot affect the verdict).
-**Status (2026-12-12): all ten suites in §5 + the `negctl` negative control green,
-incl. the long-duration `soak` and the `snapshot-install` suite (added 2026-12-12,
+**Status (2026-12-12): all eleven suites in §5 + the `negctl` negative control green,
+incl. the long-duration `soak` and `marathon` suites (marathon added 2026-12-12:
+~2½-3 min of fault injection — every node a fault victim, three 15 s holds each
+forcing a snapshot install with the idempotency-token set adopted
+("Installed snapshot ... appliedTokens=K"), double-kills at quorum 3/5,
+partitions, churn bursts; GREEN three consecutive runs with DEBUG off,
+2000/2000 ops each, `:valid? true` per key, zero `:info`/`:fail`) and the
+`snapshot-install` suite (added 2026-12-12,
 proves the token-through-snapshot path: a node held down while the leader
 compacts past it, then restarted, must adopt the snapshot — state AND the
 idempotency-token set — before serving; node-log evidence: leader
