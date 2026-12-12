@@ -1,0 +1,39 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!--
+  OPT-IN scoped DEBUG profile for the Jepsen cluster. The stock
+  docker-compose.jepsen.yml does NOT mount this — it is a postmortem
+  debugging tool, not part of the default test harness (see design/JEPSEN.md,
+  "Debug profile": mounting it changes run timing and masked the 2026-12-09
+  REDs, so it must never be on for campaign runs).
+  To use it temporarily, re-add to each node in docker-compose.jepsen.yml:
+    JAVA_TOOL_OPTIONS: "… -Dlogback.configurationFile=/app/logback-debug.xml"
+    volumes:
+      - ./jepsen/logback-debug.xml:/app/logback-debug.xml:ro
+
+  Root stays INFO; only the loggers that carry the commit/apply/read-pin
+  evidence are lifted to DEBUG:
+    * StateMachineBridge — "Applied log @ index N (key=…)", the read-pin line,
+      and the replay-guard skips.
+    * RaftNodeBehaviorLeader — commit decisions, ack adoption, the rewind path.
+    * RaftLogs / RaftLog — commit windows, notifyCommitted ordering.
+
+  Everything else (the per-append/per-ack message chatter that produces >100k
+  lines at root DEBUG, per logback.xml) stays at INFO.
+-->
+<configuration>
+    <appender name="CONSOLE" class="ch.qos.logback.core.ConsoleAppender">
+        <target>System.err</target>
+        <encoder>
+            <pattern>%d{HH:mm:ss.SSS} [%thread] %-5level %logger{36} - %msg%n</pattern>
+        </encoder>
+    </appender>
+
+    <logger name="com.github.jocull.raftcache.lib.data" level="DEBUG"/>
+    <logger name="com.github.jocull.raftcache.lib.raft.RaftNodeBehaviorLeader" level="DEBUG"/>
+    <logger name="com.github.jocull.raftcache.lib.raft.RaftLogs" level="DEBUG"/>
+    <logger name="com.github.jocull.raftcache.lib.raft.RaftLog" level="DEBUG"/>
+
+    <root level="INFO">
+        <appender-ref ref="CONSOLE"/>
+    </root>
+</configuration>

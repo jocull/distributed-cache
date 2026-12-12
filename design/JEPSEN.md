@@ -1,9 +1,27 @@
 # Jepsen Test Harness — Spec
 
-**Status:** ACTIVE (2026-12-09) — spec for the real-Jepsen consistency gate against a
+**Status:** ACTIVE (2026-12-10) — spec for the real-Jepsen consistency gate against a
 5-node Docker cluster of RaftCache. Supersedes the stale-read *exception* documented in
 `HARDENING-PLAN.md` gap 1: with the reads-via-Raft change below, stale reads are no
 longer a legal outcome, and the gate checks that with the strict checker.
+
+**Campaign closeout (2026-12-09/10, DEBUG off).** A 46-run campaign across the nine
+suites in §5 (plus the `negctl` negative control) surfaced **two product defects**,
+both fixed in the product and both proven by the untouched gate:
+
+- **READ-VALUE-PIN** (`kill-leader`, fixed 2026-12-09, `6dae6ce`) — the leader served
+  a read from the live map sampled at ack time instead of the read entry's own log
+  position. See `design/KILL-LEADER-POSTMORTEM-2026-12-09.md`.
+- **REVERT-FROM-RETRY** (`double-kill` + `mixed`, fixed 2026-12-10) — a write whose
+  client-ack was lost across a failover was retried and re-applied as a fresh log entry
+  *after* an intervening write, reverting the register to the older value. Fixed with a
+  client idempotency token + apply-time dedup, plus a commit-quorum liveness witness
+  gate and a no-rewind ack-tail adoption. See
+  `design/REVERT-FROM-RETRY-POSTMORTEM-2026-12-10.md`.
+
+Campaign tally (post-fix re-runs, DEBUG off): `double-kill`, `mixed`, `churn` GREEN;
+`negctl` PASS; full `raftcache-server` build 600/600. **Final verdict: GREEN** — the
+gate is not a no-op (it caught two real defects), and the product now holds the bar.
 
 **Consistency bar.** Linearizability, per key, per the Jepsen 0.3.x way: the register
 checker (`knossos.model/register` + `jepsen.checker/linearizable`, split into per-key
@@ -54,7 +72,7 @@ Maven module (added to the root `pom.xml` `<modules>`; independent groupId
     inside each container's netns, §4).
   - `raftcache.perf` — the informational perf checker (§3): always
     `:valid? true`, exception-safe, never touches the bar.
-  - `raftcache.tests` — the seven suite definitions (§5) + the `nemesis-free`
+  - `raftcache.tests` — the nine suite definitions (§5) + the `nemesis-free`
     checker adapter + the composed `checker` (§3) + the per-suite nemesis branches.
   - `raftcache.runner` — `clojure.main` entrypoint: runs one suite or `all`, prints
     results, and explicitly `System/exit`s (jepsen's independent checker fans out
@@ -182,6 +200,8 @@ Maven module (added to the root `pom.xml` `<modules>`; independent groupId
 | `register` | single key, mixed W/R, no nemesis — baseline linearizability + harness sanity |
 | `register-multi` | 5 concurrent keys (group-size 2, concurrency 10), single random-node kill/start (occasional) |
 | `kill-leader` | repeated random-node kill/start (three cycles, freshly random node each) — failover under load, reads/writes survive |
+| `double-kill` | two distinct nodes killed concurrently, leaving the thinnest possible quorum (3 of 5) to carry the run while two failovers can race — harsher than `kill-leader`'s sequential single-node kills |
+| `churn` | six rapid kill/start flaps with 1-2 s spacing, so leadership changes faster than Raft's election timeout and the client's retry/redirect path is the workload |
 | `partition-halves` | 2 v 3 partition (`[:node1 :node2]`) then heal, repeated twice — the stale-read gauntlet |
 | `partition-random` | one random node isolated (1 v 4) then heal, repeated — minority side fails reads (NOT_LEADER/no-quorum), never serves stale |
 | `mixed` | kills + partitions interleaved, 5 keys |
@@ -256,5 +276,8 @@ nemesis pairs, zero `:fail` and zero `:info` data ops), on the 5-node cluster;
 product mutations that reintroduce a stale read are caught; harness green on a clean
 re-run. Informational throughput/latency are recorded per suite and reported in
 `jepsen/REPORT.md` (no SLA — the perf sub-checker cannot affect the verdict).
-**Status: all seven suites green, incl. the long-duration `soak`; verdict and
-stats in `jepsen/REPORT.md`.**
+**Status (2026-12-10): all nine suites in §5 + the `negctl` negative control green,
+incl. the long-duration `soak`, with DEBUG off; verdict and stats in
+`jepsen/REPORT.md`.** Two product defects surfaced by the gate (READ-VALUE-PIN,
+REVERT-FROM-RETRY) were fixed in the product — see the campaign closeout above and
+the two postmortems in `design/`.
