@@ -6,7 +6,8 @@
          -m raftcache.runner <suite-name>
 
   Suite names: register | register-multi | kill-leader | double-kill |
-               churn | partition-halves | partition-random | mixed | soak | all
+               churn | partition-halves | partition-random | mixed |
+               snapshot-install | soak | all
 
    negctl  the negative control: proves the consistency gate is not a
            no-op by feeding a stale-read counterexample (must be

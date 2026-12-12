@@ -72,7 +72,7 @@ Maven module (added to the root `pom.xml` `<modules>`; independent groupId
     inside each container's netns, §4).
   - `raftcache.perf` — the informational perf checker (§3): always
     `:valid? true`, exception-safe, never touches the bar.
-  - `raftcache.tests` — the nine suite definitions (§5) + the `nemesis-free`
+  - `raftcache.tests` — the ten suite definitions (§5) + the `nemesis-free`
     checker adapter + the composed `checker` (§3) + the per-suite nemesis branches.
   - `raftcache.runner` — `clojure.main` entrypoint: runs one suite or `all`, prints
     results, and explicitly `System/exit`s (jepsen's independent checker fans out
@@ -205,6 +205,7 @@ Maven module (added to the root `pom.xml` `<modules>`; independent groupId
 | `partition-halves` | 2 v 3 partition (`[:node1 :node2]`) then heal, repeated twice — the stale-read gauntlet |
 | `partition-random` | one random node isolated (1 v 4) then heal, repeated — minority side fails reads (NOT_LEADER/no-quorum), never serves stale |
 | `mixed` | kills + partitions interleaved, 5 keys |
+| `snapshot-install` | the token-through-snapshot path: one node killed at t≈0 and held down 15 s while the other four commit 512+ ops, forcing the leader to compact past its index; on restart its volatile log is empty, so it MUST adopt a snapshot (state + idempotency-token set) before serving — 5 keys × 200 ops (1000 total) |
 | `soak` | long-duration soak: 5 keys × 20 ops (100 data ops, concurrency 10), 8 kill/start cycles + 2 partition/heal cycles (~82 s of fault injection) — consistency over a long fault tail; primary sustained throughput/latency sample |
 
 Throughput/latency are **informational only, no SLA**: every suite records them
@@ -276,8 +277,13 @@ nemesis pairs, zero `:fail` and zero `:info` data ops), on the 5-node cluster;
 product mutations that reintroduce a stale read are caught; harness green on a clean
 re-run. Informational throughput/latency are recorded per suite and reported in
 `jepsen/REPORT.md` (no SLA — the perf sub-checker cannot affect the verdict).
-**Status (2026-12-10): all nine suites in §5 + the `negctl` negative control green,
-incl. the long-duration `soak`, with DEBUG off; verdict and stats in
-`jepsen/REPORT.md`.** Two product defects surfaced by the gate (READ-VALUE-PIN,
-REVERT-FROM-RETRY) were fixed in the product — see the campaign closeout above and
-the two postmortems in `design/`.
+**Status (2026-12-12): all ten suites in §5 + the `negctl` negative control green,
+incl. the long-duration `soak` and the `snapshot-install` suite (added 2026-12-12,
+proves the token-through-snapshot path: a node held down while the leader
+compacts past it, then restarted, must adopt the snapshot — state AND the
+idempotency-token set — before serving; node-log evidence: leader
+"compacting log to the snapshot boundary" + "transferring N bytes of snapshot"
++ follower "Installed snapshot ... appliedTokens=K"), with DEBUG off; verdict
+and stats in `jepsen/REPORT.md`.** Two product defects surfaced by the gate
+(READ-VALUE-PIN, REVERT-FROM-RETRY) were fixed in the product — see the campaign
+closeout above and the two postmortems in `design/`.

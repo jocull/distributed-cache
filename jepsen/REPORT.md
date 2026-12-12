@@ -14,7 +14,7 @@ is enforced by the client (ops retry to `:ok`).
 
 ## Verdict
 
-**GREEN — all 9 suites validate linearizability** under WGL, with zero `:fail` data ops.
+**GREEN — all 10 suites validate linearizability** under WGL, with zero `:fail` data ops.
 
 ## Summary
 
@@ -23,11 +23,12 @@ is enforced by the client (ops retry to `:ok`).
 | register | GREEN | valid | 6/4 | 0 | 0.1 | 0.1 | 99.0 | 10.9/13.2 | 12.0/13.1 | 0 |
 | register-multi | GREEN | valid | 31/19 | 0 | 3.9 | 0.3 | 168.5 | 37.2/147.3 | 35.4/153.5 | 2 |
 | kill-leader | GREEN | valid | 22/28 | 0 | 20.2 | 20.2 | 2.5 | 52.9/20016.8 | 70.2/10156.5 | 6 |
-| double-kill | GREEN | valid | 25/25 | 0 | 15.3 | 0.6 | 83.3 | 69.8/297.6 | 60.1/350.0 | 8 |
-| churn | GREEN | valid | 24/26 | 0 | 20.7 | 0.5 | 100.2 | 60.0/205.0 | 68.0/300.4 | 12 |
+| double-kill | GREEN | valid | 21/29 | 0 | 15.5 | 10.5 | 4.8 | 51.2/10208.7 | 50.9/10242.9 | 8 |
+| churn | GREEN | valid | 29/21 | 0 | 20.8 | 0.5 | 94.5 | 58.2/235.7 | 72.2/312.0 | 12 |
 | partition-halves | GREEN | valid | 25/25 | 0 | 15.1 | 0.4 | 132.8 | 40.8/96.0 | 52.8/233.0 | 4 |
 | partition-random | GREEN | valid | 24/26 | 0 | 14.9 | 0.5 | 105.7 | 45.0/206.8 | 47.8/244.6 | 4 |
-| mixed | GREEN | valid | 29/21 | 0 | 14.8 | 0.4 | 120.5 | 50.6/208.5 | 50.6/171.0 | 6 |
+| mixed | GREEN | valid | 22/28 | 0 | 14.8 | 10.6 | 4.7 | 59.2/10283.4 | 47.2/10395.5 | 6 |
+| snapshot-install | GREEN | valid | 461/539 | 0 | 16.3 | 4.4 | 228.0 | 35.0/124.5 | 33.9/394.1 | 2 |
 | soak | GREEN | valid | 57/43 | 0 | 85.9 | 0.4 | 234.0 | 32.0/97.4 | 35.7/122.1 | 20 |
 
 `run` is the full wall-clock span of the run (first to last op, including fault
@@ -105,31 +106,27 @@ Completions — read: 22 ok / 0 info / 0 fail; write: 28 ok / 0 info / 0 fail; n
 
 5 keys x 10 ops, concurrency 10, two distinct nodes killed concurrently — the thinnest possible quorum (3 of 5) carries the run.
 
-Data ops were issued within a 0.6s span of a 15.3s-long run: the clients
-blocked and retried through the fault windows, then completed in bursts —
-the window table below is therefore relative to the data span, not the full run.
-
 **Latency (ms, `:ok` ops only):**
 
 | op | n | min | mean | p50 | p75 | p90 | p99 | p99.9 | max |
 |---|---|---|---|---|---|---|---|---|---|
-| read | 25 | 32.7 | 120.9 | 69.8 | 229.0 | 285.5 | 297.6 | 297.6 | 297.6 |
-| write | 25 | 40.7 | 94.0 | 60.1 | 80.3 | 316.2 | 350.0 | 350.0 | 350.0 |
+| read | 21 | 16.1 | 2471.3 | 51.2 | 445.9 | 10139.5 | 10208.7 | 10208.7 | 10208.7 |
+| write | 29 | 9.5 | 1115.7 | 50.9 | 82.3 | 10166.6 | 10242.9 | 10242.9 | 10242.9 |
 
-**Throughput over time (10 equal windows of 0.06s):**
+**Throughput over time (10 equal windows of 1.0s):**
 
 | window | 1 | 2 | 3 | 4 | 5 | 6 | 7 | 8 | 9 | 10 |
 |---|---|---|---|---|---|---|---|---|---|---|
-| ops | 0 | 0 | 0 | 1 | 3 | 7 | 10 | 9 | 7 | 13 |
-| ops/s | 0 | 0 | 0 | 16.7 | 50.0 | 116.6 | 166.6 | 150.0 | 116.6 | 216.6 |
+| ops | 18 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 32 |
+| ops/s | 17.2 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 30.6 |
 
-Completions — read: 25 ok / 0 info / 0 fail; write: 25 ok / 0 info / 0 fail; nemesis ops: 8.
+Completions — read: 21 ok / 0 info / 0 fail; write: 29 ok / 0 info / 0 fail; nemesis ops: 8.
 
 ### churn
 
 5 keys x 10 ops, concurrency 10, six rapid kill/start flaps with 1-2 s spacing — leadership changes faster than Raft's election timeout.
 
-Data ops were issued within a 0.5s span of a 20.7s-long run: the clients
+Data ops were issued within a 0.5s span of a 20.8s-long run: the clients
 blocked and retried through the fault windows, then completed in bursts —
 the window table below is therefore relative to the data span, not the full run.
 
@@ -137,17 +134,17 @@ the window table below is therefore relative to the data span, not the full run.
 
 | op | n | min | mean | p50 | p75 | p90 | p99 | p99.9 | max |
 |---|---|---|---|---|---|---|---|---|---|
-| read | 24 | 22.3 | 73.4 | 60.0 | 82.5 | 147.7 | 205.0 | 205.0 | 205.0 |
-| write | 26 | 29.5 | 104.4 | 68.0 | 101.4 | 268.7 | 300.4 | 300.4 | 300.4 |
+| read | 29 | 29.0 | 75.2 | 58.2 | 77.9 | 164.1 | 235.7 | 235.7 | 235.7 |
+| write | 21 | 38.4 | 117.2 | 72.2 | 223.3 | 247.4 | 312.0 | 312.0 | 312.0 |
 
 **Throughput over time (10 equal windows of 0.05s):**
 
 | window | 1 | 2 | 3 | 4 | 5 | 6 | 7 | 8 | 9 | 10 |
 |---|---|---|---|---|---|---|---|---|---|---|
-| ops | 0 | 0 | 1 | 3 | 2 | 8 | 4 | 6 | 10 | 16 |
-| ops/s | 0 | 0 | 20.0 | 60.1 | 40.1 | 160.4 | 80.2 | 120.3 | 200.5 | 320.8 |
+| ops | 0 | 0 | 2 | 1 | 6 | 5 | 9 | 7 | 10 | 10 |
+| ops/s | 0 | 0 | 37.8 | 18.9 | 113.5 | 94.5 | 170.2 | 132.4 | 189.1 | 189.1 |
 
-Completions — read: 24 ok / 0 info / 0 fail; write: 26 ok / 0 info / 0 fail; nemesis ops: 12.
+Completions — read: 29 ok / 0 info / 0 fail; write: 21 ok / 0 info / 0 fail; nemesis ops: 12.
 
 ### partition-halves
 
@@ -201,7 +198,27 @@ Completions — read: 24 ok / 0 info / 0 fail; write: 26 ok / 0 info / 0 fail; n
 
 5 keys x 10 ops, concurrency 10, interleaved kill/start + partition/heal.
 
-Data ops were issued within a 0.4s span of a 14.8s-long run: the clients
+**Latency (ms, `:ok` ops only):**
+
+| op | n | min | mean | p50 | p75 | p90 | p99 | p99.9 | max |
+|---|---|---|---|---|---|---|---|---|---|
+| read | 22 | 13.4 | 1912.3 | 59.2 | 180.5 | 10279.5 | 10283.4 | 10283.4 | 10283.4 |
+| write | 28 | 29.6 | 2244.2 | 47.2 | 66.8 | 10316.9 | 10395.5 | 10395.5 | 10395.5 |
+
+**Throughput over time (10 equal windows of 1.1s):**
+
+| window | 1 | 2 | 3 | 4 | 5 | 6 | 7 | 8 | 9 | 10 |
+|---|---|---|---|---|---|---|---|---|---|---|
+| ops | 2 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 48 |
+| ops/s | 1.9 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 45.4 |
+
+Completions — read: 22 ok / 0 info / 0 fail; write: 28 ok / 0 info / 0 fail; nemesis ops: 6.
+
+### snapshot-install
+
+5 keys x 200 ops (1000 data ops), concurrency 10: one node is killed at t~0 and held down 15 s so the other four commit 512+ ops and the leader compacts past its index; on restart the target's volatile log is empty, so it MUST adopt a snapshot (state + idempotency-token set) and traffic keeps flowing through it — the only suite that exercises the InstallSnapshot path end-to-end.
+
+Data ops were issued within a 4.4s span of a 16.3s-long run: the clients
 blocked and retried through the fault windows, then completed in bursts —
 the window table below is therefore relative to the data span, not the full run.
 
@@ -209,17 +226,17 @@ the window table below is therefore relative to the data span, not the full run.
 
 | op | n | min | mean | p50 | p75 | p90 | p99 | p99.9 | max |
 |---|---|---|---|---|---|---|---|---|---|
-| read | 29 | 24.0 | 78.0 | 50.6 | 101.2 | 200.6 | 208.5 | 208.5 | 208.5 |
-| write | 21 | 19.6 | 58.2 | 50.6 | 60.0 | 71.1 | 171.0 | 171.0 | 171.0 |
+| read | 461 | 10.5 | 40.0 | 35.0 | 44.5 | 57.0 | 124.5 | 304.9 | 304.9 |
+| write | 539 | 10.1 | 42.5 | 33.9 | 45.8 | 59.4 | 394.1 | 448.5 | 448.5 |
 
-**Throughput over time (10 equal windows of 0.04s):**
+**Throughput over time (10 equal windows of 0.44s):**
 
 | window | 1 | 2 | 3 | 4 | 5 | 6 | 7 | 8 | 9 | 10 |
 |---|---|---|---|---|---|---|---|---|---|---|
-| ops | 0 | 0 | 0 | 1 | 6 | 7 | 10 | 6 | 6 | 14 |
-| ops/s | 0 | 0 | 0 | 24.1 | 144.6 | 168.7 | 241.1 | 144.6 | 144.6 | 337.5 |
+| ops | 8 | 65 | 87 | 89 | 86 | 107 | 98 | 146 | 155 | 159 |
+| ops/s | 18.2 | 148.2 | 198.3 | 202.9 | 196.1 | 243.9 | 223.4 | 332.9 | 353.4 | 362.5 |
 
-Completions — read: 29 ok / 0 info / 0 fail; write: 21 ok / 0 info / 0 fail; nemesis ops: 6.
+Completions — read: 461 ok / 0 info / 0 fail; write: 539 ok / 0 info / 0 fail; nemesis ops: 2.
 
 ### soak
 
@@ -255,4 +272,4 @@ CP="$(cat <jepsen-classpath>):jepsen/src/clj"
 java -Xmx1g -cp "$CP" clojure.main -m raftcache.runner <suite>
 ```
 
-where `<suite>` is one of: register | register-multi | kill-leader | double-kill | churn | partition-halves | partition-random | mixed | soak | `all`.
+where `<suite>` is one of: register | register-multi | kill-leader | double-kill | churn | partition-halves | partition-random | mixed | snapshot-install | soak | `all`.

@@ -9,7 +9,7 @@ The spec behind this harness is [`design/JEPSEN.md`](../design/JEPSEN.md).
 
 ## What it covers
 
-Nine suites, all over the same 5-node cluster (`node1`–`node5`, quorum 3/5):
+Ten suites, all over the same 5-node cluster (`node1`–`node5`, quorum 3/5):
 
 | suite             | shape                                    | faults injected                          |
 |-------------------|------------------------------------------|------------------------------------------|
@@ -21,6 +21,7 @@ Nine suites, all over the same 5-node cluster (`node1`–`node5`, quorum 3/5):
 | `partition-halves`| 5 keys, concurrency 10                   | two 2 v 3 partition/heal cycles          |
 | `partition-random`| 5 keys, concurrency 10                   | two single-node isolation/heal cycles    |
 | `mixed`           | 5 keys, concurrency 10                   | interleaved kills + partitions           |
+| `snapshot-install`| 5 keys, concurrency 10, 200 ops/key (1000) | target node down 15 s until the leader compacts past it; on restart it must adopt a snapshot (state + idempotency tokens) |
 | `soak`            | 5 keys, concurrency 10, 20 ops/key (100) | long: 8 kill/start + 2 partition/heal    |
 
 **The bar (pass/fail):** WGL linearizability over the Knossos `Register` model,
@@ -80,7 +81,7 @@ java -Xmx1g -cp "$CP" clojure.main -m raftcache.runner all
 python3 report_gen.py
 ```
 
-`all` runs all seven suites in order and prints `ALL SUITES COMPLETE: GREEN` (or
+`all` runs all ten suites in order and prints `ALL SUITES COMPLETE: GREEN` (or
 `RED`) at the end. Run one suite in isolation by replacing `all` with its name,
 e.g. `register`, `kill-leader`, `soak`. `negctl` runs the cluster-free negative
 control described above.

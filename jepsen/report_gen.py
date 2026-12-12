@@ -22,6 +22,7 @@ SUITE_ORDER = [
     "partition-halves",
     "partition-random",
     "mixed",
+    "snapshot-install",
     "soak",
 ]
 
@@ -34,6 +35,7 @@ SUITE_DESC = {
     "partition-halves": "5 keys x 10 ops, concurrency 10, two 2v3 partition/heal cycles.",
     "partition-random": "5 keys x 10 ops, concurrency 10, two single-node isolation/heal cycles.",
     "mixed": "5 keys x 10 ops, concurrency 10, interleaved kill/start + partition/heal.",
+    "snapshot-install": "5 keys x 200 ops (1000 data ops), concurrency 10: one node is killed at t~0 and held down 15 s so the other four commit 512+ ops and the leader compacts past its index; on restart the target's volatile log is empty, so it MUST adopt a snapshot (state + idempotency-token set) and traffic keeps flowing through it — the only suite that exercises the InstallSnapshot path end-to-end.",
     "soak": "Long-duration soak: 5 keys x 20 ops (100 data ops), concurrency 10, 8 kill/start cycles + 2 partition/heal cycles (~82 s of fault injection).",
 }
 
