@@ -1426,6 +1426,136 @@ class RaftNodeBehaviorLeaderInstallSnapshotTest {
         }
     }
 
+    // ---- LIVENESS WITNESS GATE (bug #2, 2026-12-09): a dead peer's retained tail ----
+    // neither completes a commit quorum nor blocks the compaction gate.
+
+    @Test
+    void staleWitness_reportingATailPastTheLiveWitness_isExcludedFromCommitQuorum() {
+        try (final PassThruMiddleware middleware = new PassThruMiddleware();
+             final RaftManager raftManager = new RaftManager(new InMemoryTopologyDiscovery(), middleware)) {
+            final RaftNodeImpl node = newLeader(raftManager);
+            final RaftNodeBehaviorLeader leader = (RaftNodeBehaviorLeader) node.currentReceiver();
+
+            // The LIVE follower acks index 4 (not the tail); the DEAD peer (killed, EOF'd,
+            // or wedged half-open) still sits in the list retaining its last-reported tail
+            // 6. Without the gate, {leader@6, dead@6} is a fake quorum and commit advances
+            // to 6 -- entries the live quorum never held (leader death then loses them:
+            // non-linearizable). With it, commit stops at the live witness's tail.
+            final RecordingConnection live = new RecordingConnection("live", new TermIndex(TERM, 4L));
+            final NonWitness dead = new NonWitness("dead", new TermIndex(TERM, LAST_INDEX));
+            node.activeConnections.add(live);
+            node.activeConnections.add(dead);
+
+            leader.onAcknowledgeEntries(live, new AcknowledgeEntries(TERM, true, ti(TERM, 4L)));
+
+            assertEquals(new TermIndex(TERM, 4L), node.logs.getCommittedTermIndex(),
+                    "commit stops at the LIVE witness's tail: a dead peer's retained tail must not count toward quorum");
+            closeCurrent(node);
+        }
+    }
+
+    @Test
+    void staleLaggard_doesNotBlockCompactionOfTheCaughtUpLog() {
+        try (final PassThruMiddleware middleware = new PassThruMiddleware();
+             final RaftManager raftManager = new RaftManager(new InMemoryTopologyDiscovery(), middleware)) {
+            final RaftNodeImpl node = newLeader(raftManager);
+            final RaftNodeBehaviorLeader leader = (RaftNodeBehaviorLeader) node.currentReceiver();
+            node.setSnapshotSupplier(() -> new Snapshot(TERM, LAST_INDEX, Map.of()));
+
+            // One live replica at the tail, one DEAD peer stuck at index 1. Without the
+            // gate, the compaction allMatch over replicas includes the dead laggard
+            // (1 < 6) and compaction is blocked for the life of the session -- the RC8
+            // wedge, a second cause. With it, compaction proceeds; the dead peer, on
+            // recovery below the start point, takes the designed InstallSnapshot path.
+            final RecordingConnection live = new RecordingConnection("live", new TermIndex(TERM, LAST_INDEX));
+            final NonWitness dead = new NonWitness("dead", new TermIndex(TERM, LAGGARD_INDEX));
+            node.activeConnections.add(live);
+            node.activeConnections.add(dead);
+
+            leader.onAcknowledgeEntries(live, new AcknowledgeEntries(TERM, true, ti(TERM, LAST_INDEX)));
+
+            assertEquals(new TermIndex(TERM, LAST_INDEX), node.logs.getCommittedTermIndex());
+            assertTrue(node.logs.hasStartPointSnapshot(),
+                    "a dead laggard must not block compaction: every LIVE replica is at the commit point");
+            assertEquals(new TermIndex(TERM, LAST_INDEX), node.logs.getStartTermIndex(),
+                    "the log is compacted to the committed boundary");
+            closeCurrent(node);
+        }
+    }
+
+    // ---- NO-REWIND (bug #2, 2026-12-09): a stale ack reporting a LOWER tail keeps the
+    // ---- stored (higher) tail; genuine forward progress is still adopted.
+
+    @Test
+    void refusalAck_reportingALowerTail_keepsTheStoredHigherTail() {
+        try (final PassThruMiddleware middleware = new PassThruMiddleware();
+             final RaftManager raftManager = new RaftManager(new InMemoryTopologyDiscovery(), middleware)) {
+            final RaftNodeImpl node = newLeader(raftManager);
+            final RaftNodeBehaviorLeader leader = (RaftNodeBehaviorLeader) node.currentReceiver();
+
+            // The peer already reported the tail (6) on an earlier ack; this refusal is a
+            // STALE answer (out-of-order delivery, or computed before it processed newer
+            // entries) reporting index 1. Adopting it would corrupt the peer's witness
+            // position -- and pair that corruption with the FRESH liveness stamp the
+            // handler sets, the worst combination for the commit quorum.
+            final RecordingConnection follower = new RecordingConnection("follower", new TermIndex(TERM, LAST_INDEX));
+            node.activeConnections.add(follower);
+
+            leader.onAcknowledgeEntries(follower, new AcknowledgeEntries(TERM, false, ti(TERM, LAGGARD_INDEX)));
+
+            assertEquals(new TermIndex(TERM, LAST_INDEX), follower.getTermIndex(),
+                    "a stale refusal must not rewind the connection to its reported (lower) tail");
+            assertEquals(0L, node.logs.getCommittedTermIndex().getIndex(),
+                    "the refusal branch performs no commit alignment");
+            assertTrue(follower.getLastEntriesAcknowledged().isAfter(ACKED_ONCE),
+                    "the refusal still reported the peer's real position: the liveness stamp updates (no re-probe loop)");
+            closeCurrent(node);
+        }
+    }
+
+    @Test
+    void successAck_reportingALowerTail_keepsTheStoredHigherTailAndCommitsOnIt() {
+        try (final PassThruMiddleware middleware = new PassThruMiddleware();
+             final RaftManager raftManager = new RaftManager(new InMemoryTopologyDiscovery(), middleware)) {
+            final RaftNodeImpl node = newLeader(raftManager);
+            final RaftNodeBehaviorLeader leader = (RaftNodeBehaviorLeader) node.currentReceiver();
+
+            // Same stale-answer shape on the SUCCESS branch (the former TODO at that spot):
+            // a success ack reporting index 1 from a peer that already reported 6.
+            final RecordingConnection follower = new RecordingConnection("follower", new TermIndex(TERM, LAST_INDEX));
+            node.activeConnections.add(follower);
+
+            leader.onAcknowledgeEntries(follower, new AcknowledgeEntries(TERM, true, ti(TERM, LAGGARD_INDEX)));
+
+            assertEquals(new TermIndex(TERM, LAST_INDEX), follower.getTermIndex(),
+                    "a stale success ack must not rewind the connection to its reported (lower) tail");
+            assertEquals(new TermIndex(TERM, LAST_INDEX), node.logs.getCommittedTermIndex(),
+                    "commit alignment uses the RETAINED tail (the peer's true position), not the stale report");
+            closeCurrent(node);
+        }
+    }
+
+    @Test
+    void successAck_reportingAHigherTail_adoptsTheProgress() {
+        try (final PassThruMiddleware middleware = new PassThruMiddleware();
+             final RaftManager raftManager = new RaftManager(new InMemoryTopologyDiscovery(), middleware)) {
+            final RaftNodeImpl node = newLeader(raftManager);
+            final RaftNodeBehaviorLeader leader = (RaftNodeBehaviorLeader) node.currentReceiver();
+
+            // The guard is ONE-directional: genuine forward progress (a higher reported
+            // tail) is adopted exactly as before -- only STALE (lower) answers refuse.
+            final RecordingConnection follower = new RecordingConnection("follower", new TermIndex(TERM, LAGGARD_INDEX));
+            node.activeConnections.add(follower);
+
+            leader.onAcknowledgeEntries(follower, new AcknowledgeEntries(TERM, true, ti(TERM, LAST_INDEX)));
+
+            assertEquals(new TermIndex(TERM, LAST_INDEX), follower.getTermIndex(),
+                    "genuine forward progress is adopted (the guard only refuses lower tails)");
+            assertEquals(new TermIndex(TERM, LAST_INDEX), node.logs.getCommittedTermIndex());
+            closeCurrent(node);
+        }
+    }
+
     /**
      * A minimal mutable {@link NodeConnectionOutbound}: the leader's send path mutates its
      * term-index and pacing stamps, so (unlike the read-only pre-vote stubs) the accessors
@@ -1436,7 +1566,8 @@ class RaftNodeBehaviorLeaderInstallSnapshotTest {
      * {@link #sendInstallSnapshot} and {@link #sendAppendEntries} are recorded; everything
      * else is inert.
      */
-    private static final class RecordingConnection implements NodeConnectionOutbound {
+    // NOT final: NonWitness extends it to flip isCommitWitness (witness tests below).
+    private static class RecordingConnection implements NodeConnectionOutbound {
         private final String remoteNodeId;
         private final List<AppendEntries> appendEntriesSent = new ArrayList<>();
         private final List<InstallSnapshot> installSnapshotsSent = new ArrayList<>();
@@ -1604,6 +1735,23 @@ class RaftNodeBehaviorLeaderInstallSnapshotTest {
 
         @Override
         public void sendFailoverResponse(FailoverResponse response) {
+        }
+    }
+
+    /**
+     * A {@link RecordingConnection} whose peer is NO LONGER A COMMIT WITNESS: the production
+     * impl returns false once the connection is dead or its last ack is older than the
+     * 200 ms window. The witness-gate tests need a connection that retains its last-reported
+     * tail (the failure shape the fix targets) while the gate excludes it from quorums.
+     */
+    private static final class NonWitness extends RecordingConnection {
+        NonWitness(String remoteNodeId, TermIndex termIndex) {
+            super(remoteNodeId, termIndex);
+        }
+
+        @Override
+        public boolean isCommitWitness(Instant now) {
+            return false;
         }
     }
 }

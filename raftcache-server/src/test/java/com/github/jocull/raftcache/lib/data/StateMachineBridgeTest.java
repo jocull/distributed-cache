@@ -21,9 +21,11 @@ import java.time.Duration;
 import java.time.Instant;
 import java.util.Arrays;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
+import java.util.Set;
 
 import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertDoesNotThrow;
@@ -729,5 +731,194 @@ public class StateMachineBridgeTest {
         assertTrue(partitionMap.getData("good").isPresent(),
                 "A legitimate commit after a refused batch must still apply");
         assertEquals(1L, bridge.getLastAppliedIndex());
+    }
+
+    // ---- IDEMPOTENCY (BUG-2, 2026-12-10) ----
+    //
+    // The 2026-12-09 23:34 RED run: proc5's write committed once (its ack was lost), the
+    // client retry arrived as a FRESH log entry that the leader appended AFTER proc4's
+    // write to the same key, and the state machine re-applied the old value on top of the
+    // new one -- a read pinned after the re-apply served the reverted value, breaking
+    // linearizability. The fix: the client tags one logical write with one idempotency
+    // token and re-sends the SAME token on retry; every node suppresses a put whose token
+    // it has already applied, regardless of the key's current value or any delete/flush
+    // in between (the token set -- not the live state -- decides; pruning it on
+    // delete/flush would let a retried write re-apply and re-break the ordering).
+
+    /** A token-tagged put (the 3-arg carrier the dedup guard reads). */
+    private static KeyDataInput input(String key, String value, String token) {
+        return new KeyDataInput(key, Map.of("value", value.getBytes(StandardCharsets.UTF_8)), token);
+    }
+
+    @Test
+    void testRetriedTokenAfterInterveningWriteIsASuppression() {
+        // The exact shape of the 23:34 RED: the original write applies, a DIFFERENT
+        // logical write (fresh token) overwrites the key, then the original's retry
+        // arrives as a higher-index entry -- it must stay a no-op, not revert the key.
+        commit(new RaftLog<>(new TermIndex(1, 1), input("key1", "v1", "token-A")));
+        commit(new RaftLog<>(new TermIndex(1, 2), input("key1", "v2", "token-B")));
+        final long v2Version = partitionMap.getData("key1").orElseThrow().getVersion();
+
+        commit(new RaftLog<>(new TermIndex(1, 3), input("key1", "v1", "token-A"))); // the retry
+
+        assertTrue(partitionMap.getData("key1").isPresent());
+        assertArrayEquals("v2".getBytes(StandardCharsets.UTF_8),
+                partitionMap.getData("key1").orElseThrow().getData().get("value"),
+                "A retried write must not revert the key past an intervening write");
+        assertEquals(v2Version, partitionMap.getData("key1").orElseThrow().getVersion(),
+                "A suppressed retry must not re-stamp the key's version");
+        assertEquals(3L, bridge.getLastAppliedIndex(),
+                "The suppressed entry is committed -- its index must still count as applied");
+        assertTrue(bridge.appliedWriteTokens().contains("token-A"));
+        assertTrue(bridge.appliedWriteTokens().contains("token-B"));
+    }
+
+    @Test
+    void testDistinctTokensForTheSameKeyBothApply() {
+        // Two genuinely different logical writes to the same key are both honored -- the
+        // guard is keyed on the token, never on (key, value) identity.
+        commit(new RaftLog<>(new TermIndex(1, 1), input("key1", "v1", "token-A")));
+        commit(new RaftLog<>(new TermIndex(1, 2), input("key1", "v1", "token-B"))); // same value, new token
+
+        assertArrayEquals("v1".getBytes(StandardCharsets.UTF_8),
+                partitionMap.getData("key1").orElseThrow().getData().get("value"));
+        assertEquals(2L, bridge.getLastAppliedIndex());
+        assertEquals(2, bridge.appliedWriteTokens().size());
+
+        // Re-delivering either one is a suppression now that both tokens are applied
+        commit(new RaftLog<>(new TermIndex(1, 3), input("key1", "v1", "token-A")));
+        commit(new RaftLog<>(new TermIndex(1, 4), input("key1", "v1", "token-B")));
+        assertEquals(2L, partitionMap.getData("key1").orElseThrow().getVersion(),
+                "Re-delivered distinct tokens must not re-apply");
+        assertEquals(4L, bridge.getLastAppliedIndex(), "Re-delivered entries still advance the applied index");
+    }
+
+    @Test
+    void testTokenSurvivesDeleteAndFlushSuppression() {
+        // The no-pruning decision: a delete (or a flush) must NOT drop the applied token,
+        // or a retry of the original write would re-apply the key the client meant to
+        // delete -- the token set is the record of applied writes, not of live state.
+        commit(new RaftLog<>(new TermIndex(1, 1), input("key1", "v1", "token-A")));
+        commit(new RaftLog<>(new TermIndex(1, 2), new KeyDataDeleteInput("key1")));
+        assertTrue(partitionMap.getData("key1").isEmpty(), "Setup: the key is deleted");
+        assertTrue(bridge.appliedWriteTokens().contains("token-A"),
+                "A delete must not prune the applied token");
+
+        commit(new RaftLog<>(new TermIndex(1, 3), input("key1", "v1", "token-A"))); // the retry
+
+        assertTrue(partitionMap.getData("key1").isEmpty(),
+                "A retry of a deleted write must stay suppressed, not resurrect the key");
+        assertEquals(3L, bridge.getLastAppliedIndex());
+
+        // Same decision across a flush
+        commit(new RaftLog<>(new TermIndex(1, 4), new KeyDataFlushInput()));
+        commit(new RaftLog<>(new TermIndex(1, 5), input("key2", "v1", "token-C")));
+        assertTrue(partitionMap.getData("key2").isPresent(), "Setup: key2 lives after the flush");
+        commit(new RaftLog<>(new TermIndex(1, 6), new KeyDataFlushInput()));
+        assertTrue(bridge.appliedWriteTokens().contains("token-C"),
+                "A flush must not prune the applied token");
+        commit(new RaftLog<>(new TermIndex(1, 7), input("key2", "v1", "token-C"))); // the retry
+
+        assertTrue(partitionMap.getData("key2").isEmpty(),
+                "A retry of a flushed write must stay suppressed, not resurrect the key");
+        assertEquals(7L, bridge.getLastAppliedIndex());
+    }
+
+    @Test
+    void testNullTokenPutIsNotDeduplicated() {
+        // Legacy / non-idempotent callers send no token: their re-delivery re-applies
+        // (the documented tradeoff -- suppression is opt-in per write, via the token).
+        commit(new RaftLog<>(new TermIndex(1, 1), input("key1", "v1")));
+        final long firstVersion = partitionMap.getData("key1").orElseThrow().getVersion();
+
+        commit(new RaftLog<>(new TermIndex(1, 2), input("key1", "v1")));
+
+        assertEquals(firstVersion + 1, partitionMap.getData("key1").orElseThrow().getVersion(),
+                "A tokenless re-delivery re-applies -- no token, no suppression");
+        assertEquals(0, bridge.appliedWriteTokens().size(), "Tokenless writes register no token");
+    }
+
+    @Test
+    void testSuppressionIsIdenticalAcrossAnAdoptingNode() {
+        // Every node applies the same suppression, so they converge: a node that adopts
+        // the sender's snapshot (data AND applied-token set) must treat the same retry
+        // as a no-op exactly as the origin did.
+        final TimedStateMachine origin = new TimedStateMachine();
+        origin.commit(new RaftLog<>(new TermIndex(1, 1), input("key1", "v1", "token-A")));
+        origin.commit(new RaftLog<>(new TermIndex(1, 2), input("key1", "v2", "token-B")));
+        final Snapshot snapshot = origin.bridge.getSnapshot();
+
+        final TimedStateMachine laggard = new TimedStateMachine();
+        laggard.bridge.adopt(snapshot);
+        assertArrayEquals("v2".getBytes(StandardCharsets.UTF_8),
+                laggard.map.getData("key1").orElseThrow().getData().get("value"),
+                "Setup: the laggard restored the origin's state");
+        assertTrue(laggard.bridge.appliedWriteTokens().contains("token-A"),
+                "The applied-token set must ride the snapshot onto the adopting node");
+
+        // The origin's ack was lost for index 1 and its client retried: the fresh retry
+        // entry reaches BOTH nodes after the snapshot boundary. Both must suppress it.
+        origin.commit(new RaftLog<>(new TermIndex(1, 3), input("key1", "v1", "token-A")));
+        laggard.commit(new RaftLog<>(new TermIndex(1, 3), input("key1", "v1", "token-A")));
+
+        assertArrayEquals("v2".getBytes(StandardCharsets.UTF_8),
+                origin.map.getData("key1").orElseThrow().getData().get("value"),
+                "The origin must suppress its own retry");
+        assertArrayEquals("v2".getBytes(StandardCharsets.UTF_8),
+                laggard.map.getData("key1").orElseThrow().getData().get("value"),
+                "The adopting node must suppress the same retry identically -- diverging here re-breaks linearizability");
+        assertEquals(3L, origin.bridge.getLastAppliedIndex());
+        assertEquals(3L, laggard.bridge.getLastAppliedIndex());
+    }
+
+    @Test
+    void testSnapshotInstalledEventCarriesTheTokenSet() {
+        // The wire path: the adopting node's bridge adopts from the SnapshotInstalled
+        // payload (its token set, not just its entries), so a retry of a pre-snapshot
+        // write stays a no-op there too.
+        final TimedStateMachine origin = new TimedStateMachine();
+        origin.commit(new RaftLog<>(new TermIndex(1, 1), input("key1", "v1", "token-A")));
+        origin.commit(new RaftLog<>(new TermIndex(1, 2), input("key1", "v2", "token-B")));
+        final Snapshot snapshot = origin.bridge.getSnapshot();
+
+        final TimedStateMachine laggard = new TimedStateMachine();
+        laggard.nodeEventBus.publish(new SnapshotInstalled(1, 2, snapshot));
+        assertArrayEquals("v2".getBytes(StandardCharsets.UTF_8),
+                laggard.map.getData("key1").orElseThrow().getData().get("value"),
+                "Setup: the SnapshotInstalled event adopted the state");
+        assertTrue(laggard.bridge.appliedWriteTokens().contains("token-A"),
+                "The event path must adopt the token set with the payload");
+
+        laggard.commit(new RaftLog<>(new TermIndex(1, 3), input("key1", "v1", "token-A")));
+        assertArrayEquals("v2".getBytes(StandardCharsets.UTF_8),
+                laggard.map.getData("key1").orElseThrow().getData().get("value"),
+                "A retry of a token the snapshot carries must stay a no-op after install");
+        assertEquals(3L, laggard.bridge.getLastAppliedIndex());
+    }
+
+    @Test
+    void testSnapshotRecordTokenComponent() {
+        // The record normalizes and detaches its token set exactly as it does entries:
+        // a bypassed null (JDK deserialization) becomes an empty set, not null; the
+        // 3-arg convenience ctor is the legacy shape with an empty set.
+        final Snapshot legacy = new Snapshot(1L, 1L, Map.of());
+        assertEquals(Set.of(), legacy.appliedWriteTokens(),
+                "The 3-arg convenience ctor must default the token set to empty");
+
+        // The compact ctor normalizes a null set (the deserialization-bypass shape)
+        // instead of exposing it -- construct via the 4-arg record with null:
+        final Snapshot bypassed = new Snapshot(1L, 1L, Map.of(), null);
+        assertEquals(Set.of(), bypassed.appliedWriteTokens(),
+                "A bypassed null token set must normalize to an empty set");
+
+        // A token set is a detached, unmodifiable copy
+        final Set<String> live = new HashSet<>(Set.of("token-A"));
+        final Snapshot tagged = new Snapshot(1L, 1L, Map.of(), live);
+        live.clear();
+        assertTrue(tagged.appliedWriteTokens().contains("token-A"),
+                "The snapshot's token set must be a detached copy");
+        assertThrows(UnsupportedOperationException.class,
+                () -> tagged.appliedWriteTokens().add("token-X"),
+                "The snapshot's token set must be unmodifiable");
     }
 }

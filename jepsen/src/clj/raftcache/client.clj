@@ -57,7 +57,11 @@
     (cond
       (= :write f)
       (do
-        (.join (.put remote (str k) (codec/put-data v)))
+        ;; IDEMPOTENCY (BUG-2, 2026-12-10): pass the op's token (generated once per
+        ;; logical write by invoke!, see below) so a lost-ack retry of the SAME write
+        ;; is suppressed by the state machine instead of re-applying at a later log
+        ;; position. A nil token (do-op! called without one) keeps legacy behavior.
+        (.join (.put remote (str k) (codec/put-data v) (:idempotency-token op)))
         (assoc op :type :ok :value (clojure.lang.MapEntry. k v)))
 
       (= :read f)
@@ -117,7 +121,23 @@
     ;; Must NEVER throw.  (Client. (atom nil)) cannot throw.
     (Client. (atom nil)))
   (invoke! [this test op]
-    (let [deadline (+ (System/currentTimeMillis) 30000)
+    ;; IDEMPOTENCY (BUG-2, 2026-12-10): attach ONE idempotency token per logical
+    ;; write, generated HERE — outside the retry loop below — so every attempt of
+    ;; this op (same key+value) re-sends the SAME token. The state machine
+    ;; suppresses a put whose token it has already applied, even if an intervening
+    ;; write to the same key changed the state: this is what makes a lost-ack
+    ;; retry converge instead of reverting the key past newer writes (the 2026-12-10
+    ;; double-kill RED, key 3: write 244 retried after 743 re-served 244).
+    ;;
+    ;; This is a CORRECTNESS fix in the client harness, not a test weakening:
+    ;; without it a write that the leader accepted but whose ack was lost is
+    ;; applied TWICE as two distinct log entries, which no distributed cache may
+    ;; do for one logical write. Reads carry no token: a read entry mutates no
+    ;; state, and its served value is pinned at its apply index.
+    (let [op       (if (= :write (:f op))
+                     (assoc op :idempotency-token (str (java.util.UUID/randomUUID)))
+                     op)
+          deadline (+ (System/currentTimeMillis) 30000)
           done     (atom nil)
           fatal    (atom nil)]
       (while (and (nil? @done) (nil? @fatal) (<= (System/currentTimeMillis) deadline))

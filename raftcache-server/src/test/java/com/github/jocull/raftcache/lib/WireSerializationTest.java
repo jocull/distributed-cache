@@ -58,6 +58,7 @@ import java.util.UUID;
 import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
@@ -284,6 +285,31 @@ class WireSerializationTest {
         // carries nothing, so the round-trip is just "an empty flush marker comes back".
         KeyDataFlushInput flush = new KeyDataFlushInput();
         assertEquals(flush, roundTripEntry(new AppendEntries.RaftLog(new TermIndex(1, 4), flush)));
+    }
+
+    @Test
+    void idempotencyTokenRidesTheWire_andAbsenceRoundTripsAsNoToken() throws Exception {
+        // IDEMPOTENCY (BUG-2, 2026-12-10): the token is proto field 3 of KeyDataInput.
+        // A token-carrying put must round-trip its exact token (the retry is recognized
+        // ONLY by the same token); a token-less put (null — a legacy / non-idempotent
+        // caller) must round-trip as null: proto3 encodes absence as "" and the codec
+        // maps it back, so "no token" stays "no token" (apply again on retry, as before).
+        Map<String, byte[]> data = Map.of("field-a", new byte[]{1, 2, 3});
+        final String token = "550e8400-e29b-41d4-a716-446655440000";
+
+        final KeyDataInput withToken = new KeyDataInput("orders:1", data, token);
+        final KeyDataInput withTokenBack =
+                (KeyDataInput) roundTripEntry(new AppendEntries.RaftLog(new TermIndex(1, 1), withToken));
+        assertKeyDataInput("orders:1", data, withTokenBack);
+        assertEquals(token, withTokenBack.getIdempotencyToken(),
+                "the idempotency token must round-trip exactly");
+
+        final KeyDataInput noToken = new KeyDataInput("orders:1", data);
+        final KeyDataInput noTokenBack =
+                (KeyDataInput) roundTripEntry(new AppendEntries.RaftLog(new TermIndex(1, 2), noToken));
+        assertKeyDataInput("orders:1", data, noTokenBack);
+        assertNull(noTokenBack.getIdempotencyToken(),
+                "proto3's \"\" (no token) must map back to null — non-idempotent callers stay non-idempotent");
     }
 
     @Test

@@ -75,6 +75,14 @@ message KeyDataInput {
   // name -> raw value bytes, flat per the flat-payload rule (a proto3 map of
   // scalar bytes; no nested object graph).
   map<string, bytes> data = 2;
+  // IDEMPOTENCY (BUG-2, 2026-12-10): a client-generated token identifying ONE
+  // logical write. A client that retries the same logical write (after a timeout
+  // or leader change) re-sends the SAME token; the state machine suppresses a put
+  // whose token it has already applied, so a retry can never re-order the key past
+  // an intervening write (the linearizability revert seen under double-kill). Empty
+  // string == "no token" (legacy / non-idempotent callers); the field is plain
+  // proto3 so absence round-trips as "".
+  string idempotency_token = 3;
 }
 
 // Delete: key only.

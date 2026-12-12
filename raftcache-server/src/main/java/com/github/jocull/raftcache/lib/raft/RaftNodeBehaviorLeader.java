@@ -561,6 +561,7 @@ class RaftNodeBehaviorLeader extends RaftNodeBehavior {
     }
 
     private void updateCommittedIndex() {
+        final Instant witnessNow = Instant.now();
         final List<TermIndex> currentIndices;
         synchronized (self.getActiveConnections()) {
             // MEMBERSHIP.md stage 3 gate (b): a not-yet-admitted joiner must not count
@@ -572,10 +573,38 @@ class RaftNodeBehaviorLeader extends RaftNodeBehavior {
             // verbatim -- unregistered id AND a pending join in the uncommitted tail --
             // so legitimate unregistered peers (stub links, pre-admission links) keep
             // counting, exactly as before stage 3.
+            //
+            // LIVENESS WITNESS GATE (Jepsen double-kill 2026-12-09, bug #2): a dead
+            // connection (peer killed, socket EOF'd) or a wedged one (half-open TCP,
+            // frozen process) still sits in this list carrying its last-reported tail.
+            // Counting that retained tail could commit entries held only by the leader
+            // plus the gone peer -- the tail was real when reported, but it is no longer
+            // backed by a live quorum, and if the leader then dies the "committed"
+            // entries are lost from the new leader: non-linearizable. Exclude any
+            // connection that is not a live commit witness (see
+            // NodeCommunicationState#isCommitWitness); test stubs inherit the default
+            // (always live) and are unaffected.
             currentIndices = self.getActiveConnections().stream()
                     .filter(c -> {
                         final String witnessId = c.getRemoteNodeId();
-                        if (witnessId == null || !isPendingJoinNotAdmitted(witnessId)) {
+                        // Unbound client links (null id, termIndex (0,0), never ack) are
+                        // not cluster members: they always sit at the bottom of the
+                        // quorum projection, so counting them was always harmless and the
+                        // witness gate must not touch them. They can never satisfy the
+                        // gate (a client link never acks, so its liveness stamp stays at
+                        // Instant.EPOCH for the life of the session) and logging their
+                        // exclusion once per heartbeat tick floods the log (seen live in
+                        // CrossClientRYWTest, 2026-12-10). Count them exactly as
+                        // pre-witness-gate stage 3 did: unregistered, admitted.
+                        if (witnessId == null) {
+                            return true;
+                        }
+                        if (!c.isCommitWitness(witnessNow)) {
+                            LOGGER.warn("{} Witness {} is not live (last ack {}, dead={}) - excluding from commit quorum",
+                                    self.getId(), witnessId, c.getLastEntriesAcknowledged(), c.isDead());
+                            return false;
+                        }
+                        if (!isPendingJoinNotAdmitted(witnessId)) {
                             return true;
                         }
                         LOGGER.warn("{} Witness {} is a joiner awaiting admission (join uncommitted) - excluding from quorum",
@@ -641,8 +670,17 @@ class RaftNodeBehaviorLeader extends RaftNodeBehavior {
         // attached, five compaction events all-run (startup, election storm, teardown),
         // zero in the 80-minute service window, the log growing to ~167k records and the
         // O(n) commit/range reads saturating the node.
+        // LIVENESS WITNESS GATE (bug #2, 2026-12-09): the same live-witness filter the
+        // commit quorum above uses. A wedged-but-not-EOF'd laggard (half-open TCP, frozen
+        // process) otherwise fails the allMatch below forever and blocks compaction for the
+        // life of the session -- the log grows unbounded and the O(n) commit/range reads
+        // saturate the node (the RC8 soak failure mode, a second cause). Excluding it lets
+        // compaction proceed; when the peer recovers it is below the start point and takes
+        // the designed InstallSnapshot recovery path (S2 keeps its install progress-only).
+        final Instant compactionNow = Instant.now();
         final List<NodeConnectionOutbound> replicas = self.activeConnections.stream()
                 .filter(c -> c.getRemoteNodeId() != null)
+                .filter(c -> c.isCommitWitness(compactionNow))
                 .collect(Collectors.toList());
         if (!replicas.isEmpty() && self.snapshotSupplier() != null
                 && self.logs.getCommittedTermIndex().getIndex() - self.logs.getStartTermIndex().getIndex()
@@ -794,11 +832,16 @@ class RaftNodeBehaviorLeader extends RaftNodeBehavior {
         }
         if (!acknowledgeEntries.isSuccess()) {
             LOGGER.warn("{} Received AcknowledgeEntries without success from {}: {}, {} @ term {}", self.getId(), sender.getRemoteNodeId(), acknowledgeEntries.getTerm(), acknowledgeEntries.getCurrentTermIndex(), acknowledgeEntries.getTerm());
-            final TermIndex previous = sender.getTermIndex();
-            sender.setTermIndex(new TermIndex(
-                    acknowledgeEntries.getCurrentTermIndex().getTerm(),
-                    acknowledgeEntries.getCurrentTermIndex().getIndex()
-            ));
+            // NO-REWIND (bug #2, 2026-12-09): the tail already stored on this connection was
+            // reported by this peer on an EARLIER ack, and a follower's tail never moves
+            // backwards while we remain leader of this term (truncation requires a
+            // higher-term election, and a higher term in the message steps us down in the
+            // first guard above). A refusal reporting a LOWER tail is therefore a stale
+            // answer -- out-of-order delivery across a reconnection, or computed before the
+            // peer processed newer entries. Adopting it would corrupt this peer's witness
+            // position (and pair the corruption with a FRESH liveness stamp below, the worst
+            // combination for the commit quorum), so keep the higher tail.
+            adoptIfNotLower(sender, acknowledgeEntries.getCurrentTermIndex());
             // The refusal REPORTED this peer's real tail, so its position is no longer
             // unknown: treat the refusal as an acknowledgement of position. Without this,
             // a peer that refuses a position probe (e.g. one already compacted below our
@@ -808,22 +851,44 @@ class RaftNodeBehaviorLeader extends RaftNodeBehavior {
             // would never be reached. The adopted tail plus this flag routes the next pass
             // straight into the laggard gate.
             sender.setLastEntriesAcknowledged(Instant.now());
-            LOGGER.warn("{} Rewound {}: {} -> {}", self.id, sender.getRemoteNodeId(), previous, sender.getTermIndex());
             return;
         }
 
-        // TODO: What happens if we get out-of-order ack's, moving the term/index backwards?
-        //       Does that matter? Would it fix itself?
         LOGGER.debug("{} received AcknowledgeEntries from {} moving index {} -> {} @ term {}", self.getId(), sender.getRemoteNodeId(), sender.getTermIndex(), acknowledgeEntries.getCurrentTermIndex(), acknowledgeEntries.getTerm());
-        sender.setTermIndex(new TermIndex(
-                acknowledgeEntries.getCurrentTermIndex().getTerm(),
-                acknowledgeEntries.getCurrentTermIndex().getIndex()));
+        // NO-REWIND (bug #2, 2026-12-09): the same stale-answer guard as the refusal branch
+        // above (the former TODO at this spot) -- a success ack reporting a tail lower than
+        // the one this peer already reported is out-of-order delivery, not progress; adopt
+        // forward-only.
+        adoptIfNotLower(sender, acknowledgeEntries.getCurrentTermIndex());
 
         updateCommittedIndex();
         sender.setLastEntriesAcknowledged(Instant.now());
 
         // Are there more entries to send? Go ahead and send them!
         appendEntries(AppendEntriesTrigger.CONTINUATION);
+    }
+
+    /**
+     * NO-REWIND guard used by both {@link #onAcknowledgeEntries} branches (bug #2,
+     * 2026-12-09): adopt the tail reported by the ack on the connection only if it is
+     * NOT lower than the one already stored there. While we remain leader of this term,
+     * this peer's real tail is monotonically non-decreasing (truncation requires a
+     * higher-term election, and a higher term in the message steps us down in the first
+     * guard of the handler), so a lower reported tail is a stale answer — out-of-order
+     * delivery across a reconnection, or computed before the peer processed newer
+     * entries. Adopting it would corrupt the peer's witness position and, paired with
+     * the fresh liveness stamp the caller then sets, could drag the commit quorum
+     * backwards; keep the stored (higher) tail instead.
+     */
+    private void adoptIfNotLower(NodeConnectionOutbound sender, com.github.jocull.raftcache.lib.raft.messages.TermIndex reported) {
+        final TermIndex previous = sender.getTermIndex();
+        final TermIndex candidate = new TermIndex(reported.getTerm(), reported.getIndex());
+        if (candidate.compareTo(previous) >= 0) {
+            sender.setTermIndex(candidate);
+            return;
+        }
+        LOGGER.warn("{} Ack from {} reports a LOWER tail ({} vs stored {}) - keeping stored (stale/out-of-order)",
+                self.getId(), sender.getRemoteNodeId(), candidate, previous);
     }
 
     /**

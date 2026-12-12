@@ -6,11 +6,21 @@ import com.github.jocull.raftcache.lib.topology.NodeAddress;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
+import java.time.Duration;
 import java.time.Instant;
 import java.util.concurrent.CompletableFuture;
 
 class NodeConnectionOutboundImpl implements NodeConnectionOutbound {
     private static final Logger LOGGER = LoggerFactory.getLogger(NodeConnectionOutboundImpl.class);
+
+    // A peer is a commit witness only while it is actually reachable and acknowledging: with
+    // 50 ms heartbeats a live follower acks every 50 ms, so four missed heartbeats (200 ms)
+    // means the peer is dead (killed, network cut) or wedged (half-open TCP, frozen process)
+    // -- either way its retained last-reported tail must not count toward the commit quorum
+    // (that tail could commit entries no live quorum holds) nor block the leader's compaction
+    // forever. 200 ms stays generous for a healthy ack (scheduling, GC) while a truly wedged
+    // peer is excluded within one election-timeout band (150-300 ms).
+    private static final Duration COMMIT_WITNESS_WINDOW = Duration.ofMillis(200L);
 
     private String remoteNodeId;
     // True once an Introduction or AnnounceClusterTopology handler has been dispatched on this
@@ -340,5 +350,14 @@ class NodeConnectionOutboundImpl implements NodeConnectionOutbound {
     @Override
     public boolean isDead() {
         return channel.isDead();
+    }
+
+    @Override
+    public boolean isCommitWitness(Instant now) {
+        // Dead transports never witness (their retained tail is unbacked), and a live one
+        // witnesses only while its last ack is inside the window: lastEntriesAcknowledged
+        // starts at EPOCH, so a bound-but-never-acked connection fails the window too --
+        // which is correct, since its tail is still unknown (the probe-first gate's target).
+        return !isDead() && lastEntriesAcknowledged.plus(COMMIT_WITNESS_WINDOW).isAfter(now);
     }
 }

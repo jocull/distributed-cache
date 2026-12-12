@@ -99,9 +99,14 @@ import java.util.concurrent.TimeoutException;
  * <p>Writes go to the current leader and complete only after it has ACKed — which the leader
  * behavior does only after commit by a majority <em>and</em> leader-local apply (apply-then-
  * acknowledge), so a completed write is durable and <b>read-your-own-write holds</b> the moment
- * the future completes. The cache is last-writer-wins by key with <b>no dedup table</b>: a
- * failed-then-retried write re-applies the same key→value and converges (documented beneficial
- * property). Reads are <b>local-serving</b>: served from whatever node answers — the leader
+ * the future completes. The cache is last-writer-wins by key, <b>unless the write carries an
+ * idempotency token</b> (BUG-2, 2026-12-10): a write whose first attempt's ack is lost and
+ * which the caller therefore re-sends is a fresh log entry applied at a LATER position, and
+ * last-writer-wins would then revert the key past whatever was written in between — an
+ * observed non-linearizable read under Jepsen. A token fixes that: the state machine
+ * remembers every applied token and a re-sent (same key, same data, same token) put is a
+ * no-op on every node, no matter what happened in between. A token-less put keeps the old
+ * last-writer-wins-on-retry behavior (see {@link #put(String, Map)}). Reads are <b>local-serving</b>: served from whatever node answers — the leader
  * when one is known (read-your-own-write preference), otherwise a bootstrap node — and an
  * absent (or expired) key is a miss, not an error. A read the leader never answers (a silent
  * partition, a hung process) does not pin the client to it: the failed hop abandons the
@@ -193,13 +198,38 @@ public final class RemoteCacheClient implements AutoCloseable {
      * silent past {@code requestTimeout}; {@link IllegalStateException} on a refused write.
      */
     public CompletableFuture<Void> put(String key, Map<String, byte[]> data) {
+        return put(key, data, null);
+    }
+
+    /**
+     * Puts {@code data} under {@code key} with an idempotency token (BUG-2, 2026-12-10).
+     *
+     * <p>Use this for any write you may need to RE-SEND after a failure: generate ONE token
+     * per logical write (e.g. {@code UUID.randomUUID().toString()}), and send the SAME token
+     * on every attempt, even
+     * if the key or value of a lost write is being re-applied. The state machine on every
+     * node remembers the tokens it has applied; a put whose token was already applied is a
+     * no-op, even if an intervening write to the same key (or a delete, or a flush) has
+     * changed the key's state in the meantime. A different token is a different logical
+     * write and applies normally.
+     *
+     * <p>A token-less put ({@code idempotencyToken} null or empty) behaves exactly like
+     * {@link #put(String, Map)}: last-writer-wins, re-applied on retry.
+     *
+     * <p>All other semantics (routing, commit, read-your-own-write, failure modes) are as
+     * for {@link #put(String, Map)}.
+     *
+     * @param idempotencyToken the token identifying this logical write; null or empty is
+     *                         treated as "no token"
+     */
+    public CompletableFuture<Void> put(String key, Map<String, byte[]> data, String idempotencyToken) {
         if (key == null) {
             throw new IllegalArgumentException("key must not be null");
         }
         if (data == null) {
             throw new IllegalArgumentException("data must not be null");
         }
-        return write(new CachePutRequest(new KeyDataInput(key, data)));
+        return write(new CachePutRequest(new KeyDataInput(key, data, idempotencyToken)));
     }
 
     /**

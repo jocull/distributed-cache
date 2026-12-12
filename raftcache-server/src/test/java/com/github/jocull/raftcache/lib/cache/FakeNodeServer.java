@@ -110,6 +110,16 @@ class FakeNodeServer implements AutoCloseable {
     /**
      * The node dies: every live connection is severed (the peer's channel reader sees EOF
      * and dead-marks its side) and the port stops accepting — a process kill, not a partition.
+     *
+     * <p>The sever is a hard reset, not a graceful close: each connection is armed with
+     * {@code SO_LINGER(0)} before close, so close() sends an RST and BOTH halves drop
+     * straight to CLOSED. A graceful close would leave our half in FIN_WAIT_2 until the
+     * peer's userland closes its side — and the client under test may keep its dead side
+     * cached indefinitely — pinning the local port in a live (non-TIME_WAIT) state that
+     * even {@code SO_REUSEADDR} does not bind over. The very next {@link #restart()} then
+     * fails with {@code EADDRINUSE} (the 2026-12-10 t13 flake). A SIGKILL'd process resets
+     * exactly this way, so the reset is the faithful emulation of the docker kill this
+     * class stands in for.
      */
     void kill() {
         LOGGER.debug("Fake node: killing (severing {} connection(s))", connections.size());
@@ -123,6 +133,12 @@ class FakeNodeServer implements AutoCloseable {
             }
         }
         for (final Socket connection : connections) {
+            try {
+                connection.setSoLinger(true, 0); // RST on close — both halves CLOSED, the port freed at once
+            } catch (IOException e) {
+                LOGGER.debug("Fake node: arming the hard reset on {} failed ({}); falling back to a soft close",
+                        connection.getRemoteSocketAddress(), e.toString());
+            }
             try {
                 connection.close();
             } catch (IOException e) {

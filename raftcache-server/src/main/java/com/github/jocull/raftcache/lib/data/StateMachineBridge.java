@@ -14,7 +14,9 @@ import com.github.jocull.raftcache.lib.raft.events.SnapshotInstalled;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
+import java.util.HashSet;
 import java.util.Objects;
+import java.util.Set;
 import java.util.concurrent.atomic.AtomicReference;
 
 /**
@@ -54,6 +56,19 @@ public class StateMachineBridge extends EventSubscriber implements AutoCloseable
     private final EventBus eventBus;
     private final PartitionMap partitionMap;
     private final AtomicReference<TermIndex> lastApplied = new AtomicReference<>(NO_POSITION_APPLIED);
+
+    // IDEMPOTENCY (BUG-2, 2026-12-10): the set of idempotency tokens of writes this
+    // node has already applied. A put carrying a token already in the set is a retried
+    // duplicate of an applied write -- it is applied as a NO-OP (no partitionMap
+    // mutation) but still advances the applied index. The set is never pruned, not
+    // even on DELETE/FLUSHALL: pruning would let a late-arriving retry of a pre-delete
+    // write re-apply its value onto the removed key. Deliberate unbounded-growth
+    // tradeoff, documented in JEPSEN.md / the bug #2 postmortem.
+    //
+    // A plain set suffices: the bridge is driven exclusively by the synchronous event
+    // bus on the node's mailbox thread (single-threaded-per-node model), the same
+    // thread that serves getSnapshot()/adopt() calls.
+    private final Set<String> appliedWriteTokens = new HashSet<>();
 
     public StateMachineBridge(EventBus eventBus, PartitionMap partitionMap) {
         this.eventBus = Objects.requireNonNull(eventBus, "eventBus");
@@ -116,7 +131,10 @@ public class StateMachineBridge extends EventSubscriber implements AutoCloseable
         // survive) cannot leave this node's applied position stranded at (0, 0); the data
         // is whatever the sender's state machine held at that boundary.
         final Snapshot source = (Snapshot) payload;
-        adopt(new Snapshot(snapshotInstalled.getTerm(), snapshotInstalled.getIndex(), source.entries()));
+        // IDEMPOTENCY (BUG-2, 2026-12-10): carry the sender's applied-token set with the
+        // rebound boundary -- without it, this node would re-apply a retried duplicate
+        // of a write the sender already folded into its snapshot state.
+        adopt(new Snapshot(snapshotInstalled.getTerm(), snapshotInstalled.getIndex(), source.entries(), source.appliedWriteTokens()));
     }
 
     private void applyLog(RaftLog<?> raftLog) {
@@ -130,8 +148,23 @@ public class StateMachineBridge extends EventSubscriber implements AutoCloseable
         final Object entry = raftLog.getEntry();
         if (entry instanceof KeyDataInput) {
             final KeyDataInput input = (KeyDataInput) entry;
-            partitionMap.setData(input);
-            LOGGER.debug("Applied log @ index {} (key={}) to the state machine", index, input.getKey());
+            final String token = input.getIdempotencyToken();
+            if (token != null && appliedWriteTokens.contains(token)) {
+                // IDEMPOTENCY (BUG-2, 2026-12-10): this entry is a retry of a write this
+                // node already applied -- the leader appended a SECOND log entry for the
+                // same logical write after losing the first attempt's ack. Skip the
+                // mutation (even if the key was rewritten, deleted or flushed in the
+                // meantime -- the token set, not the current value, decides) but let the
+                // applied index advance below: the entry is committed, so it must be
+                // acknowledged as applied.
+                LOGGER.debug("Applied log @ index {} (key={}) as idempotent no-op -- token {} already applied", index, input.getKey(), token);
+            } else {
+                if (token != null) {
+                    appliedWriteTokens.add(token);
+                }
+                partitionMap.setData(input);
+                LOGGER.debug("Applied log @ index {} (key={}) to the state machine", index, input.getKey());
+            }
         } else if (entry instanceof KeyDataDeleteInput) {
             final KeyDataDeleteInput input = (KeyDataDeleteInput) entry;
             partitionMap.deleteData(input.getKey());
@@ -197,7 +230,10 @@ public class StateMachineBridge extends EventSubscriber implements AutoCloseable
      */
     public Snapshot getSnapshot() {
         final TermIndex position = lastApplied.get();
-        return new Snapshot(position.getTerm(), position.getIndex(), partitionMap.capture());
+        // IDEMPOTENCY (BUG-2, 2026-12-10): capture the applied-token set with the data
+        // -- the compact constructor copies it, so later application cannot mutate the
+        // snapshot already handed to the wire path.
+        return new Snapshot(position.getTerm(), position.getIndex(), partitionMap.capture(), appliedWriteTokens);
     }
 
     /**
@@ -228,9 +264,22 @@ public class StateMachineBridge extends EventSubscriber implements AutoCloseable
             return;
         }
         partitionMap.restore(snapshot.entries());
+        // IDEMPOTENCY (BUG-2, 2026-12-10): adopt the sender's applied-token set -- it is
+        // the authoritative record of which writes the snapshot's state already reflects;
+        // a retry of one of them arriving after the install must stay a no-op here too.
+        appliedWriteTokens.clear();
+        appliedWriteTokens.addAll(snapshot.appliedWriteTokens());
         lastApplied.set(new TermIndex((int) snapshot.term(), snapshot.index()));
-        LOGGER.info("Installed snapshot (term={}, index={}, entries={}) on the state machine",
-                snapshot.term(), snapshot.index(), snapshot.size());
+        LOGGER.info("Installed snapshot (term={}, index={}, entries={}, appliedTokens={}) on the state machine",
+                snapshot.term(), snapshot.index(), snapshot.size(), snapshot.appliedWriteTokens().size());
+    }
+
+    /**
+     * A defensive copy of the idempotency tokens applied so far (BUG-2, 2026-12-10).
+     * Exposed for tests and for the snapshot-carry assertions in the bug #2 postmortem.
+     */
+    public Set<String> appliedWriteTokens() {
+        return new HashSet<>(appliedWriteTokens);
     }
 
     @Override

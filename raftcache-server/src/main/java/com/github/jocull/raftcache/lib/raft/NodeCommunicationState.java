@@ -52,4 +52,20 @@ public interface NodeCommunicationState {
     default boolean isDead() {
         return false;
     }
+
+    /**
+     * True if this connection's peer is a live COMMIT WITNESS as of {@code now}: reachable and
+     * acknowledging recently, so the log tail it last reported (see {@link #getTermIndex()})
+     * is trustworthy evidence that the entries up to that tail are actually replicated and will
+     * survive. A dead connection (peer EOF'd) and a wedged one (half-open TCP, frozen process)
+     * both keep their last-reported tail in the leader's connection list; counting either
+     * toward the commit quorum could commit entries held only by the leader plus a peer that
+     * is gone -- the tail was real when it was reported, but it is no longer backed by a live
+     * quorum. Callers pass {@code now} so the check stays deterministic and testable.
+     * Default true: interface stubs in tests (and other implementations without a transport)
+     * always report live, preserving the pre-fix behavior exactly (same precedent as isDead()).
+     */
+    default boolean isCommitWitness(Instant now) {
+        return true;
+    }
 }

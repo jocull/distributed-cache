@@ -383,6 +383,11 @@ public final class WireCodec {
                 com.github.jocull.raftcache.lib.raft.messages.proto.KeyDataInput.newBuilder().setKey(input.getKey());
         input.getData().forEach((name, value) ->
                 builder.putData(name, ByteString.copyFrom(value == null ? new byte[0] : value)));
+        // IDEMPOTENCY (BUG-2, 2026-12-10): the token rides the wire only when present;
+        // absent (null) is encoded as the proto3 default "" — see fromProto's inverse.
+        if (input.getIdempotencyToken() != null && !input.getIdempotencyToken().isEmpty()) {
+            builder.setIdempotencyToken(input.getIdempotencyToken());
+        }
         return builder.build();
     }
 
@@ -893,7 +898,11 @@ public final class WireCodec {
     }
 
     private static KeyDataInput fromProto(com.github.jocull.raftcache.lib.raft.messages.proto.KeyDataInput input) {
-        return new KeyDataInput(input.getKey(), fromProto(input.getDataMap()));
+        // IDEMPOTENCY (BUG-2, 2026-12-10): proto3 has no absence for scalars, so the
+        // wire's "" (legacy sender, or a non-idempotent put) maps back to null — the
+        // state machine treats "no token" as "apply again on retry", exactly as before.
+        final String token = input.getIdempotencyToken();
+        return new KeyDataInput(input.getKey(), fromProto(input.getDataMap()), token.isEmpty() ? null : token);
     }
 
     private static KeyDataDeleteInput fromProto(com.github.jocull.raftcache.lib.raft.messages.proto.KeyDataDeleteInput input) {
