@@ -287,3 +287,6 @@ idempotency-token set — before serving; node-log evidence: leader
 and stats in `jepsen/REPORT.md`.** Two product defects surfaced by the gate
 (READ-VALUE-PIN, REVERT-FROM-RETRY) were fixed in the product — see the campaign
 closeout above and the two postmortems in `design/`.
+**Snapshot-install design & proof record:** `design/SNAPSHOT-INSTALL-2026-12-12.md`
+(suite shape + the three-run node-log evidence that the token set rode the
+snapshot and was adopted).
