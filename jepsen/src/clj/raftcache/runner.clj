@@ -7,7 +7,7 @@
 
   Suite names: register | register-multi | kill-leader | double-kill |
                churn | partition-halves | partition-random | mixed |
-               snapshot-install | soak | marathon | all
+               snapshot-install | soak | marathon | endurance | endurance-smoke | endurance-hot | all
 
    negctl  the negative control: proves the consistency gate is not a
            no-op by feeding a stale-read counterexample (must be
@@ -39,11 +39,11 @@
 (defn- suite-valid? [test]
   (true? (:valid? (:results test))))
 
-;; Run one named suite: print the banner and the full result, and return the
-;; result map so the caller can inspect its validity.
-(defn- run-one! [name]
-  (println (str "=== Running " name " ==="))
-  (let [result (run-suite! (tests/all name))]
+;; Run one suite (a jepsen test map): print the banner and the full result,
+;; and return the result map so the caller can inspect its validity.
+(defn- run-one! [suite]
+  (println (str "=== Running " (:name suite) " ==="))
+  (let [result (run-suite! suite)]
     (pp/pprint result)
     (flush)
     result))
@@ -55,7 +55,8 @@
   (let [name (or (first args)
                  (do (println "Usage: raftcache.runner <suite-name> [negctl]")
                      (println "Available: register | register-multi | kill-leader | double-kill |"
-                              "churn | partition-halves | partition-random | mixed | snapshot-install | soak | marathon | all | negctl")
+                              "churn | partition-halves | partition-random | mixed | snapshot-install | soak | marathon |"
+                               "endurance | endurance-smoke | endurance-hot | all | negctl")
                      (flush)
                      (System/exit 2)))
         name (if (= name "all") :all (keyword name))]
@@ -64,18 +65,19 @@
       (System/exit (if (negctl/run) 0 1))
 
       (= name :all)
-      (let [results      (doall (map run-one! (keys tests/all)))
+      (let [results      (doall (map (fn [k] (run-one! (tests/all k))) (keys tests/all)))
             any-invalid? (some (comp false? suite-valid?) results)]
         (println (str "=== ALL SUITES COMPLETE: " (if any-invalid? "RED" "GREEN") " ==="))
         (flush)
         (System/exit (if any-invalid? 1 0)))
 
       :else
-      (if-let [suite (tests/all name)]
-        (let [result (run-one! name)]
+      (if-let [suite (or (tests/all name) (tests/long-suites name))]
+        (let [result (run-one! suite)]
           (System/exit (if (suite-valid? result) 0 1)))
         (do
           (println (str "Unknown suite: " name))
-          (println (str "Available: " (str/join " " (keys tests/all)) " | negctl"))
+          (println (str "Available: " (str/join " " (keys tests/all)) " | "
+                        (str/join " " (keys tests/long-suites)) " | negctl"))
           (flush)
           (System/exit 2))))))

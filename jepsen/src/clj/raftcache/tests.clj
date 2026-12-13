@@ -26,6 +26,23 @@
                           single-node partitions, and churn bursts; ~2½–3 min
                           of fault injection under sustained traffic
 
+   Endurance (time-driven, ~2+ hours, standalone — NOT in the `all` battery):
+     endurance          – ~20 ops/s staggered reads+writes on all 5 keys for a
+                           2 h 45 m time-limit (duration is time-driven, not
+                           op-count-driven), under 80 rotations of
+                           [kill -> 75 s hold -> start] interleaved with
+                           double-kills at the thinnest quorum, 2v3 partitions,
+                           churn bursts, and single-node isolations. Each 75 s
+                           hold commits 512+ entries on the surviving quorum,
+                           forcing the leader to compact, so every restart is a
+                           forced snapshot install (the idempotency-token path
+                           through snapshots exercised ~80x).
+     endurance-smoke    – the EXACT endurance code path, short: 3 nemesis
+                           rotations (75 s holds + double-kill / 2v3 partition
+                           / churn) under a ~6.5 min time-limit. Proves clean
+                           termination, snapshot install, and the checker
+                           before committing to the full run.
+
   Bar (checker):
     WGL linearizability over the Register model. Both writes AND the return
     values of reads are validated: WGL rejects a read whose value no linearization
@@ -461,6 +478,151 @@
                (independent/concurrent-generator 2 [1 2 3 4 5] fgen-marathon)
                (gen/nemesis (nemesis-marathon)))
              nemy/base))
+
+;; ── Endurance (time-driven, 2+ hours) ─────────────────────────────────────────
+;;
+;; Marathon is op-count driven: the client has a fixed number of ops and the
+;; nemesis a fixed number of phases, so the run is a few minutes long. To soak
+;; for hours we flip the driver from "how many ops" to "how long": the client
+;; emits ops FOREVER (an infinite key sequence) at a fixed staggered rate, and
+;; the whole thing is cut off by `gen/time-limit`. The nemesis is still a
+;; FINITE, SELF-PACING sequence — the interpreter ends the run the moment the
+;; generator returns nil, so if the nemesis outlived the deadline it would be
+;; truncated mid-phase and the cluster left broken. Instead the nemesis
+;; finishes fully healed first, then the client keeps writing until the
+;; deadline, then the run drains and the checker runs. Duration is therefore
+;; exactly the time-limit (± a few seconds of drain), not the nemesis length.
+
+(defn- fgen-endurance [_]
+  "Endurance per-key generator: exactly one random read or write. The key
+   sequence is INFINITE (`(cycle [1 2 3 4 5])`), so each thread group walks
+   the keys forever; the client never exhausts and the run's length is set by
+   `gen/time-limit`, not by an op budget."
+  (gen/limit 1
+             (gen/mix [(fn [] {:type :invoke :f :write :value (rand/long 1000)})
+                       (fn [] {:type :invoke :f :read})])))
+
+(defn- nemesis-endurance [cycles hold-sec]
+  "The hours-long gauntlet: `cycles` repetitions of
+     kill a rotating victim -> hold it down `hold-sec` -> start it
+   interleaved with a rotating light phase (double-kill at the thinnest
+   quorum, 2v3 partition, churn burst, single-node isolation).
+
+   The `hold-sec` hold is the heart of it: at the suite's sustained rate
+   the surviving quorum commits well past the leader's
+   COMPACTION_TRIGGER_ENTRIES threshold (512 entries) while the victim is
+   down; on restart the victim comes back with an EMPTY volatile log and MUST adopt a
+   snapshot (state + idempotency-token set) before it can serve. The
+   token-through-snapshot path is therefore exercised `cycles` times in one
+   run.
+
+   This sequence is FINITE and SELF-PACING (sleeps do the pacing) and ends
+   with every node started and every partition healed. Its total self-paced
+   time is well under the run's `gen/time-limit` deadline (see the margin
+   note in `endurance`), so it always completes cleanly rather than being
+   truncated."
+  (let [pair-rot  (partition 2 (cycle nodes))          ; [n1 n2] [n3 n4] [n5 n1] ...
+        phase-rot (cycle [:double-kill :partition-2v3 :churn :isolate])]
+    (apply concat
+     (map (fn [phase [a b]]
+           (concat
+            ;; Rotate a distinct victim each cycle: kill, hold it down long
+            ;; enough to force compaction, then bring it back.
+            [{:type :invoke :f :kill  :value a} (gen/sleep hold-sec)
+             {:type :invoke :f :start :value a} (gen/sleep 3)]
+            ;; Rotating light phase, all within the proven-safe ceiling of two
+            ;; concurrent kills (in practice at most one is down at a time here
+            ;; except the double-kill phase, which matches marathon).
+            (case phase
+              :double-kill [{:type :invoke :f :kill  :value b} (gen/sleep 20)
+                            {:type :invoke :f :start :value b} (gen/sleep 5)]
+              :partition-2v3 [{:type :invoke :f :partition :value [a b]} (gen/sleep 12)
+                              {:type :invoke :f :heal-partition} (gen/sleep 5)]
+              :churn (vec (apply concat
+                         (repeatedly 3 (fn []
+                                         (let [n (nth nodes (rand/long 5))]
+                                           [{:type :invoke :f :kill  :value n} (gen/sleep 1)
+                                            {:type :invoke :f :start :value n} (gen/sleep 2)])))))
+              :isolate [{:type :invoke :f :partition :value [a]} (gen/sleep 10)
+                        {:type :invoke :f :heal-partition} (gen/sleep 5)])))
+         (take cycles phase-rot)
+         (take cycles pair-rot)))))
+
+(defn- endurance-test [name budget-sec cycles hold-sec rate-ops-per-s keys]
+  "Assemble a time-driven endurance suite: an infinite staggered client
+   over `keys` (duration set by `gen/time-limit budget-sec`) combined with
+   the finite, self-pacing `nemesis-endurance`. See the section note above
+   for the termination contract."
+  (base-test name 10
+             (gen/time-limit budget-sec
+                             (gen/any
+                               (gen/stagger (/ 1.0 rate-ops-per-s)
+                                            (independent/concurrent-generator 2
+                                                                            (cycle keys)
+                                                                            fgen-endurance))
+                               (gen/nemesis (nemesis-endurance cycles hold-sec))))
+             nemy/base))
+
+(def endurance
+  "2 h 45 m of sustained chaos: ~20 ops/sec of staggered reads and writes
+   across all five keys (INFINITE client — the run is time-driven, not
+   op-count-driven) under `nemesis-endurance`: 80 rotations of
+   [kill a victim -> hold 75 s -> start] interleaved with double-kills at the
+   thinnest quorum, 2v3 partitions, churn bursts, and single-node isolations.
+   Each 75 s hold commits 512+ entries on the surviving quorum, forcing the
+   leader to compact, so all 80 restarts are forced snapshot installs — the
+   idempotency-token path through snapshots exercised 80 times in one run.
+   ~198k data ops total.
+
+   Termination: the nemesis self-paces to roughly 80 x 96 s ~= 128 min
+   (75 s hold + ~16 s of light-phase sleeps + ~5 s of measured docker work per
+   cycle), well under the 9900 s (165 min) time-limit, so it always finishes
+   fully healed; the client then writes until the deadline and the run drains.
+   ~37 min of margin against the measured per-cycle cost. Run standalone."
+  (endurance-test "endurance" 9900 80 75 20 [1 2 3 4 5]))
+
+(def endurance-smoke
+  "The EXACT endurance code path, short: 3 nemesis rotations (75 s holds +
+   double-kill / 2v3 partition / churn) under a 400 s time-limit (~6.5 min
+   wall). Nemesis self-paces to ~4.8 min, leaving ~1.8 min of margin. Used to
+   prove clean termination, snapshot install, and the checker before
+   committing to the 2 h 45 m full run. Run standalone."
+  (endurance-test "endurance-smoke" 400 3 75 20 [1 2 3 4 5]))
+
+(def endurance-hot
+  "The endurance gauntlet at HIGH LOAD: 120 ops/sec (6x `endurance`'s rate,
+   ~29% of the ~407 ops/sec the marathon suite sustains) of staggered reads
+   and writes across FIFTY keys (10x the register breadth, every key still
+   WGL-validated) under the same `nemesis-endurance` chaos -- 70 rotations
+   of [kill a victim -> hold 75 s -> start] with double-kills at the
+   thinnest quorum, 2v3 partitions, churn bursts, single-node isolations.
+   2 h 30 m wall. ~1.08M data ops, ~540k idempotent writes.
+
+   Sized against the node heap ceiling, not the CPU: every write's UUID
+   token stays in the node's unbounded `appliedWriteTokens` set
+   (StateMachineBridge) and rides in every snapshot; the live set costs
+   ~130 B/token and a snapshot install transiently holds the set twice
+   (adopt = clear + addAll over the payload's set). Peak heap ~=
+   baseline (~110 MB) + 540k x ~270 B ~= 256 MB, ~20% under the 320 MB
+   -Xmx cap, so an OOM-kill cannot masquerade as a consistency RED. Each
+   75 s hold commits ~4.5k writes -- ~9x the leader's 512-entry compaction
+   trigger -- so every victim restart is a multi-MB token-set snapshot
+   install; the idempotency-through-snapshot path is exercised far harder
+   than in `endurance`.
+
+   Termination: the nemesis self-paces to roughly 70 x 96 s ~= 112 min,
+   well under the 9000 s (150 min) time-limit, so it always finishes fully
+   healed; the client then writes until the deadline and the run drains.
+   ~38 min of margin -- the same ratio `endurance` proved with 80 cycles.
+   Run standalone."
+  (endurance-test "endurance-hot" 9000 70 75 120 (vec (range 1 51))))
+
+(def long-suites
+  "Time-driven endurance suites. Run standalone (each is minutes to hours);
+   deliberately EXCLUDED from the `all` battery (adding ~5 h 22 m per pass)."
+  {:endurance       endurance
+   :endurance-smoke endurance-smoke
+   :endurance-hot   endurance-hot})
 
 (def all
   {:register           register
