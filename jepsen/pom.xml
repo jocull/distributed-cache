@@ -63,5 +63,26 @@
             <groupId>com.github.jocull</groupId>
             <artifactId>raftcache-client</artifactId>
         </dependency>
+        <!-- logback-classic: the root pom manages 1.2.3 (slf4j 1.7-era) for the
+             product modules, but jepsen's unilog 0.7.32 targets the slf4j 2.x
+             era — it resolves slf4j-api 2.0.17 + logback-core 1.5.0, under
+             which the 1.2.3 classic jar provides no SLF4JServiceProvider, so
+             slf4j falls back to NOP and jepsen.store/stop-logging! dies with a
+             ClassCastException. A versioned direct dependency overrides the
+             managed version for this module only: classic 1.5.0 is the pairing
+             for the core 1.5.0 + slf4j-api 2.0.17 this tree resolves. Product
+             modules keep their 1.2.3 pin. -->
+        <dependency>
+            <groupId>ch.qos.logback</groupId>
+            <artifactId>logback-classic</artifactId>
+            <version>1.5.0</version>
+        </dependency>
+        <!-- Pin the slf4j API to the version in ~/.m2 (classic 1.5.0 asks for
+             2.0.12, which is not present offline). -->
+        <dependency>
+            <groupId>org.slf4j</groupId>
+            <artifactId>slf4j-api</artifactId>
+            <version>2.0.17</version>
+        </dependency>
     </dependencies>
 </project>
