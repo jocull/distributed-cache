@@ -14,8 +14,15 @@
            :valid? false) and a valid history (must be :valid? true)
            through the suites' real checker. No cluster required.
 
+   recheck [suite-name] [start-time]
+           re-run ONLY the check phase against a stored run's history
+           (no cluster, no test re-run) and rewrite its results.edn.
+           Defaults to the interrupted endurance-hot run. See
+           raftcache.recheck.
+
    Exit code: 0 if the suite(s) validated (:valid? true) -- or the
-   negative control passed -- 1 otherwise, 2 on a usage error.
+   negative control passed -- or the recheck validated -- 1 otherwise, 2
+   on a usage error.
 
   The JVM is exited explicitly at the end. jepsen's independent checker fans
   its per-key analysis out onto Clojure agents, and the agent pool thread is
@@ -26,6 +33,7 @@
              [clojure.pprint      :as pp]
              [clojure.string      :as str]
              [raftcache.negctl    :as negctl]
+             [raftcache.recheck   :as recheck]
              [raftcache.tests     :as tests]))
 
 ;; :start-time is intentionally NOT set here: jepsen.core/prepare-test fills
@@ -53,16 +61,19 @@
   ;; data directory for every invocation (suite or negative control).
   (alter-var-root (var store/base-dir) (fn [_] "jepsen/jepsen-data"))
   (let [name (or (first args)
-                 (do (println "Usage: raftcache.runner <suite-name> [negctl]")
+                 (do (println "Usage: raftcache.runner <suite-name> [negctl] [recheck <suite> <time>]")
                      (println "Available: register | register-multi | kill-leader | double-kill |"
                               "churn | partition-halves | partition-random | mixed | snapshot-install | soak | marathon |"
-                               "endurance | endurance-smoke | endurance-hot | all | negctl")
+                               "endurance | endurance-smoke | endurance-hot | all | negctl | recheck")
                      (flush)
                      (System/exit 2)))
         name (if (= name "all") :all (keyword name))]
     (cond
       (= name :negctl)
       (System/exit (if (negctl/run) 0 1))
+
+      (= name :recheck)
+      (System/exit (if (recheck/run (rest args)) 0 1))
 
       (= name :all)
       (let [results      (doall (map (fn [k] (run-one! (tests/all k))) (keys tests/all)))
@@ -78,6 +89,6 @@
         (do
           (println (str "Unknown suite: " name))
           (println (str "Available: " (str/join " " (keys tests/all)) " | "
-                        (str/join " " (keys tests/long-suites)) " | negctl"))
+                        (str/join " " (keys tests/long-suites)) " | negctl | recheck"))
           (flush)
           (System/exit 2))))))
