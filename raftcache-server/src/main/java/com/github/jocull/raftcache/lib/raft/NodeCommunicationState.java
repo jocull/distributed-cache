@@ -68,4 +68,34 @@ public interface NodeCommunicationState {
     default boolean isCommitWitness(Instant now) {
         return true;
     }
+
+    /**
+     * The furthest (term,index) at which the LEADER has verified this peer actually holds its
+     * entries — a position the leader checked against its own log (a success ack reporting a
+     * tail the leader contains, or a completed snapshot install up to the boundary). It starts
+     * at the epoch and is only ever advanced forward. This — not {@link #getTermIndex()}, the
+     * peer's SELF-REPORTED tail — is what the commit quorum counts: a divergent follower's
+     * self-reported tail can sit at an index the leader also holds but under a CONFLICTING
+     * term, and term-first ordering sorts it straight into the quorum minimum, committing an
+     * entry the live quorum never held (lost on failover: the endurance-hot WGL, 2026-12-13).
+     * A witness counted at a verified position holds the leader's entry at that index, because
+     * it accepted it (exact (term,index) match is idempotent; a conflicting accept truncates
+     * first) — the same honest-follower premise the stored-tail adoption already rests on.
+     * Default epoch: interface stubs in tests (and other implementations without a transport)
+     * start unverified — sorting to the bottom of the commit quorum, exactly like a fresh
+     * production connection — and move only when the leader's verification path advances them
+     * (same precedent as {@link #isDead()} and {@link #isCommitWitness(Instant)}).
+     */
+    default TermIndex getVerifiedMatchIndex() {
+        return TermIndex.EPOCH;
+    }
+
+    /**
+     * See {@link #getVerifiedMatchIndex()}. Default is a no-op: implementations the leader does
+     * not verify (plain test stubs) simply stay at the epoch, fail-closed. Implementations that
+     * model a verified peer (the production connection, and the test stubs that intentionally
+     * mirror the leader's book-keeping) enforce forward-only advancement.
+     */
+    default void setVerifiedMatchIndex(TermIndex verifiedMatchIndex) {
+    }
 }

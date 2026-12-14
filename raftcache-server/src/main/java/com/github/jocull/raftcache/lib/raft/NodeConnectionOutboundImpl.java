@@ -32,6 +32,16 @@ class NodeConnectionOutboundImpl implements NodeConnectionOutbound {
     // (still fails closed). See the guard in receive() below.
     private boolean introductionDispatched = false;
     private TermIndex currentTermIndex = new TermIndex(0, 0L);
+    // VERIFIED MATCH INDEX (endurance-hot WGL, 2026-12-13): the furthest (term,index) the
+    // leader has VERIFIED this peer holds — advanced only by the leader's own verification
+    // (success ack reporting a tail the leader's log contains, or snapshot-install completion
+    // to the boundary), never by a self-report alone, and forward-only. The commit quorum
+    // counts THIS, not currentTermIndex: a divergent follower's self-reported tail can sit
+    // at an index under a conflicting term and, under term-first ordering, distort the quorum
+    // minimum into a commit the peer never truly backed. Starts at the epoch (unverified),
+    // like a fresh production connection: it earns its place in the quorum one verified
+    // position at a time.
+    private TermIndex verifiedMatchIndex = TermIndex.EPOCH;
     private Instant lastEntriesSent = Instant.EPOCH;
     private Instant lastEntriesAcknowledged = Instant.EPOCH;
 
@@ -70,6 +80,24 @@ class NodeConnectionOutboundImpl implements NodeConnectionOutbound {
     @Override
     public void setTermIndex(TermIndex termIndex) {
         currentTermIndex = termIndex;
+    }
+
+    @Override
+    public TermIndex getVerifiedMatchIndex() {
+        return verifiedMatchIndex;
+    }
+
+    @Override
+    public void setVerifiedMatchIndex(TermIndex verifiedMatchIndex) {
+        // Forward-only, mirroring the stored-tail NO-REWIND guard: the verified position of
+        // a peer the leader remains leader for only ever moves forward (rewinding it would
+        // un-commit evidence; a lower value arriving is a stale verification, not a fact).
+        if (verifiedMatchIndex.compareTo(this.verifiedMatchIndex) >= 0) {
+            this.verifiedMatchIndex = verifiedMatchIndex;
+            return;
+        }
+        LOGGER.warn("Peer {} verified at {} but a lower verified position {} was offered - keeping the higher",
+                remoteNodeId, this.verifiedMatchIndex, verifiedMatchIndex);
     }
 
     @Override

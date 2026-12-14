@@ -576,14 +576,29 @@ class RaftNodeBehaviorLeader extends RaftNodeBehavior {
             //
             // LIVENESS WITNESS GATE (Jepsen double-kill 2026-12-09, bug #2): a dead
             // connection (peer killed, socket EOF'd) or a wedged one (half-open TCP,
-            // frozen process) still sits in this list carrying its last-reported tail.
-            // Counting that retained tail could commit entries held only by the leader
-            // plus the gone peer -- the tail was real when reported, but it is no longer
-            // backed by a live quorum, and if the leader then dies the "committed"
+            // frozen process) still sits in this list carrying its last-verified position.
+            // Counting that retained position could commit entries held only by the leader
+            // plus the gone peer -- the position was real when it was verified, but it is no
+            // longer backed by a live quorum, and if the leader then dies the "committed"
             // entries are lost from the new leader: non-linearizable. Exclude any
             // connection that is not a live commit witness (see
             // NodeCommunicationState#isCommitWitness); test stubs inherit the default
             // (always live) and are unaffected.
+            //
+            // VERIFIED MATCH INDEX PROJECTION (endurance-hot WGL, 2026-12-13): project each
+            // witness onto its VERIFIED match index (NodeCommunicationState#getVerifiedMatchIndex)
+            // -- a position the leader checked against its own log (success-ack containment
+            // or the snapshot-install boundary) -- NOT its self-reported tail
+            // (getTermIndex()). A divergent follower's self-reported tail can sit at an index
+            // this leader also holds but under a CONFLICTING term; the term-first ordering
+            // below then sorts it into the quorum minimum and commits an entry the witness
+            // never truly held (applied + acked, then lost on failover: the key-6/key-11/
+            // key-44 read-reversals). Every verified position is a position of the leader's
+            // own log, so ordering among them is exactly log order, and every witness at one
+            // holds the leader's entry there (it accepted it: an exact (term,index) match
+            // re-applies idempotently, a conflicting accept truncates first). Unverified
+            // connections sit at the epoch and sort to the bottom of the projection: with the
+            // leader's own tail included they can never be the quorum minimum -- fail-closed.
             currentIndices = self.getActiveConnections().stream()
                     .filter(c -> {
                         final String witnessId = c.getRemoteNodeId();
@@ -611,7 +626,7 @@ class RaftNodeBehaviorLeader extends RaftNodeBehavior {
                                 self.getId(), witnessId);
                         return false;
                     })
-                    .map(NodeConnectionOutbound::getTermIndex)
+                    .map(NodeConnectionOutbound::getVerifiedMatchIndex)
                     .sorted(Comparator.reverseOrder())
                     .collect(Collectors.toList());
         }
@@ -861,6 +876,24 @@ class RaftNodeBehaviorLeader extends RaftNodeBehavior {
         // forward-only.
         adoptIfNotLower(sender, acknowledgeEntries.getCurrentTermIndex());
 
+        // VERIFIED MATCH INDEX (endurance-hot WGL, 2026-12-13): a SUCCESS ack is the peer's
+        // affirmative ACCEPT of our entries — after acceptance its log at the reported tail
+        // matches ours (an exact (term,index) hit re-applies idempotently; a conflicting tail
+        // at a higher term forces the §5.3 truncate-then-append), so the peer TRULY holds
+        // our entries up to that position. Advance the connection's verified match index to
+        // the reported tail — but ONLY if our own log actually contains that exact
+        // (term,index): a self-reported position outside our log is the divergent-tail case
+        // this fix targets, where the old code's stored-tail adoption counted the peer at a
+        // coordinate under a conflicting term and dragged the quorum minimum into a commit
+        // the live quorum never held (applied + acked, then lost on failover). The refusal
+        // branch above deliberately never reaches here: a refusal is a position REPORT, not
+        // an acceptance, so it verifies nothing. The setter is forward-only, so a stale
+        // success ack (the NO-REWIND shape above) can only be a no-op.
+        final TermIndex verifiedCandidate = new TermIndex(ackedTail.getTerm(), ackedTail.getIndex());
+        if (self.logs.containsStartPoint(verifiedCandidate)) {
+            sender.setVerifiedMatchIndex(verifiedCandidate);
+        }
+
         updateCommittedIndex();
         sender.setLastEntriesAcknowledged(Instant.now());
 
@@ -986,6 +1019,22 @@ class RaftNodeBehaviorLeader extends RaftNodeBehavior {
 
             final TermIndex previous = sender.getTermIndex();
             sender.setTermIndex(new TermIndex(responseTerm, responseIndex));
+            // VERIFIED MATCH INDEX (endurance-hot WGL, 2026-12-13): install completion is the
+            // peer's ACCEPT of our snapshot state THROUGH the boundary — the furthest position
+            // we have verified it holds. Advance the connection's verified match index to the
+            // boundary (the setter is forward-only, so a reply whose tail already outruns it
+            // keeps the higher verified position). A stale/legacy reply with NO transfer in
+            // flight carries no boundary: verify the reported tail against our own log, the
+            // same containment rule the ack path uses (the leader contains it iff the peer
+            // could have accepted it from a leader holding it).
+            if (transfer != null) {
+                sender.setVerifiedMatchIndex(new TermIndex(transfer.boundaryTerm, transfer.boundaryIndex));
+            } else {
+                final TermIndex reportedTail = new TermIndex(responseTerm, responseIndex);
+                if (self.logs.containsStartPoint(reportedTail)) {
+                    sender.setVerifiedMatchIndex(reportedTail);
+                }
+            }
             LOGGER.info("{} Follower {} installed to {} (was {}) - resuming appends",
                     self.getId(), nodeId, responseIndex, previous);
 

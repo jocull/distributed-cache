@@ -748,8 +748,16 @@ class RaftNodeBehaviorLeaderInstallSnapshotTest {
             // contain after the tail is adopted: nothing (a quiet CONTINUATION, or a heartbeat).
             assertTrue(laggard.appendEntriesSent.stream().allMatch(a -> a.getEntries().isEmpty()),
                     "a follower at our tail only ever receives empty heartbeats");
-            assertEquals(LAST_INDEX, node.logs.getCommittedTermIndex().getIndex(),
-                    "the install IS the acknowledgement of everything up to the reported tail (Raft §7)");
+            // VERIFIED MATCH INDEX (endurance-hot WGL, 2026-12-13): the reply's tail (0,6)
+            // sits at the SAME index as our entry 6 but under a CONFLICTING term -- by the
+            // log-matching property that is a DIFFERENT entry, so the peer's report does not
+            // verify that it holds OUR entry 6. The pre-fix code counted this self-reported
+            // tail into the commit quorum and committed (1,6) on its evidence; the verified
+            // match index refuses it (containsStartPoint(0,6) is false), so nothing commits.
+            // A correct follower that actually holds our (1,6) will say so in its next ack,
+            // and THAT verifies (fail-closed, never fail-open).
+            assertEquals(0L, node.logs.getCommittedTermIndex().getIndex(),
+                    "a conflicting-term report at our index verifies NOTHING about our entries: no commit");
             closeCurrent(node);
         }
     }
@@ -1521,8 +1529,11 @@ class RaftNodeBehaviorLeaderInstallSnapshotTest {
             final RaftNodeBehaviorLeader leader = (RaftNodeBehaviorLeader) node.currentReceiver();
 
             // Same stale-answer shape on the SUCCESS branch (the former TODO at that spot):
-            // a success ack reporting index 1 from a peer that already reported 6.
+            // a success ack reporting index 1 from a peer that already reported 6. The seed
+            // models that earlier ack having VERIFIED the tail (the peer accepted entries up
+            // to 6 back then), which is what the commit quorum now counts.
             final RecordingConnection follower = new RecordingConnection("follower", new TermIndex(TERM, LAST_INDEX));
+            follower.setVerifiedMatchIndex(new TermIndex(TERM, LAST_INDEX));
             node.activeConnections.add(follower);
 
             leader.onAcknowledgeEntries(follower, new AcknowledgeEntries(TERM, true, ti(TERM, LAGGARD_INDEX)));
@@ -1556,6 +1567,56 @@ class RaftNodeBehaviorLeaderInstallSnapshotTest {
         }
     }
 
+    // ---- VERIFIED MATCH INDEX (endurance-hot WGL, 2026-12-13) ----------------
+    // ---- A success ack reporting a tail under a term CONFLICTING with our entry at that
+    // ---- index verifies NOTHING: the witness stays at the epoch until it reports a
+    // ---- position our own log actually contains.
+
+    @Test
+    void successAck_reportingConflictingTermAtOurIndex_verifiesNothing_commitWaitsForAContainedTail() {
+        try (final PassThruMiddleware middleware = new PassThruMiddleware();
+             final RaftManager raftManager = new RaftManager(new InMemoryTopologyDiscovery(), middleware)) {
+            final RaftNodeImpl node = newLeader(raftManager);
+            final RaftNodeBehaviorLeader leader = (RaftNodeBehaviorLeader) node.currentReceiver();
+
+            // The key-6 shape (endurance-hot, 2026-12-13): this follower's entry at index
+            // LAST_INDEX sits under an EARLIER term (0) -- the leftover of a superseded
+            // leadership -- while OUR entry at that index sits at TERM. By the log-matching
+            // property the two entries at the same index are DIFFERENT: the peer's report of
+            // (0, LAST_INDEX) says nothing about whether it holds OUR (TERM, LAST_INDEX).
+            // The pre-fix code counted the peer's SELF-REPORTED tail into the commit quorum
+            // ({leader (1,6), witness (0,6)} -> quorum minimum at index 6 -> commit 6),
+            // applied the entry and acked the client; the peer then led after the kill and
+            // carried its (0,6) forward -- the client's write was lost (the WGL on keys
+            // 6/11/44). The verified match index is the only quorum input, and this report
+            // does not advance it (containsStartPoint(0,6) is false for our log).
+            final RecordingConnection follower = new RecordingConnection("follower");
+            node.activeConnections.add(follower);
+
+            leader.onAcknowledgeEntries(follower, new AcknowledgeEntries(TERM, true, ti(0, LAST_INDEX)));
+
+            assertEquals(0L, node.logs.getCommittedTermIndex().getIndex(),
+                    "a conflicting-term tail at our index verifies nothing about our entries: nothing commits");
+            assertEquals(TermIndex.EPOCH, follower.getVerifiedMatchIndex(),
+                    "a report our log does not contain must not advance the verified match index");
+            assertEquals(new TermIndex(0, LAST_INDEX), follower.getTermIndex(),
+                    "the peer's real position is still adopted for replication addressing (only the quorum input is refused)");
+
+            // Fail-closed, never fail-open: once the peer has actually adopted OUR entry at
+            // that index (a snapshot install, or an overwrite append of (TERM, LAST_INDEX)
+            // truncating its divergent tail) and reports a position OUR LOG CONTAINS, the
+            // same witness counts and commit proceeds exactly as before the fix -- the
+            // healthy-cluster path is unchanged.
+            leader.onAcknowledgeEntries(follower, new AcknowledgeEntries(TERM, true, ti(TERM, LAST_INDEX)));
+
+            assertEquals(new TermIndex(TERM, LAST_INDEX), follower.getVerifiedMatchIndex(),
+                    "a contained report verifies the peer and advances its match index");
+            assertEquals(new TermIndex(TERM, LAST_INDEX), node.logs.getCommittedTermIndex(),
+                    "with the witness verified at our tail, the quorum commits exactly as before the fix");
+            closeCurrent(node);
+        }
+    }
+
     /**
      * A minimal mutable {@link NodeConnectionOutbound}: the leader's send path mutates its
      * term-index and pacing stamps, so (unlike the read-only pre-vote stubs) the accessors
@@ -1572,6 +1633,13 @@ class RaftNodeBehaviorLeaderInstallSnapshotTest {
         private final List<AppendEntries> appendEntriesSent = new ArrayList<>();
         private final List<InstallSnapshot> installSnapshotsSent = new ArrayList<>();
         private TermIndex termIndex = new TermIndex(0, 0L);
+        // VERIFIED MATCH INDEX: a real forward-only mirror of the production
+        // NodeConnectionOutboundImpl book-keeping (the leader's own verification advances it;
+        // the commit quorum counts it, not the self-reported termIndex). It deliberately does
+        // NOT track the termIndex seed: a constructor-seeded tail is only "verified" when a
+        // driven ack (or the test itself, seeding it explicitly as "the peer already reported
+        // this tail on a previous ack") says so -- exactly the production fail-closed default.
+        private TermIndex verifiedMatchIndex = TermIndex.EPOCH;
         private Instant lastEntriesSent = Instant.EPOCH;
         private Instant lastEntriesAcknowledged = ACKED_ONCE;
 
@@ -1609,6 +1677,21 @@ class RaftNodeBehaviorLeaderInstallSnapshotTest {
         @Override
         public void setTermIndex(TermIndex termIndex) {
             this.termIndex = termIndex;
+        }
+
+        @Override
+        public TermIndex getVerifiedMatchIndex() {
+            return verifiedMatchIndex;
+        }
+
+        @Override
+        public void setVerifiedMatchIndex(TermIndex verifiedMatchIndex) {
+            // Forward-only, mirroring NodeConnectionOutboundImpl: the stub models the
+            // leader's verified view, and a lower value offered to it is a stale verification,
+            // not a fact.
+            if (verifiedMatchIndex.compareTo(this.verifiedMatchIndex) >= 0) {
+                this.verifiedMatchIndex = verifiedMatchIndex;
+            }
         }
 
         @Override
