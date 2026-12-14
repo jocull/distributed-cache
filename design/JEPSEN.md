@@ -235,10 +235,11 @@ Maven module (added to the root `pom.xml` `<modules>`; independent groupId
 | `endurance-smoke` | the endurance harness at realistic pace: 5 keys at 20 ops/s over 3 chaos rotations (kill/start cycles + one 2v3 partition/heal), ~6.7 min — verifies the rotation loop, token propagation, and the token-through-snapshot path before committing a 2¾ h window |
 | `endurance` | the long-duration consistency soak: 5 keys at a sustained 20 ops/s (~195k data ops) through 80 chaos rotations with 75 s holds — single and double kills at the thinnest 3-of-5 quorum, 2v3 partitions, churn bursts, single-node isolations — ~2h45m of traffic across repeated leadership changes, compactions, and snapshot installs |
 | `endurance-hot` | the high-load soak: 50 keys at a sustained 120 ops/s (~1.1M data ops) under the same 70-rotation chaos profile as `endurance`, ~2h30m — pushes throughput, memory, and network ~6× harder while the deliberately-unbounded idempotency-token set stays sized under the 320 MB per-node heap ceiling, so an OOM kill cannot masquerade as a consistency RED |
+| `endurance-extreme` | the highest-load soak: a HUNDRED WGL-validated registers (2× `endurance-hot`) at a 180 ops/s target (1.5×) under the same 75 s-hold chaos (50 rotations), ~1h30m, ~970k data ops — the write count stays inside `endurance-hot`'s proven ~540k token budget (486k), so the token set and its snapshot-install double-hold stay under the 320 MB heap ceiling; the rate target is pacing (120 was measured at ~55-66 ops/s on this host), so the ceiling stays cluster-side |
 
-**Standalone, not in `all`:** the three long-duration suites are deliberately kept
-out of the `all` battery (each needs a 2½-2¾ h exclusive window) and run in
-isolation: `raftcache.runner endurance-smoke | endurance | endurance-hot`.
+**Standalone, not in `all`:** the long-duration suites are deliberately kept
+out of the `all` battery (each needs a 1½-2¾ h exclusive window) and run in
+isolation: `raftcache.runner endurance-smoke | endurance | endurance-hot | endurance-extreme`.
 
 Throughput/latency are **informational only, no SLA**: every suite records them
 via the `perf/info-perf` sub-checker (always `:valid? true`, cannot flip the

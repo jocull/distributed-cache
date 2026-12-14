@@ -617,12 +617,43 @@
    Run standalone."
   (endurance-test "endurance-hot" 9000 70 75 120 (vec (range 1 51))))
 
+(def endurance-extreme
+  "The highest-load soak in the campaign: the WGL surface doubled to a HUNDRED
+   keys (2x `endurance-hot`, every key still validated) at a 180 ops/s target
+   (1.5x `endurance-hot`) under `nemesis-endurance` chaos -- 50 rotations of
+   [kill a victim -> hold 75 s -> start] with the same double-kill / 2v3
+   partition / churn / isolate phases. 1 h 30 m wall, ~970k data ops,
+   ~486k idempotent writes.
+
+   Why these numbers (not just 'bigger hot'):
+   - The register SURFACE is the stress axis that scales here: 100 keys means
+     2x the WGL-analyzed registers, 2x the bridge state riding in every
+     snapshot, and 2x the chance a victim's install lands on a divergent tail --
+     the exact wedge the 2026-12-14 INSTALL-RESPONSE TERM POISONING fix removes.
+   - The RATE target is pacing, not a guarantee: 120 ops/s was MEASURED at
+     ~55-66 ops/s on this host, so the ceiling is cluster-side under chaos;
+     180 keeps the client out of the bottleneck while doubling the in-flight
+     pressure on retry/redirect.
+   - The WRITE COUNT stays inside `endurance-hot`'s proven token budget
+     (~486k < ~540k), so the unbounded `appliedWriteTokens` set (and the
+     transient double-hold during a snapshot install) stays well under the
+     320 MB per-node heap ceiling -- an OOM kill cannot masquerade as a
+     consistency RED. Every 75 s hold still commits ~512+ entries past the
+     compaction trigger, so every one of the 50 restarts is a forced
+     snapshot install.
+
+   Termination: the nemesis self-paces to roughly 50 x 96 s ~= 80 min, under
+   the 5400 s (90 min) time-limit -- ~10 min of margin; the client then writes
+   until the deadline and the run drains. Run standalone."
+  (endurance-test "endurance-extreme" 5400 50 75 180 (vec (range 1 101))))
+
 (def long-suites
   "Time-driven endurance suites. Run standalone (each is minutes to hours);
-   deliberately EXCLUDED from the `all` battery (adding ~5 h 22 m per pass)."
-  {:endurance       endurance
-   :endurance-smoke endurance-smoke
-   :endurance-hot   endurance-hot})
+   deliberately EXCLUDED from the `all` battery (adding ~6 h 52 m per pass)."
+  {:endurance         endurance
+   :endurance-smoke   endurance-smoke
+   :endurance-hot     endurance-hot
+   :endurance-extreme endurance-extreme})
 
 (def all
   {:register           register
