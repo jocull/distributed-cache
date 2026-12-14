@@ -165,6 +165,32 @@ class RaftNodeBehaviorLeaderInstallSnapshotTest {
         return node;
     }
 
+    /**
+     * A LEADER of term 2 whose log still holds term-1 entries (indexes 1..LAST_INDEX): it
+     * was a follower of a term-1 leader, then got elected at term 2. This is the exact
+     * shape of the endurance-hot WGL leader (term 42, entries at term 41): the leader's
+     * election term legitimately OUTRUNS the term of the entries it already replicated.
+     * That is why a follower's install-COMPLETION reply that packs its OWN election term
+     * with the new tail index is a poison -- once the leader adopts the pair verbatim it
+     * stores (electionTerm @ tailIndex) where the entry really carries a lower term, and
+     * every prev built from it is refused by the very follower it describes.
+     */
+    private static RaftNodeImpl newTerm2Leader(RaftManager raftManager) {
+        final RaftNodeImpl node = (RaftNodeImpl) raftManager.newNode("node", new NodeAddress("node-addr"));
+        for (long i = 1; i <= LAST_INDEX; i++) {
+            node.logs.appendLog(TERM, "entry-" + i); // written under the previous (term-1) leader
+        }
+        node.clusterTopology.register(new NodeIdentifier("peerA", new NodeAddress("peerA-addr")));
+        node.clusterTopology.register(new NodeIdentifier("peerB", new NodeAddress("peerB-addr")));
+        node.start().join();
+        node.convertToCandidate(2); // elected at term 2; the log keeps its term-1 entries
+        final RaftNodeBehaviorLeader leader = node.convertToLeader();
+        assertEquals(NodeStates.LEADER, leader.state);
+        assertEquals(2, leader.term);
+        assertEquals(0L, node.logs.getCommittedTermIndex().getIndex(), "nothing committed before the test drives a reply");
+        return node;
+    }
+
     private static void closeCurrent(RaftNodeImpl node) {
         // Cancel whatever the current behavior has scheduled (the leader's 50 ms heartbeat,
         // a follower's election timer) so it cannot interleave further sends after we assert.
@@ -1613,6 +1639,110 @@ class RaftNodeBehaviorLeaderInstallSnapshotTest {
                     "a contained report verifies the peer and advances its match index");
             assertEquals(new TermIndex(TERM, LAST_INDEX), node.logs.getCommittedTermIndex(),
                     "with the witness verified at our tail, the quorum commits exactly as before the fix");
+            closeCurrent(node);
+        }
+    }
+
+    // ---- endurance-hot WGL (2026-12-13): the install-response term POISONING, leader side ----
+    //
+    // The RED shape in miniature (leader 42 / entry 41 / reply 42). A follower's
+    // install-COMPLETION reply, packed with the FOLLOWER's election term and the new tail
+    // index, is (2, 6) even though the entry at index 6 really carries term 1. The pre-fix
+    // leader adopted that pair verbatim and stored a poisoned view (2 @ 6); every prev
+    // built from it failed the peer's acceptance gate, the peer's refusal ack reported the
+    // TRUE pair (1 @ 6), and the old TERM-FIRST adoptIfNotLower classified that true report
+    // as "lower" and DROPPED it -- the self-perpetuating append-rejection loop that stalled
+    // write-goes-linear + liveness in endurance-hot. The two leader-side fixes, pinned here:
+    //   (1) the leader's OWN log is the containment ground truth for the term at a reported
+    //       index, so install-completion adoption uses OUR term, never the follower's
+    //       election term (and a report our log does not contain verifies nothing);
+    //   (2) adoptIfNotLower is INDEX-first, so a same-index report -- even under a lower
+    //       term -- is the peer's true pair and is adopted as a correction, not dropped.
+
+    @Test
+    void refusalAck_sameIndexLowerTerm_adoptsTheTruePair_asCorrection_notDroppedAsRewind() {
+        try (final PassThruMiddleware middleware = new PassThruMiddleware();
+             final RaftManager raftManager = new RaftManager(new InMemoryTopologyDiscovery(), middleware)) {
+            final RaftNodeImpl node = newTerm2Leader(raftManager);
+            final RaftNodeBehaviorLeader leader = (RaftNodeBehaviorLeader) node.currentReceiver();
+
+            // The poisoned stored view on this connection: (2, 6) -- the old verbatim
+            // adoption of the install reply (election term 2 @ tail index 6), while our
+            // own log carries term 1 at index 6.
+            final RecordingConnection peer = new RecordingConnection("peer", new TermIndex(2, LAST_INDEX));
+            node.activeConnections.add(peer);
+
+            // The peer's refusal ack: message term 2 (its own, = ours, so no step-down),
+            // success=false, and the reported tail is the TRUE pair (1, 6) -- the term our
+            // entry at index 6 really carries. This is the one message carrying the truth.
+            leader.onAcknowledgeEntries(peer, new AcknowledgeEntries(2, false, ti(1, LAST_INDEX)));
+
+            assertEquals(new TermIndex(1, LAST_INDEX), peer.getTermIndex(),
+                    "a same-index report is the peer's TRUE pair: adopt it as a correction -- the old term-first gate dropped it (the loop)");
+            assertEquals(2, termOf(node), "a same-term refusal does not step us down");
+            assertEquals(NodeStates.LEADER, stateOf(node));
+
+            // The guard stays one-directional on the INDEX axis: a genuinely lower index is
+            // still a stale answer and must not rewind the connection (bug #2 preserved).
+            leader.onAcknowledgeEntries(peer, new AcknowledgeEntries(2, false, ti(1, LAGGARD_INDEX)));
+            assertEquals(new TermIndex(1, LAST_INDEX), peer.getTermIndex(),
+                    "a lower INDEX is still stale: keep the stored (higher) tail");
+            closeCurrent(node);
+        }
+    }
+
+    @Test
+    void installCompletionReply_reportedTermOutrunsOwnLogTerm_adoptsOwnLogTerm_notTheFollowerElectionTerm() {
+        try (final PassThruMiddleware middleware = new PassThruMiddleware();
+             final RaftManager raftManager = new RaftManager(new InMemoryTopologyDiscovery(), middleware)) {
+            final RaftNodeImpl node = newTerm2Leader(raftManager);
+            final RaftNodeBehaviorLeader leader = (RaftNodeBehaviorLeader) node.currentReceiver();
+            // No supplier, no transfer in flight: the reply takes the "no transfer" completion
+            // branch (the legacy/stale-reply path) -- the branch that adopted the pair verbatim.
+
+            final RecordingConnection laggard = new RecordingConnection("laggard", new TermIndex(TERM, LAGGARD_INDEX));
+            node.activeConnections.add(laggard);
+
+            // The poison reply: term 2 (the follower's election term) paired with tail index 6,
+            // while the entry at index 6 really carries term 1. Pre-fix this stored (2, 6).
+            leader.onInstallSnapshotResponse(laggard, new InstallSnapshotResponse(2, LAST_INDEX));
+
+            assertEquals(new TermIndex(TERM, LAST_INDEX), laggard.getTermIndex(),
+                    "our log is the containment ground truth: the term it carries at index 6 (1) wins over the follower's election term (2)");
+            assertEquals(NodeStates.LEADER, stateOf(node), "a same-term reply keeps us leader");
+            assertEquals(2, termOf(node), "our term is untouched");
+            // A (term,index) our log does NOT contain verifies nothing (fail-closed): the
+            // (2, 6) the reply claims does not advance the verified match index, so the
+            // quorum never commits on it.
+            assertEquals(TermIndex.EPOCH, laggard.getVerifiedMatchIndex(),
+                    "a (term,index) our log does not contain verifies nothing: the quorum input stays at the epoch");
+            assertEquals(0L, node.logs.getCommittedTermIndex().getIndex(),
+                    "with no verified witness past the epoch, nothing commits");
+            closeCurrent(node);
+        }
+    }
+
+    @Test
+    void installCompletionReply_indexBeyondOwnLog_fallsBackToTheReportedTerm() {
+        try (final PassThruMiddleware middleware = new PassThruMiddleware();
+             final RaftManager raftManager = new RaftManager(new InMemoryTopologyDiscovery(), middleware)) {
+            final RaftNodeImpl node = newTerm2Leader(raftManager);
+            final RaftNodeBehaviorLeader leader = (RaftNodeBehaviorLeader) node.currentReceiver();
+            // No supplier, no transfer: the "no transfer" completion branch.
+
+            final RecordingConnection laggard = new RecordingConnection("laggard", new TermIndex(TERM, LAGGARD_INDEX));
+            node.activeConnections.add(laggard);
+
+            // The peer's tail (2, 7) is BEYOND our log (1..6): our log carries no entry at
+            // index 7, so there is no containment ground truth to prefer (the peer already
+            // runs ahead, or the log compacted past it). A correct follower packs the tail
+            // entry's OWN term, so falling back to the reported term (2) is safe.
+            leader.onInstallSnapshotResponse(laggard, new InstallSnapshotResponse(2, LAST_INDEX + 1));
+
+            assertEquals(new TermIndex(2, LAST_INDEX + 1), laggard.getTermIndex(),
+                    "own log does not carry the index: fall back to the reported term (a correct follower packs its tail's own term)");
+            assertEquals(NodeStates.LEADER, stateOf(node), "a same-term reply keeps us leader");
+            assertEquals(2, termOf(node), "our term is untouched");
             closeCurrent(node);
         }
     }

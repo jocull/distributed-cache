@@ -904,23 +904,34 @@ class RaftNodeBehaviorLeader extends RaftNodeBehavior {
     /**
      * NO-REWIND guard used by both {@link #onAcknowledgeEntries} branches (bug #2,
      * 2026-12-09): adopt the tail reported by the ack on the connection only if it is
-     * NOT lower than the one already stored there. While we remain leader of this term,
-     * this peer's real tail is monotonically non-decreasing (truncation requires a
-     * higher-term election, and a higher term in the message steps us down in the first
-     * guard of the handler), so a lower reported tail is a stale answer — out-of-order
-     * delivery across a reconnection, or computed before the peer processed newer
-     * entries. Adopting it would corrupt the peer's witness position and, paired with
-     * the fresh liveness stamp the caller then sets, could drag the commit quorum
-     * backwards; keep the stored (higher) tail instead.
+     * NOT lower than the one already stored there, comparing on the INDEX axis. While we
+     * remain leader of this term, this peer's real tail index is monotonically non-
+     * decreasing (truncation requires a higher-term election, and a higher term in the
+     * message steps us down in the first guard of the handler), so a lower reported
+     * index is a stale answer — out-of-order delivery across a reconnection, or computed
+     * before the peer processed newer entries. Adopting it would corrupt the peer's
+     * witness position and, paired with the fresh liveness stamp the caller then sets,
+     * could drag the commit quorum backwards; keep the stored (higher) tail instead.
+     *
+     * <p>INDEX-FIRST, deliberately not the term-first {@code compareTo} (endurance-hot
+     * WGL, 2026-12-13): a SAME index with a different term is the peer reporting the
+     * TRUE term of the entry it holds there — not a rewind. The term-first ordering
+     * classified (41 @ I) as "lower" than a stored (42 @ I), so once the stored view's
+     * term was poisoned (install-completion reply packed with the follower's election
+     * term) EVERY subsequent refusal ack from that peer -- the only message carrying the
+     * real pair -- was dropped, and the append-rejection loop was self-perpetuating.
+     * While we remain leader, the term of the peer's entry at a given index is constant
+     * (changing it requires a higher-term append, which raises the peer's term and steps
+     * us down first), so a same-index report always carries the truth.
      */
     private void adoptIfNotLower(NodeConnectionOutbound sender, com.github.jocull.raftcache.lib.raft.messages.TermIndex reported) {
         final TermIndex previous = sender.getTermIndex();
         final TermIndex candidate = new TermIndex(reported.getTerm(), reported.getIndex());
-        if (candidate.compareTo(previous) >= 0) {
+        if (candidate.getIndex() >= previous.getIndex()) {
             sender.setTermIndex(candidate);
             return;
         }
-        LOGGER.warn("{} Ack from {} reports a LOWER tail ({} vs stored {}) - keeping stored (stale/out-of-order)",
+        LOGGER.warn("{} Ack from {} reports a LOWER tail index ({} vs stored {}) - keeping stored (stale/out-of-order)",
                 self.getId(), sender.getRemoteNodeId(), candidate, previous);
     }
 
@@ -1018,7 +1029,43 @@ class RaftNodeBehaviorLeader extends RaftNodeBehavior {
             snapshotsInFlight.remove(nodeId);
 
             final TermIndex previous = sender.getTermIndex();
-            sender.setTermIndex(new TermIndex(responseTerm, responseIndex));
+            // TAIL-TERM GROUND TRUTH (endurance-hot WGL, 2026-12-13): the stored view on
+            // this connection drives every prev we send the peer, and OUR log is the only
+            // containment source of truth for what term sits at the peer's reported index
+            // (Log Matching): a peer holding an entry at that index holds it under the
+            // term we carry there -- it accepted it from a leader holding it, or installed
+            // a capture of our own state, whose boundary we pinned from this very log.
+            // The FOLLOWER's own election term is NOT that term: it can legitimately
+            // outrun it (it voted for us while holding lower-term entries), and a reply
+            // that packs (election term, tail index) -- the older-build shape -- adopted
+            // verbatim stores a poisoned view (42 @ an index whose real term is 41).
+            // Every prev built from it fails the peer's acceptance gate, every refusal
+            // ack then reports the REAL pair (41 @ index) which the old term-first
+            // adoptIfNotLower classified as "lower" and dropped: the self-perpetuating
+            // append-rejection loop. So: our log contains the index -> its term wins;
+            // our log no longer carries it (compacted past it, or the peer already runs
+            // ahead) -> fall back to the reported term, which a correct follower packs
+            // as the tail entry's own term anyway.
+            //
+            // "Contains" means a REAL record: the log is seeded by the EPOCH position
+            // marker (term 0, index 0), which termAtIndex(0) answers with -- but the
+            // epoch is never content, so it carries no real term to adopt (a tail reply
+            // at index 0 is the empty-log state; adopting the epoch's term 0 would poison
+            // the view in the same direction as the election term). A record with a real
+            // term (>= 1) -- a logged entry or a compact boundary -- IS Log-Matching
+            // ground truth and wins.
+            final TermIndex ownAtReported = self.logs.termAtIndex(responseIndex);
+            final int adoptedTerm;
+            if (ownAtReported != null && ownAtReported.getTerm() > 0) {
+                adoptedTerm = ownAtReported.getTerm();
+                if (adoptedTerm != responseTerm) {
+                    LOGGER.warn("{} Follower {} reported install tail ({}, {}) but our log carries term {} at that index - adopting our log's term (the reported term is the follower's election term, not its tail entry's)",
+                            self.getId(), nodeId, responseTerm, responseIndex, adoptedTerm);
+                }
+            } else {
+                adoptedTerm = responseTerm;
+            }
+            sender.setTermIndex(new TermIndex(adoptedTerm, responseIndex));
             // VERIFIED MATCH INDEX (endurance-hot WGL, 2026-12-13): install completion is the
             // peer's ACCEPT of our snapshot state THROUGH the boundary — the furthest position
             // we have verified it holds. Advance the connection's verified match index to the

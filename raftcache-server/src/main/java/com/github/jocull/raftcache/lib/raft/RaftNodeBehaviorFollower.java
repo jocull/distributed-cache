@@ -812,12 +812,25 @@ class RaftNodeBehaviorFollower extends RaftNodeBehavior {
         self.logs.compact(boundary, payload);
 
         final TermIndex newTail = self.logs.getCurrentTermIndex();
-        LOGGER.info("{} Installed snapshot from {} (boundary {}, {}) over {} bytes - tail now {} @ term {}",
-                self.getId(), sender.getRemoteNodeId(), lastIncludedTerm, lastIncludedIndex, totalBytes, newTail, term);
+        LOGGER.info("{} Installed snapshot from {} (boundary {}, {}) over {} bytes - tail now {}",
+                self.getId(), sender.getRemoteNodeId(), lastIncludedTerm, lastIncludedIndex, totalBytes, newTail);
         // Reply with the new tail (so the leader can resume append-entries past the
         // snapshot boundary, stage 5 recovery) and our final cursor (== total bytes);
         // the leader treats either as "transfer complete".
-        sender.sendInstallSnapshotResponse(new InstallSnapshotResponse(term, newTail.getIndex(), totalBytes));
+        //
+        // TAIL-TERM ACCURACY (endurance-hot WGL, 2026-12-13): this pair must be the TAIL
+        // ENTRY'S OWN (term, index) -- the same pair a refusal ack reports via
+        // getCurrentTermIndex() -- NOT our election term packed with the tail index. Our
+        // election term can legitimately outrun the tail entry's term (we voted for the
+        // installing leader in term N while holding term N-1 entries), and the leader
+        // adopts the reply pair verbatim as this connection's stored view, which then
+        // drives every prev it sends us: a prev of (electionTerm, index) fails our
+        // acceptance gate (our entry at that index carries the lower real term), so every
+        // subsequent append is refused and the peer can never catch up -- the
+        // append-rejection loop behind the endurance-hot write-goes-linear loss. After
+        // compact the tail IS the boundary, whose real term newTail.getTerm() already
+        // carries, so reporting it is both correct and consistent with the ack path.
+        sender.sendInstallSnapshotResponse(new InstallSnapshotResponse(newTail.getTerm(), newTail.getIndex(), totalBytes));
         scheduleNextElectionTimeout();
     }
 }

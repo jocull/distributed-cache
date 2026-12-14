@@ -121,10 +121,13 @@ class RaftNodeBehaviorFollowerInstallSnapshotTest {
             final RecordingSender leader = new RecordingSender("leader");
             follower.currentReceiver().onInstallSnapshot(leader, installMessage(leader, "value1"));
 
-            // THE CORE: the reply (h) carries the follower's own term and the new tail --
-            // the boundary, since the full install replaced the whole log.
+            // THE CORE: the reply (h) carries the boundary entry's OWN term (the real term of
+            // the entry the tail now points at -- the log-matching ground truth) and the new
+            // tail. Packing the follower's ELECTION term here is the endurance-hot WGL poison
+            // (2026-12-13): a leader that adopted that pair verbatim would have classified
+            // the peer's true (lower-term, same-index) reports as "lower" and dropped them.
             assertEquals(1, leader.snapshotResponses().size(), "exactly one reply");
-            assertEquals(0, leader.snapshotResponses().get(0).getTerm(), "the reply carries the follower's own term");
+            assertEquals(5, leader.snapshotResponses().get(0).getTerm(), "the reply carries the boundary entry's own term");
             assertEquals(10L, leader.snapshotResponses().get(0).getIndex(), "the reply carries the new log tail");
 
             // S3: the log is re-anchored on the snapshot boundary, with the payload held as the
@@ -244,7 +247,7 @@ class RaftNodeBehaviorFollowerInstallSnapshotTest {
 
             // Then installed at the (now equal) term: new tail, boundary, adopted state.
             assertEquals(1, leader.snapshotResponses().size());
-            assertEquals(7, leader.snapshotResponses().get(0).getTerm(), "the reply carries the new term");
+            assertEquals(9, leader.snapshotResponses().get(0).getTerm(), "the reply carries the boundary entry's own term (9), not the wire term (7)");
             assertEquals(20L, leader.snapshotResponses().get(0).getIndex(), "the reply carries the new tail");
             assertEquals(20L, follower.logs.getCurrentTermIndex().getIndex());
             assertEquals(new TermIndex(9, 20L), follower.logs.getStartTermIndex());
@@ -292,6 +295,67 @@ class RaftNodeBehaviorFollowerInstallSnapshotTest {
                     "a refused snapshot must not touch the state");
             assertEquals(10L, follower.logs.getCurrentTermIndex().getIndex());
             assertEquals(new TermIndex(5, 10L), follower.logs.getStartTermIndex());
+        }
+    }
+
+    // ---- endurance-hot WGL (2026-12-13): the install-COMPLETION reply's term axis ----
+    //
+    // The refusal/cursor replies above correctly carry the follower's OWN term (that is the
+    // term-ladder signal a stale leader steps down on). The completion reply is different:
+    // it pairs a term with the NEW TAIL INDEX, and that pair is adopted verbatim by the
+    // leader as this connection's stored view. A follower's election term can legitimately
+    // outrun the tail entry's real term (voted for the installing leader in term N while
+    // holding term N-1 entries) -- which is exactly why packing the election term here was
+    // the poison: the leader then drove a prev of (electionTerm, tailIndex) that this very
+    // follower must refuse (its entry at that index carries the lower real term), the
+    // refusal acks reporting the true (lower, same-index) pair were classified "lower" and
+    // dropped, and the append-rejection loop self-perpetuated -- the endurance-hot
+    // write-goes-linear + liveness loss. The reply must carry the tail entry's OWN term.
+
+    @Test
+    void completionReplyAfterASameTermInstall_carriesTheBoundaryTerm_notTheFollowerTerm() {
+        try (final PassThruMiddleware middleware = new PassThruMiddleware();
+             final RaftManager raftManager = new RaftManager(new InMemoryTopologyDiscovery(), middleware)) {
+
+            final RaftNodeImpl follower = (RaftNodeImpl) raftManager.newNode("follower", new NodeAddress("followerAddress"));
+            middleware.addNode(follower);
+            wireBridge(follower);
+            follower.start().join();
+
+            final RecordingSender leader = new RecordingSender("leader");
+
+            // Step 1: a term-7 message with boundary (9,20) -- the follower converts to
+            // term 7 and lands at tail (9,20). (Mirror of the higher-term test above.)
+            final Snapshot first = new Snapshot(9L, 20L, Map.of("key1", value("first-state")));
+            follower.currentReceiver().onInstallSnapshot(leader,
+                    new InstallSnapshot(7, leader.getRemoteNodeId(), 20L, 9, 0L, chunk(first), true));
+            assertEquals(7, ((RaftNodeBehavior) follower.currentReceiver()).term, "setup: the follower is at term 7");
+            assertEquals(new TermIndex(9, 20L), follower.logs.getCurrentTermIndex(), "setup: tail is (9,20)");
+
+            // Step 2: SAME wire term (7), boundary (4,30). The index is strictly beyond the
+            // tail, so the install proceeds -- the tail re-anchors to (4,30). The completion
+            // reply must carry the boundary entry's OWN term (4). The pre-fix code packed
+            // the follower's election term (7) with the new tail index (30) -- the exact
+            // endurance-hot poison shape (leader 42 / entry 41 / reply 42) that then
+            // self-perpetuated the leader's append-rejection loop.
+            final Snapshot second = new Snapshot(4L, 30L, Map.of("key1", value("second-state")));
+            follower.currentReceiver().onInstallSnapshot(leader,
+                    new InstallSnapshot(7, leader.getRemoteNodeId(), 30L, 4, 0L, chunk(second), true));
+
+            assertEquals(2, leader.snapshotResponses().size(), "both installs are answered");
+            assertEquals(4, leader.snapshotResponses().get(1).getTerm(),
+                    "the completion reply carries the boundary entry's own term (4), not the follower's election term (7)");
+            assertEquals(30L, leader.snapshotResponses().get(1).getIndex(), "the completion reply carries the new tail");
+
+            // The install itself behaved normally: tail re-anchored on the new boundary,
+            // election term not rewound, the recorded leader unchanged, state adopted.
+            assertEquals(new TermIndex(4, 30L), follower.logs.getCurrentTermIndex(), "the tail is the new boundary");
+            assertEquals(7, ((RaftNodeBehavior) follower.currentReceiver()).term, "the install must not rewind the follower's own term");
+            assertEquals("leader", ((RaftNodeBehaviorFollower) follower.currentReceiver()).getLeaderId(),
+                    "a same-term install must not displace the recorded leader");
+            assertArrayEquals("second-state".getBytes(StandardCharsets.UTF_8),
+                    partitionMap.getData("key1").orElseThrow().getData().get("value"),
+                    "the state machine adopted the second capture");
         }
     }
 
@@ -1357,7 +1421,8 @@ class RaftNodeBehaviorFollowerInstallSnapshotTest {
             assertEquals(7, ((RaftNodeBehavior) follower.currentReceiver()).term, "a bound higher-term install must advance the term");
             assertEquals("leader", ((RaftNodeBehaviorFollower) follower.currentReceiver()).getLeaderId(), "the bound sender is recorded as leader");
             assertEquals(1, leader.snapshotResponses().size(), "the bound install must be acknowledged");
-            assertEquals(7, leader.snapshotResponses().get(0).getTerm(), "the reply carries the new term");
+            assertEquals(9, leader.snapshotResponses().get(0).getTerm(),
+                    "the completion reply carries the boundary entry's own term (9), not the wire term (7)");
             assertEquals(20L, leader.snapshotResponses().get(0).getIndex(), "the reply carries the new tail");
             assertEquals(20L, follower.logs.getCurrentTermIndex().getIndex(), "the boundary is the new tail");
             assertEquals(new TermIndex(9, 20L), follower.logs.getStartTermIndex(), "the log is anchored on the boundary");

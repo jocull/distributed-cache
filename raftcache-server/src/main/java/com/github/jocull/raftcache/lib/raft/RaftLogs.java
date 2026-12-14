@@ -134,6 +134,26 @@ class RaftLogs {
         return pos < logs.size() && logs.get(pos).getTermIndex().equals(index);
     }
 
+    /**
+     * The record's own (term, index) at exactly {@code index}, or {@code null} when the
+     * log does not carry that index (never appended, or compacted below the start point).
+     * O(log n) like {@link #containsStartPoint} (the index axis is unique and strictly
+     * increasing). The start seed counts: after {@link #compact} it IS the boundary
+     * record, so a lookup at the boundary index answers with the boundary's real term --
+     * the Log-Matching ground truth the leader's install-completion adoption needs
+     * (endurance-hot WGL, 2026-12-13).
+     */
+    public synchronized TermIndex termAtIndex(long index) {
+        if (index < 0) {
+            throw new IllegalArgumentException("termAtIndex index must not be negative: " + index);
+        }
+        final int pos = lowerBoundIndex(index);
+        if (pos < logs.size() && logs.get(pos).getTermIndex().getIndex() == index) {
+            return logs.get(pos).getTermIndex();
+        }
+        return null;
+    }
+
     public synchronized <T> CompletableFuture<RaftLog<T>> appendFutureLog(int currentTerm, T entry) {
         return appendLogInternal(currentTerm, entry).getFuture();
     }
