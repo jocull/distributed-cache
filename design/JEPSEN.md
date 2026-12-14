@@ -23,6 +23,29 @@ Campaign tally (post-fix re-runs, DEBUG off): `double-kill`, `mixed`, `churn` GR
 `negctl` PASS; full `raftcache-server` build 600/600. **Final verdict: GREEN** — the
 gate is not a no-op (it caught two real defects), and the product now holds the bar.
 
+**Endurance follow-up (2026-12-13, DEBUG off).** The standalone `endurance-hot`
+soak (50 keys, 120 ops/s target — **~55 achieved on this host**, 497,703 data ops,
+348 nemesis ops, ~2 h 30 m, 320 MB per-node heap) surfaced a **third product
+defect**, again proven by the untouched gate:
+
+- **SPURIOUS-COMMIT** (`endurance-hot`, found 2026-12-13) — the commit quorum was
+  counted off a divergent follower's *self-reported* log tail, so the leader
+  committed an entry the live quorum never truly held, applied and ack'd it to the
+  client, and lost it on the next failover: a committed write rolled back (WGL
+  violations on keys 6, 11, 44; liveness held — zero `:fail`). Fixed in the product
+  with a per-connection **verified match index**: the quorum now counts only witness
+  positions the leader has *verified* (containment-checked against its own log,
+  forward-only, fail-closed at the epoch; the refusal branch verifies nothing).
+  Regression test
+  `successAck_reportingConflictingTermAtOurIndex_verifiesNothing_commitWaitsForAContainedTail`
+  (RED pre-fix / GREEN post-fix). See
+  `design/ENDURANCE-HOT-WGL-POSTMORTEM-2026-12-13.md`.
+
+Tally (post-fix, 2026-12-13): full `raftcache-server` build **601/601**; `negctl`
+PASS; `endurance-smoke` GREEN; full `endurance` GREEN (195,284 ops, zero `:fail`,
+19.73 ops/s). The post-fix `endurance-hot` re-run is the closeout gate for this
+defect (verdict in `jepsen/REPORT.md`).
+
 **Consistency bar.** Linearizability, per key, per the Jepsen 0.3.x way: the register
 checker (`knossos.model/register` + `jepsen.checker/linearizable`, split into per-key
 subhistories by `jepsen.independent/checker`). Jepsen 0.3.x has **no state check**
@@ -72,8 +95,9 @@ Maven module (added to the root `pom.xml` `<modules>`; independent groupId
     inside each container's netns, §4).
   - `raftcache.perf` — the informational perf checker (§3): always
     `:valid? true`, exception-safe, never touches the bar.
-  - `raftcache.tests` — the eleven suite definitions (§5) + the `nemesis-free`
-    checker adapter + the composed `checker` (§3) + the per-suite nemesis branches.
+  - `raftcache.tests` — the suite definitions (§5: eleven in the `all` battery +
+    three standalone long-duration suites) + the `nemesis-free` checker adapter +
+    the composed `checker` (§3) + the per-suite nemesis branches.
   - `raftcache.runner` — `clojure.main` entrypoint: runs one suite or `all`, prints
     results, and explicitly `System/exit`s (jepsen's independent checker fans out
     onto a non-daemon Clojure agent pool).
@@ -208,6 +232,13 @@ Maven module (added to the root `pom.xml` `<modules>`; independent groupId
 | `snapshot-install` | the token-through-snapshot path: one node killed at t≈0 and held down 15 s while the other four commit 512+ ops, forcing the leader to compact past its index; on restart its volatile log is empty, so it MUST adopt a snapshot (state + idempotency-token set) before serving — 5 keys × 200 ops (1000 total) |
 | `soak` | long-duration soak: 5 keys × 20 ops (100 data ops, concurrency 10), 8 kill/start cycles + 2 partition/heal cycles (~82 s of fault injection) — consistency over a long fault tail; primary sustained throughput/latency sample |
 | `marathon` | the long consistency + stress gauntlet: 5 keys × 400 ops (2000 total, concurrency 10) across ~2½-3 min of fault injection — a shuffled rotation makes EVERY node a fault victim at least once; three distinct nodes are each held down 15 s (long enough for the other four to commit 512+ ops and force the leader to compact past their index, so each such victim restarts with an EMPTY volatile log and MUST adopt a snapshot — state + idempotency-token set — before serving); interleaved with double-kills at the thinnest quorum (3 of 5), 2v3 and single-node partitions, and churn bursts where leadership changes faster than Raft's election timeout |
+| `endurance-smoke` | the endurance harness at realistic pace: 5 keys at 20 ops/s over 3 chaos rotations (kill/start cycles + one 2v3 partition/heal), ~6.7 min — verifies the rotation loop, token propagation, and the token-through-snapshot path before committing a 2¾ h window |
+| `endurance` | the long-duration consistency soak: 5 keys at a sustained 20 ops/s (~195k data ops) through 80 chaos rotations with 75 s holds — single and double kills at the thinnest 3-of-5 quorum, 2v3 partitions, churn bursts, single-node isolations — ~2h45m of traffic across repeated leadership changes, compactions, and snapshot installs |
+| `endurance-hot` | the high-load soak: 50 keys at a sustained 120 ops/s (~1.1M data ops) under the same 70-rotation chaos profile as `endurance`, ~2h30m — pushes throughput, memory, and network ~6× harder while the deliberately-unbounded idempotency-token set stays sized under the 320 MB per-node heap ceiling, so an OOM kill cannot masquerade as a consistency RED |
+
+**Standalone, not in `all`:** the three long-duration suites are deliberately kept
+out of the `all` battery (each needs a 2½-2¾ h exclusive window) and run in
+isolation: `raftcache.runner endurance-smoke | endurance | endurance-hot`.
 
 Throughput/latency are **informational only, no SLA**: every suite records them
 via the `perf/info-perf` sub-checker (always `:valid? true`, cannot flip the
@@ -297,3 +328,16 @@ closeout above and the two postmortems in `design/`.
 **Snapshot-install design & proof record:** `design/SNAPSHOT-INSTALL-2026-12-12.md`
 (suite shape + the three-run node-log evidence that the token set rode the
 snapshot and was adopted).
+**Status (2026-12-13): the standalone endurance suites join the green ledger —
+`endurance-smoke` GREEN and full `endurance` GREEN (195,284 ops, zero `:fail`,
+19.73 ops/s). `endurance-hot` (50 keys, 120 ops/s target, ~55 achieved on this
+host) first RED'd on 2026-12-13 with three WGL violations (keys 6, 11, 44) — a
+**third** product defect, SPURIOUS-COMMIT: the commit quorum was counted off a
+divergent follower's self-reported log tail, so the leader committed, applied,
+and ack'd an entry the live quorum never truly held, then lost it on the next
+failover (a committed write rolled back; liveness held — zero `:fail`). Fixed in
+the product (per-connection verified match index, see the closeout above);
+regression test RED pre-fix / GREEN post-fix; full `raftcache-server` build
+**601/601**; `negctl` PASS.
+`design/ENDURANCE-HOT-WGL-POSTMORTEM-2026-12-13.md`. The post-fix `endurance-hot`
+re-run is the closeout gate — verdict and stats in `jepsen/REPORT.md`.**

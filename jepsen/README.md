@@ -9,7 +9,9 @@ The spec behind this harness is [`design/JEPSEN.md`](../design/JEPSEN.md).
 
 ## What it covers
 
-Eleven suites, all over the same 5-node cluster (`node1`–`node5`, quorum 3/5):
+Eleven suites make up the standard `all` battery, plus three standalone
+long-duration soaks (each a 2½-2¾ h window, deliberately kept out of `all`).
+All run over the same 5-node cluster (`node1`–`node5`, quorum 3/5):
 
 | suite             | shape                                    | faults injected                          |
 |-------------------|------------------------------------------|------------------------------------------|
@@ -24,6 +26,16 @@ Eleven suites, all over the same 5-node cluster (`node1`–`node5`, quorum 3/5):
 | `snapshot-install`| 5 keys, concurrency 10, 200 ops/key (1000) | target node down 15 s until the leader compacts past it; on restart it must adopt a snapshot (state + idempotency tokens) |
 | `soak`            | 5 keys, concurrency 10, 20 ops/key (100) | long: 8 kill/start + 2 partition/heal    |
 | `marathon`        | 5 keys, concurrency 10, 400 ops/key (2000) | long gauntlet: every node a fault victim (shuffled), three 15 s holds (each forces compaction + snapshot install), double-kills at quorum 3/5, 2v3 + single-node partitions, churn bursts (~2½-3 min of faults) |
+| `endurance-smoke` | 5 keys, 20 ops/s, concurrency 10, ~7000 data ops | **standalone**: 3 chaos rotations (kill/start cycles + one 2v3 partition/heal), ~6.7 min — smoke of the endurance harness at realistic pace |
+| `endurance`       | 5 keys, 20 ops/s, concurrency 10, ~195k data ops | **standalone**: 80 chaos rotations with 75 s holds (single + double kills at the thinnest 3/5 quorum, 2v3 partitions, churn bursts, isolations), ~2h45m — sustained consistency soak |
+| `endurance-hot`   | 50 keys, 120 ops/s (target), concurrency 10, ~500k data ops | **standalone**: the same 70-rotation chaos profile as `endurance` at ~6× the rate and 10× the key breadth, ~2h30m — pushes throughput, memory, and network under the 320 MB per-node heap ceiling |
+
+**Measured throughput on this host (2026-12-13):** `endurance-hot`'s **120 ops/s
+target achieves ~55 on this host** (55.28 ops/s measured over 9,003.7 s → 497,703
+data ops). The full-rate ~1.1M-op projection assumed 120 ops/s was sustainable;
+this host cannot hold it under the 320 MB per-node heap cap plus harness load.
+That is a host ceiling, not a product regression — the liveness gate passed
+(zero `:fail` data ops).
 
 **The bar (pass/fail):** WGL linearizability over the Knossos `Register` model,
 checked **per key**. It validates both the writes *and* the values reads return,
@@ -82,10 +94,19 @@ java -Xmx1g -cp "$CP" clojure.main -m raftcache.runner all
 python3 report_gen.py
 ```
 
-`all` runs all eleven suites in order and prints `ALL SUITES COMPLETE: GREEN` (or
-`RED`) at the end. Run one suite in isolation by replacing `all` with its name,
+`all` runs all eleven battery suites in order and prints `ALL SUITES COMPLETE: GREEN`
+(or `RED`) at the end. Run one suite in isolation by replacing `all` with its name,
 e.g. `register`, `kill-leader`, `soak`. `negctl` runs the cluster-free negative
 control described above.
+
+The three long-duration suites (`endurance-smoke`, `endurance`, `endurance-hot`)
+are **not** in `all` by design — each needs a 2½-2¾ h window (a few minutes for
+`endurance-smoke`). Run them in isolation with a larger client heap (the checker
+holds the full multi-hour history in memory):
+
+```sh
+java -Xmx4g -cp "$CP" clojure.main -m raftcache.runner endurance-hot
+```
 
 **Exit codes:** `0` = validated (or negative control passed), `1` = not valid,
 `2` = usage error.
