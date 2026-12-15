@@ -342,3 +342,67 @@ regression test RED pre-fix / GREEN post-fix; full `raftcache-server` build
 **601/601**; `negctl` PASS.
 `design/ENDURANCE-HOT-WGL-POSTMORTEM-2026-12-13.md`. The post-fix `endurance-hot`
 re-run is the closeout gate — verdict and stats in `jepsen/REPORT.md`.**
+**Status (2026-12-14): three more product defects, all proven by the untouched gate and
+all fixed in the product (#4 closeout-GREEN; #5 and #6's closeout is the post-#6 re-run).**
+- **#4 (INSTALL-RESPONSE TERM POISONING)** — the post-#3 `endurance-hot` re-run
+  RED'd again, different signature: a follower that genuinely installed the leader's
+  snapshot then wedged behind in a self-perpetuating append-rejection loop (the
+  completion reply packed the follower's *election* term with the tail index; the
+  leader adopted it verbatim; its true refusal report was dropped as "lower" by the
+  term-first gate). 890 retry-then-`:ok` churn ops (WGL on keys 22, 29). Fixed in
+  the install-completion reply (the tail entry's own term), the leader's adoption
+  (its own log is the containment ground truth), and the index-first
+  `adoptIfNotLower`; three RED→GREEN regression tests; full build **605/605**;
+  `negctl` PASS; post-fix `endurance-hot` re-run **GREEN** (`:valid? true`,
+  `:failures []`, 99.16 ops/s).
+  `design/ENDURANCE-HOT-WGL2-POSTMORTEM-2026-12-14.md`.
+- **#5 (SNAPSHOT BOUNDARY MISPIN)** — the first `endurance-extreme` run (100 keys,
+  180 ops/s target, 712,498 ops, 131.94 ops/s, 90 min) RED'd on **one** key (69):
+  committed `write 613`, then a read returned 269, ~0.8 s after a FRESH victim
+  installed the leader's snapshot. The leader captured the payload at the state
+  machine's *applied* position but advertised the boundary as the *committed* point
+  — the follower saved those bytes under the committed boundary, compacted to it,
+  and every entry in between was lost (not in the payload, not in the log, not
+  re-applicable). Fixed by the invariant **a boundary is the coordinates where the
+  payload was captured — never a guess**: the new `CoordinatedSnapshot` marker,
+  capture-coordinate installs (appends fallback for coordinate-free captures),
+  compaction to committed only when the capture covers it (else skip, log intact,
+  fail-closed contracts preserved), the applied position + token set moved to
+  `PartitionMap` (they are state, and the bridge dies on facade rebuilds — the S2/S6
+  shape), and torn-capture ordering (data → tokens → boundary, last). Three RED→GREEN
+  regression tests; full `raftcache-server` build **608/608** (S0–S6 included);
+  `negctl` PASS. `design/ENDURANCE-EXTREME-WGL-POSTMORTEM-2026-12-14.md`.
+  The post-fix `endurance-extreme` re-run (fresh cluster) RED'd again — but with a
+  *different* signature (17 stale keys, zero `:fail`), which the untouched gate proved
+  was not #5 recurring but a new defect: #6 below.
+- **#6 (HOLLOW-NODE STALE READ / COMMITTED-INDEX VOTE RULE)** — the post-#5 `endurance-extreme`
+  re-run RED'd on **17** stale-read keys (zero `:fail`, zero liveness churn); one key
+  served a value *OLDER* than the cluster's committed burst (545, older even than the 602
+  write that preceded the burst). Forensics (violating second 22:31:38.8–39.0Z): a
+  split-brain with simultaneous 3/5 leaders, in which a **BEHIND node** won a fresh-node
+  quorum and served reads. The serving leader held a HIGH log tail (a snapshot boundary,
+  `(2080, 523003)`) with a committed point far BELOW the cluster's (`(2051, 518676)`) —
+  a "hollow" node — and re-won elections (t2099→t2112) from itself + fresh/restarted
+  peers. Root cause: Raft §5.4.2's up-to-date rule is evaluated on **LOG TAIL**, and
+  `docker start` is a **FRESH** node (in-memory design → empty log) whose empty tail
+  rubber-stamps its vote to ANY non-empty candidate; so a hollow node assembles a
+  quorum, leads, and serves pre-commit reads. A tail check cannot see through it; a
+  committed-point check can. Fixed in the product with a **committed-index vote rule at
+  the vote gate**: the candidate now also reports its OWN committed point in the
+  `VoteRequest` (optional wire field — absence = a legacy frame from an older build), and
+  a voter grants iff BOTH the §5.4.2 tail clause AND the candidate's committed index is
+  at least the voter's own committed index (committed entries are immutable → the index
+  alone orders committed data; at-par is granted, a denial does not burn the vote, a
+  fresh voter at committed 0 cannot be refused, a legacy frame is judged on the tail
+  clause alone). A strictly stricter grant rule is safe by construction (any quorum under
+  this rule is a subset of one under the tail-only rule) — at most a liveness cost.
+  The first implementation (a two-gate "LEADER-COMPLETENESS" mechanism on a monotonic
+  observed-committed watermark) was correct on paper but **livelocked the cluster in a
+  live 5-node test** ("once behind, always refuse" is a liveness bomb) and was removed —
+  see postmortem §8.6. Six regression tests pin the rule (hollow denial + non-burn
+  discriminator, at-par grant, legacy clause, fresh-voter liveness, tail clause ANDed,
+  candidate-side reporting); full `raftcache-server` build **618/618**; full reactor
+  `mvn test` **679/679**; `negctl` PASS.
+  `design/ENDURANCE-EXTREME-WGL-POSTMORTEM-2026-12-14.md`. The post-fix
+  `endurance-extreme` re-run (fresh cluster) is the closeout gate for #5 **and** #6 —
+  verdict and stats in `jepsen/REPORT.md`.**
