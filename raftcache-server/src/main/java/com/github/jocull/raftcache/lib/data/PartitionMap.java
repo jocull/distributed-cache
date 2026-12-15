@@ -7,8 +7,12 @@ import com.github.jocull.raftcache.lib.event.EventBus;
 import com.github.jocull.raftcache.lib.raft.TermIndex;
 
 import java.time.Clock;
+import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.Comparator;
 import java.util.HashMap;
 import java.util.HashSet;
+import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
@@ -38,6 +42,26 @@ public class PartitionMap {
     // same protection.
     private TermIndex appliedPosition = new TermIndex(0, 0L);
     private final Set<String> appliedWriteTokens = new HashSet<>();
+
+    // G8 (APPLIED-STATE CONSISTENCY, 2026-12-15): the ORDER records the (I-SUPPRESS)
+    // guard needs (G8 spec §5: "I-SUPPRESS is about the effect", and the guard must be
+    // false-positive-impossible). The token is the property of the logical write;
+    // these records are its EFFECT and its place in the mutation order:
+    //   - tokenEffects: token -> the effect the applied write recorded (key, exact
+    //     data, stamped version). A token WITHOUT its effect (the pre-G8 payload
+    //     shape) is undecidable -- the guard takes the safe direction (re-apply).
+    //   - keyMutationVersions: key -> the version of the last mutation (put/delete/
+    //     expire) of that key. A mutation LATER than an effect supersedes it, and a
+    //     superseded effect's retry must stay suppressed (BUG-2: never revert the key
+    //     past a later committed effect -- the 23:34 RED shape).
+    //   - lastFlushVersion: the flush marker (a flush is a superseding mutation of
+    //     EVERY key; it consumes no version -- the no-op-flush version pin).
+    // All three are map-owned like the token set itself, ride the snapshot
+    // ({@link #captureState()}/{@link #installSnapshot(Snapshot)}), and live under the
+    // same monitor as the data they accompany.
+    private final Map<String, TokenEffect> tokenEffects = new HashMap<>();
+    private final Map<String, Long> keyMutationVersions = new HashMap<>();
+    private long lastFlushVersion = 0L;
 
     public PartitionMap(EventBus eventBus, int size) {
         this(eventBus, size, Clock.systemUTC());
@@ -95,7 +119,15 @@ public class PartitionMap {
                 .map(dataVersion -> new KeyDataOutput(key, dataVersion.getData(), dataVersion.getVersion()));
     }
 
-    public void setData(KeyDataInput input) {
+    /**
+     * G8 (I-APPLY): the data, the key's mutation version, and the entry's token
+     * effect land in ONE critical section (the same monitor that protects the token
+     * records). No interleaving can record a token -- or its effect -- without its
+     * data: the torn-capture window the BUG-3 data-first/token-second ordering closed
+     * is closed the same way, and the H1 apply↔adopt interleaving sees either the
+     * complete pre-write state or the complete write, never a token without data.
+     */
+    public synchronized void setData(KeyDataInput input) {
         if (input == null) {
             throw new IllegalArgumentException("input must not be null");
         }
@@ -107,24 +139,35 @@ public class PartitionMap {
         }
         final long version = globalVersion.incrementAndGet();
         partitionMap.get(getPartitionForKey(input.getKey())).setEntry(input.getKey(), new DataVersion(input.getData(), version));
+        keyMutationVersions.put(input.getKey(), version);
+        final String token = input.getIdempotencyToken();
+        if (token != null) {
+            appliedWriteTokens.add(token);
+            tokenEffects.put(token, new TokenEffect(input.getKey(), input.getData(), version));
+        }
     }
 
-    public boolean deleteData(String key) {
+    /** A delete is a mutation of the key: it supersedes every earlier effect on it (BUG-2's no-pruning decision, recorded as order). */
+    public synchronized boolean deleteData(String key) {
         if (key == null) {
             throw new IllegalArgumentException("key must not be null");
         }
         final long version = globalVersion.incrementAndGet();
-        return partitionMap.get(getPartitionForKey(key)).deleteEntry(key, version);
+        final boolean deleted = partitionMap.get(getPartitionForKey(key)).deleteEntry(key, version);
+        keyMutationVersions.put(key, version);
+        return deleted;
     }
 
     /**
      * Applies an EXPIRE to {@code input.getKey()} -- its expiration becomes "now + ttl"
-     * where "now" is this map's {@link #getClock()}.
+     * where "now" is this map's {@link #getClock()}. An EXPIRE is a mutation of the
+     * key: it supersedes every earlier effect on it (a retry of a pre-expire write must
+     * stay a no-op).
      *
      * @return whether the entry existed and was live (a key that is absent or already
      *         expired is not resurrected -- the replicated no-op case)
      */
-    public boolean expireData(KeyDataExpireInput input) {
+    public synchronized boolean expireData(KeyDataExpireInput input) {
         if (input == null) {
             throw new IllegalArgumentException("input must not be null");
         }
@@ -136,8 +179,10 @@ public class PartitionMap {
         }
         final long version = globalVersion.incrementAndGet();
         final long now = clock.millis();
-        return partitionMap.get(getPartitionForKey(input.getKey()))
+        final boolean updated = partitionMap.get(getPartitionForKey(input.getKey()))
                 .expireEntry(input.getKey(), version, now, input.getTtl().toMillis());
+        keyMutationVersions.put(input.getKey(), version);
+        return updated;
     }
 
     /**
@@ -176,6 +221,12 @@ public class PartitionMap {
      * state-machine events are published (flush is a bulk clear, not per-key removals).
      */
     public synchronized void flush() {
+        // G8: a flush is a superseding mutation of EVERY key -- record its order. It
+        // consumes NO version (the no-op-flush version pin, PartitionMapTest: a flush
+        // must not advance the counter), so the marker sits just past the current
+        // counter: every effect written before the flush is strictly below it, every
+        // effect written after it is at or above it.
+        lastFlushVersion = globalVersion.get() + 1;
         for (final KeyMap keyMap : partitionMap.values()) {
             keyMap.restore(Map.of());
         }
@@ -238,39 +289,154 @@ public class PartitionMap {
     }
 
     /**
-     * Re-anchors the applied position to ({@code term}, {@code index}) after adopting
-     * a snapshot -- forward-only (invariants S2/S5): an index BELOW the current one is
-     * refused, an index at the current one is an idempotent re-install.
+     * G8 (I-SUPPRESS, spec §5): may a write with idempotency token {@code token} be
+     * suppressed as an already-applied retry?
      *
-     * @return whether the position was accepted (true also for a same-index re-install)
+     * <p><b>Sound suppression (the BUG-2 guarantee, kept):</b> the token is applied
+     * here AND either its recorded effect is still in the data, or a LATER mutation
+     * (a newer write, a delete, an expire, a flush -- the order record) superseded
+     * it. In both cases re-applying would revert the key past a committed effect
+     * (the 23:34 RED shape) -- suppress.
+     *
+     * <p><b>Wound heal (the G8 fix, the run-4 shape):</b> the token is recorded but
+     * its effect is NOT in the data and NOTHING superseded it -- token present, data
+     * absent. Here suppression is the failure mode (it serves the stale value and
+     * blocks the only heal): the guard returns "apply", and re-applying the write is
+     * the safe direction (spec §5: a false negative degrades to a redundant,
+     * idempotent apply; a false positive -- suppressing a write whose effect is
+     * missing -- is impossible, because every suppression above is proven by the
+     * recorded effect or the order record).
+     *
+     * <p><b>Undecidable (a token without an effect record -- the pre-G8 payload
+     * shape):</b> neither "reflected" nor "superseded" can be proven, so the guard
+     * takes the documented safe direction -- "apply" -- never a stale serve.
+     *
+     * @param token    the entry's idempotency token ({@code null} = a non-idempotent
+     *                 write: always apply)
+     * @param entryKey the entry's key (a token reused for a DIFFERENT key is not a
+     *                 retry of the recorded write -- keep suppressing it, the pre-G8
+     *                 behavior, rather than re-applying against the wrong key)
      */
-    public synchronized boolean setAppliedPosition(int term, long index) {
-        if (index < appliedPosition.getIndex()) {
+    public synchronized boolean shouldSuppressWrite(String token, String entryKey) {
+        if (token == null || !appliedWriteTokens.contains(token)) {
             return false;
         }
-        appliedPosition = new TermIndex(term, index);
+        final TokenEffect effect = tokenEffects.get(token);
+        if (effect == null) {
+            return false; // undecidable -> apply (the safe direction)
+        }
+        if (!effect.key().equals(entryKey)) {
+            return true;  // not a retry of the recorded write -> keep suppressing
+        }
+        if (dataEquals(currentData(entryKey).orElse(null), effect.data())) {
+            return true;  // the effect is reflected in the data
+        }
+        final long lastMutation = Math.max(keyMutationVersions.getOrDefault(entryKey, 0L), lastFlushVersion);
+        return lastMutation > effect.version(); // a later mutation superseded the effect
+    }
+
+    private static boolean dataEquals(Map<String, byte[]> current, Map<String, byte[]> wanted) {
+        if (current == null || wanted == null) {
+            return (current == null) == (wanted == null);
+        }
+        if (current.size() != wanted.size()) {
+            return false;
+        }
+        for (final Map.Entry<String, byte[]> entry : wanted.entrySet()) {
+            final byte[] stored = current.get(entry.getKey());
+            if (stored == null || !Arrays.equals(stored, entry.getValue())) {
+                return false;
+            }
+        }
         return true;
     }
 
-    public synchronized boolean hasAppliedWriteToken(String token) {
-        return appliedWriteTokens.contains(token);
-    }
-
-    public synchronized void addAppliedWriteToken(String token) {
-        appliedWriteTokens.add(token);
+    private Optional<Map<String, byte[]>> currentData(String key) {
+        return getData(key).map(KeyDataOutput::getData);
     }
 
     /**
-     * Replaces the applied-token set wholesale -- adopting a snapshot installs the
-     * SENDER's set, the authoritative record of the writes its state already reflects
-     * (BUG-2): a retry of one of them arriving after the install must stay a no-op.
+     * G8 (options B + A, spec §4): installs a snapshot in ONE critical section --
+     * data, token records, applied position -- mutually exclusive with an in-flight
+     * apply (the H1 apply↔adopt interleaving is closed at the map, not assumed away
+     * by the adopt's "no in-flight applications" expectation), and RECONCILES the
+     * installed state against (I-APPLY) BEFORE the boundary advances: every carried
+     * token whose effect is missing from the payload AND not superseded by the
+     * payload's own order record has its recorded effect MATERIALIZED (re-applied,
+     * oldest-first, so the newest effect for a key wins). No wound state is ever
+     * published: immediately after the install, the data reflects the effect of every
+     * carried token that is not superseded -- so a later retry is a sound suppression
+     * (or a no-op), and a read pinned after the install serves the healed value.
      *
-     * @throws NullPointerException if {@code tokens} is null
+     * <p>The reconciliation is decided PER KEY, on the highest-version carried effect
+     * for that key: versions are the sender's strictly-increasing application order, so
+     * for one key the newest effect is the settled one and every older effect is
+     * superseded by it — materializing the newest (when missing and un-superseded)
+     * settles the key correctly, and an older effect's re-apply would only be a
+     * redundant overwrite of what the newest one just wrote. The decisions are made
+     * against the SENDER's state (the payload's data + order record) before any local
+     * mutation lands: a materialized effect must not count as the supersession of a
+     * NEWER one.
+     *
+     * <p>Forward-only (S2/S5), checked BEFORE any state change: a snapshot below the
+     * last applied index is refused with zero state change; at the boundary the
+     * install is an idempotent re-install of the same (reconciled) state.
+     *
+     * @throws NullPointerException if {@code snapshot} is null
+     * @return whether the snapshot was installed ({@code false} = refused as behind)
      */
-    public synchronized void replaceAppliedWriteTokens(Set<String> tokens) {
-        Objects.requireNonNull(tokens, "tokens must not be null");
+    public synchronized boolean installSnapshot(Snapshot snapshot) {
+        Objects.requireNonNull(snapshot, "snapshot");
+        if (snapshot.index() < appliedPosition.getIndex()) {
+            return false;
+        }
+        // 1. The data (the existing silent-install path -- no state-machine events).
+        restore(snapshot.entries());
+        // 2. The token records -- the sender's set + effects + order, authoritative.
         appliedWriteTokens.clear();
-        appliedWriteTokens.addAll(tokens);
+        appliedWriteTokens.addAll(snapshot.appliedWriteTokens());
+        tokenEffects.clear();
+        tokenEffects.putAll(snapshot.tokenEffects());
+        keyMutationVersions.clear();
+        keyMutationVersions.putAll(snapshot.keyMutationVersions());
+        lastFlushVersion = snapshot.lastFlushVersion();
+        // 3. Reconcile (I-APPLY): per key, the HIGHEST-VERSION carried effect is the
+        //    settled effect (every older one is superseded by it); materialize it iff
+        //    it is missing from the sender's data and not superseded by the sender's
+        //    order record -- oldest-first across keys, purely for determinism.
+        final Map<String, TokenEffect> settledByKey = new HashMap<>();
+        for (final TokenEffect effect : snapshot.tokenEffects().values()) {
+            final TokenEffect current = settledByKey.get(effect.key());
+            if (current == null || effect.version() > current.version()) {
+                settledByKey.put(effect.key(), effect);
+            }
+        }
+        final List<TokenEffect> toMaterialize = new ArrayList<>();
+        for (final TokenEffect effect : settledByKey.values()) {
+            if (!senderStateReflectsOrSupersedes(effect, snapshot)) {
+                toMaterialize.add(effect);
+            }
+        }
+        toMaterialize.sort(Comparator.comparingLong(TokenEffect::version));
+        for (final TokenEffect effect : toMaterialize) {
+            final long version = globalVersion.incrementAndGet();
+            partitionMap.get(getPartitionForKey(effect.key())).setEntry(effect.key(), new DataVersion(effect.data(), version));
+            keyMutationVersions.put(effect.key(), version);
+        }
+        // 4. The boundary LAST (the BUG-3 torn-capture ordering): the position is the
+        //    coordinate where the (now reconciled) payload was installed.
+        appliedPosition = new TermIndex((int) snapshot.term(), snapshot.index());
+        return true;
+    }
+
+    private static boolean senderStateReflectsOrSupersedes(TokenEffect effect, Snapshot snapshot) {
+        final DataVersion current = snapshot.entry(effect.key());
+        if (current != null && dataEquals(current.getData(), effect.data())) {
+            return true; // the sender's data reflects the effect
+        }
+        final long lastMutation = Math.max(snapshot.keyMutationVersions().getOrDefault(effect.key(), 0L),
+                snapshot.lastFlushVersion());
+        return lastMutation > effect.version(); // the sender's order record superseded it
     }
 
     /**
@@ -299,7 +465,11 @@ public class PartitionMap {
         for (final KeyMap keyMap : partitionMap.values()) {
             state.putAll(keyMap.capture());
         }
-        return new Snapshot(appliedPosition.getTerm(), appliedPosition.getIndex(), state, appliedWriteTokens);
+        // G8: the token's EFFECTS and the mutation ORDER ride the payload with the
+        // token set -- the adopting side needs them to decide (I-SUPPRESS) for every
+        // carried token and to materialize a missing, un-superseded effect.
+        return new Snapshot(appliedPosition.getTerm(), appliedPosition.getIndex(), state,
+                appliedWriteTokens, tokenEffects, keyMutationVersions, lastFlushVersion);
     }
 
     /**

@@ -123,10 +123,12 @@ public class StateMachineBridge extends EventSubscriber implements AutoCloseable
         // survive) cannot leave this node's applied position stranded at (0, 0); the data
         // is whatever the sender's state machine held at that boundary.
         final Snapshot source = (Snapshot) payload;
-        // IDEMPOTENCY (BUG-2, 2026-12-10): carry the sender's applied-token set with the
-        // rebound boundary -- without it, this node would re-apply a retried duplicate
-        // of a write the sender already folded into its snapshot state.
-        adopt(new Snapshot(snapshotInstalled.getTerm(), snapshotInstalled.getIndex(), source.entries(), source.appliedWriteTokens()));
+        // IDEMPOTENCY (BUG-2, 2026-12-10) + G8 (I-APPLY, 2026-12-15): carry the
+        // sender's applied-token set AND its effect/order records with the rebound
+        // boundary -- without them, this node could not decide (I-SUPPRESS) for a
+        // carried token (a missing effect is the run-4 wound) nor materialize a
+        // missing, un-superseded effect on the adopt.
+        adopt(source.rebind(snapshotInstalled.getTerm(), snapshotInstalled.getIndex()));
     }
 
     private void applyLog(RaftLog<?> raftLog) {
@@ -143,30 +145,26 @@ public class StateMachineBridge extends EventSubscriber implements AutoCloseable
         final Object entry = raftLog.getEntry();
         if (entry instanceof KeyDataInput) {
             final KeyDataInput input = (KeyDataInput) entry;
-            final String token = input.getIdempotencyToken();
-            if (token != null && partitionMap.hasAppliedWriteToken(token)) {
-                // IDEMPOTENCY (BUG-2, 2026-12-10): this entry is a retry of a write this
-                // node already applied -- the leader appended a SECOND log entry for the
-                // same logical write after losing the first attempt's ack. Skip the
-                // mutation (even if the key was rewritten, deleted or flushed in the
-                // meantime -- the token set, not the current value, decides) but let the
-                // applied index advance below: the entry is committed, so it must be
-                // acknowledged as applied.
-                LOGGER.debug("Applied log @ index {} (key={}) as idempotent no-op -- token {} already applied", index, input.getKey(), token);
+            if (partitionMap.shouldSuppressWrite(input.getIdempotencyToken(), input.getKey())) {
+                // IDEMPOTENCY (BUG-2, 2026-12-10) + G8 (I-SUPPRESS, 2026-12-15): the
+                // suppression is SOUND -- the token's recorded effect is still in the
+                // data, or a later mutation (a newer write, a delete, an expire, a
+                // flush) superseded it, so re-applying would revert the key past a
+                // committed effect (the 23:34 RED shape). Skip the mutation but let
+                // the applied index advance below: the entry is committed, so it must
+                // be acknowledged as applied.
+                LOGGER.debug("Applied log @ index {} (key={}) as idempotent no-op -- token {} applied, its effect reflected or superseded", index, input.getKey(), input.getIdempotencyToken());
             } else {
-                // TORN-CAPTURE SAFETY (BUG-3, 2026-12-14): the data is in place BEFORE
-                // the token records it. A snapshot capture runs on the wire thread,
-                // concurrent with this apply; if it interleaved between a token-add and
-                // the data-set, the payload would carry the token WITHOUT the data, and
-                // the adopting node's token-suppression would then skip re-applying an
-                // entry the payload never contained. Data-first, token-second keeps every
-                // interleaving safe (a capture before the data-set sees neither; between
-                // them it sees the data without the token -- a redundant, idempotent
-                // re-apply at worst).
+                // G8 (I-APPLY/I-SUPPRESS): NOT suppressed -- either no token was
+                // applied for it, or it IS applied but its effect is MISSING from the
+                // data and nothing superseded it (the run-4 wound: token present, data
+                // absent). Re-applying here is the only heal and the safe direction
+                // (spec §5: a false negative degrades to a redundant, idempotent
+                // apply). TORN-CAPTURE SAFETY (BUG-3, 2026-12-14) is preserved: the
+                // data, the key's mutation version and the token's effect record land
+                // in ONE map critical section, so no interleaving can record a token
+                // without its data.
                 partitionMap.setData(input);
-                if (token != null) {
-                    partitionMap.addAppliedWriteToken(token);
-                }
                 LOGGER.debug("Applied log @ index {} (key={}) to the state machine", index, input.getKey());
             }
         } else if (entry instanceof KeyDataDeleteInput) {
@@ -254,36 +252,28 @@ public class StateMachineBridge extends EventSubscriber implements AutoCloseable
      * forward), and at the boundary the install is simply an idempotent re-install of
      * the same state.
      *
-     * <p>Expected to be called on the adopting node's mailbox thread with no in-flight
-     * applications (the same single-threaded-per-node model the event bus preserves);
-     * concurrent applications of indices at or below the boundary are idempotently
-     * skipped by the applied-index guard either way.
+     * <p>G8 (2026-12-15): the install is ONE atomic critical section on the map
+     * (data, token records, boundary -- mutually exclusive with an in-flight apply,
+     * closing the H1 apply↔adopt interleaving the old three-call sequence left open),
+     * and the installed state is RECONCILED against (I-APPLY) before the boundary
+     * advances: a carried token whose effect is missing from the payload and not
+     * superseded by the payload's order record has its effect materialized. A wound
+     * state (token present, data absent) is never published on the adopting node.
      *
      * @throws NullPointerException if {@code snapshot} is null
      */
     public void adopt(Snapshot snapshot) {
         Objects.requireNonNull(snapshot, "snapshot");
-        // Forward-only (S2/S5), checked BEFORE any state change: a snapshot behind what
-        // this state machine already applied is refused with zero state change.
-        if (snapshot.index() < partitionMap.getAppliedIndex()) {
+        // Forward-only (S2/S5), checked BEFORE any state change inside the map's
+        // critical section: a snapshot behind what this state machine already applied
+        // is refused with zero state change.
+        if (!partitionMap.installSnapshot(snapshot)) {
             LOGGER.info("Refusing to adopt a snapshot (term={}, index={}, entries={}) behind the last applied position {} -- the applied position only moves forward",
                     snapshot.term(), snapshot.index(), snapshot.size(), partitionMap.getAppliedIndex());
             return;
         }
-        // TORN-CAPTURE SAFETY (BUG-3, 2026-12-14): the boundary (the applied position)
-        // is the LAST thing this method changes. A snapshot capture runs on the wire
-        // thread, concurrent with this adopt; it must never observe the new boundary
-        // WITHOUT the new data -- a boundary ahead of the payload's coverage strands the
-        // gap (BUG-3 itself), while a boundary behind it is only a redundant, idempotent
-        // re-apply. So: data, then tokens, then the position.
-        partitionMap.restore(snapshot.entries());
-        // IDEMPOTENCY (BUG-2, 2026-12-10): adopt the sender's applied-token set -- it is
-        // the authoritative record of which writes the snapshot's state already reflects;
-        // a retry of one of them arriving after the install must stay a no-op here too.
-        partitionMap.replaceAppliedWriteTokens(snapshot.appliedWriteTokens());
-        partitionMap.setAppliedPosition((int) snapshot.term(), snapshot.index());
-        LOGGER.info("Installed snapshot (term={}, index={}, entries={}, appliedTokens={}) on the state machine",
-                snapshot.term(), snapshot.index(), snapshot.size(), snapshot.appliedWriteTokens().size());
+        LOGGER.info("Installed snapshot (term={}, index={}, entries={}, appliedTokens={}, tokenEffects={}) on the state machine",
+                snapshot.term(), snapshot.index(), snapshot.size(), snapshot.appliedWriteTokens().size(), snapshot.tokenEffects().size());
     }
 
     /**
