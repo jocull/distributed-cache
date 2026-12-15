@@ -896,6 +896,64 @@ public class StateMachineBridgeTest {
         assertEquals(3L, laggard.bridge.getLastAppliedIndex());
     }
 
+    // ------------------------------------------------------------------
+    // FACADE REBUILD (BUG-3, 2026-12-14): the StressCluster.restart shape. The
+    // applied data lives in the PartitionMap that SURVIVES the restart; the bridge
+    // is rebuilt fresh over it. The applied position and the applied-write tokens
+    // are state of the state machine, so they must travel with the map:
+    //   - a rebuilt bridge reporting (0, 0) over fully-applied data poisons every
+    //     snapshot it captures (a leader trusting that boundary would install/save
+    //     payload that does not reflect the boundary -- BUG-3's stranded entries);
+    //   - a rebuilt bridge with an empty token set re-applies retries of
+    //     pre-rebuild writes (BUG-2's hole, re-opened by the rebuild).
+    // ------------------------------------------------------------------
+
+    @Test
+    void facadeRebuild_secondBridgeOverTheSameMap_keepsPositionTokensAndSuppression() {
+        final TimedStateMachine s = new TimedStateMachine();
+        s.commit(new RaftLog<>(new TermIndex(2, 1), input("key1", "v1", "token-A")));
+        s.commit(new RaftLog<>(new TermIndex(2, 2), input("key1", "v2", "token-B")));
+        final long v2Version = s.map.getData("key1").orElseThrow().getVersion();
+        assertEquals(2L, s.bridge.getLastAppliedIndex(), "setup: two entries applied");
+
+        // The rebuild: a fresh bridge over the SAME map, subscribed AFTER the commits
+        // above so it never saw those LogsCommitted events -- exactly the restart.
+        try (final StateMachineBridge rebuilt = new StateMachineBridge(s.nodeEventBus, s.map)) {
+            assertEquals(s.bridge.getLastAppliedIndex(), rebuilt.getLastAppliedIndex(),
+                    "A rebuilt bridge must report the map's applied position, not (0, 0)");
+            assertEquals(2L, rebuilt.getLastAppliedTerm(),
+                    "A rebuilt bridge must report the map's applied term, not 0");
+            assertTrue(rebuilt.appliedWriteTokens().contains("token-A"),
+                    "Applied tokens are state-machine state -- a rebuilt bridge must see them (BUG-2)");
+            assertTrue(rebuilt.appliedWriteTokens().contains("token-B"));
+
+            // Its snapshot capture must be truthful: the boundary is exactly where the
+            // payload was captured, with the tokens riding along.
+            final Snapshot snapshot = rebuilt.getSnapshot();
+            assertEquals(2L, snapshot.index(), "The rebuilt bridge's snapshot boundary must be the applied index, not 0");
+            assertEquals(2L, snapshot.term(), "The rebuilt bridge's snapshot term must be the applied term, not 0");
+            assertTrue(snapshot.appliedWriteTokens().contains("token-A"),
+                    "The rebuilt bridge's snapshot must carry the token set");
+            assertTrue(snapshot.appliedWriteTokens().contains("token-B"));
+
+            // And a retry of a pre-rebuild write arriving after the rebuild must stay
+            // suppressed -- the token set decides, not the rebuilt bridge's empty
+            // memory. Both bridges sit on the same bus: whichever applies first must
+            // suppress, and the other must skip -- exactly once, no re-apply.
+            s.commit(new RaftLog<>(new TermIndex(2, 3), input("key1", "v1", "token-A")));
+
+            assertArrayEquals("v2".getBytes(StandardCharsets.UTF_8),
+                    s.map.getData("key1").orElseThrow().getData().get("value"),
+                    "A post-rebuild retry of a pre-rebuild write must stay suppressed, not revert the key");
+            assertEquals(v2Version, s.map.getData("key1").orElseThrow().getVersion(),
+                    "A suppressed retry must not re-stamp the key's version");
+            assertEquals(3L, s.bridge.getLastAppliedIndex(),
+                    "The suppressed entry is committed -- its index must still count as applied");
+            assertEquals(3L, rebuilt.getLastAppliedIndex(),
+                    "Both views of the map must agree on the applied position");
+        }
+    }
+
     @Test
     void testSnapshotRecordTokenComponent() {
         // The record normalizes and detaches its token set exactly as it does entries:

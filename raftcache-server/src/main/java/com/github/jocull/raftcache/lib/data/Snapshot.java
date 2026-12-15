@@ -1,5 +1,7 @@
 package com.github.jocull.raftcache.lib.data;
 
+import com.github.jocull.raftcache.lib.raft.CoordinatedSnapshot;
+
 import java.io.Serializable;
 import java.util.Collections;
 import java.util.LinkedHashMap;
@@ -32,7 +34,8 @@ import java.util.Set;
  *                           must stay a no-op on the adopting node, so the set rides the
  *                           snapshot or post-snapshot nodes diverge on a retried write
  */
-public record Snapshot(long term, long index, Map<String, DataVersion> entries, Set<String> appliedWriteTokens) implements Serializable {
+public record Snapshot(long term, long index, Map<String, DataVersion> entries, Set<String> appliedWriteTokens)
+        implements Serializable, CoordinatedSnapshot {
     // 2L (was 1L): the appliedWriteTokens component is new -- a 1L payload is the
     // pre-token shape and must not be silently adopted (its deserialized field would
     // be null). Legacy in-memory clusters never persist payloads across rebuilds.

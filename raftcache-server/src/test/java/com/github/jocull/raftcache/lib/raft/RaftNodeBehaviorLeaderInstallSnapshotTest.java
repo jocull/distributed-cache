@@ -65,10 +65,14 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
  *       as the true tail before any append or snapshot is decided.</li>
  *   <li><b>Laggard switch</b> — a follower {@code SNAPSHOT_TRIGGER_ENTRIES} or more behind the
  *       committed point gets an {@link InstallSnapshot} instead of appends, exactly once, with
- *       the committed point as its boundary.</li>
+ *       the CAPTURE'S OWN coordinates as its boundary (BUG-3, 2026-12-14: pinning the
+ *       boundary to the committed point advertised entries the payload never contained,
+ *       which the follower then compacted away permanently).</li>
  *   <li><b>Back-compat</b> — a cluster with no snapshot supplier (plain raft, no state machine)
  *       keeps sending appends forever, and a supplier that refuses to capture (null payload)
- *       falls back to the slow replay path rather than stalling the follower.</li>
+ *       or offers a payload without capture coordinates
+ *       ({@link CoordinatedSnapshot}) falls back to the slow replay path rather than
+ *       stalling the follower.</li>
  *   <li><b>Compaction</b> — when every live follower is at the committed point, the log compacts
  *       to the captured snapshot (start point moves, payload recorded); while any follower lags,
  *       it must NOT (S1: the start point never outruns a live follower).</li>
@@ -239,6 +243,94 @@ class RaftNodeBehaviorLeaderInstallSnapshotTest {
             assertEquals(new TermIndex(TERM, LAST_INDEX), node.logs.getCommittedTermIndex(), "the ack must still commit the log");
             assertFalse(node.logs.hasStartPointSnapshot(), "must NOT compact while a follower lags behind the commit point (S1)");
 
+            closeCurrent(node);
+        }
+    }
+
+    // ---- BUG-3 (2026-12-14): the boundary is the CAPTURE's coordinates, never a guess ----
+    //
+    // endurance-extreme RED: a WGL violation (read 269 after committed write 613) traced to
+    // this exact seam. The leader captured a payload whose state stopped at the capture's
+    // own (term, index) but advertised the COMMITTED point as the install boundary. The
+    // installing follower saved those wire bytes under the committed boundary and compacted
+    // to it, so every entry in (capture, commit] was lost permanently -- the replay guard
+    // (index <= lastApplied) blocked its re-apply, and the state machine was missing the
+    // writes they carried. The boundary must be the only coordinates for which the payload
+    // is a true image of the state machine: the capture's own.
+
+    @Test
+    void captureBehindCommit_boundaryIsTheCaptureCoordinates_notTheCommitPoint() {
+        // The supplier hands out a STALE capture: a true image of the state machine only
+        // through (term 2, index LAST_INDEX - 2) -- the shape of a capture taken before the
+        // tail entries were applied (a re-lead with an unapplied tail, a lagging applied
+        // position). The leader MUST pin the install boundary to those coordinates, not to
+        // the committed point: pre-fix it advertised LAST_INDEX with a payload that never
+        // contained the entries (LAST_INDEX - 2, LAST_INDEX], and the installing follower
+        // lost them permanently (compact-to-boundary + replay guard).
+        final Snapshot staleCapture = new Snapshot(2, LAST_INDEX - 2, Map.of("stale", new DataVersion(Map.of("k", new byte[1]), 3)));
+        try (final PassThruMiddleware middleware = new PassThruMiddleware();
+             final RaftManager raftManager = new RaftManager(new InMemoryTopologyDiscovery(), middleware)) {
+            final RaftNodeImpl node = newLeader(raftManager);
+            final RaftNodeBehaviorLeader leader = (RaftNodeBehaviorLeader) node.currentReceiver();
+            node.setSnapshotSupplier(() -> staleCapture);
+
+            final RecordingConnection upToDate = new RecordingConnection("upToDate", new TermIndex(TERM, LAST_INDEX));
+            final RecordingConnection laggard = new RecordingConnection("laggard", new TermIndex(TERM, LAGGARD_INDEX));
+            node.activeConnections.add(upToDate);
+            node.activeConnections.add(laggard);
+
+            // upToDate's ack moves the commit to LAST_INDEX -- the OLD code's boundary -- so
+            // the laggard condition holds with the maximum possible gap between capture and
+            // commit (LAST_INDEX - 2 vs LAST_INDEX).
+            leader.onAcknowledgeEntries(upToDate, new AcknowledgeEntries(TERM, true, ti(TERM, LAST_INDEX)));
+            assertEquals(new TermIndex(TERM, LAST_INDEX), node.logs.getCommittedTermIndex(),
+                    "sanity: the commit point the old code advertised as the boundary");
+
+            assertEquals(1, laggard.installSnapshotsSent.size(), "one install, not a burst");
+            final InstallSnapshot install = laggard.installSnapshotsSent.get(0);
+            assertEquals(LAST_INDEX - 2, install.getLastIncludedIndex(),
+                    "the boundary is the CAPTURE's own index -- the payload is a true image only through it; "
+                            + "advertising the commit point strands the entries in between (BUG-3)");
+            assertEquals(2, install.getLastIncludedTerm(),
+                    "the boundary term is the capture's term, not the commit term");
+            assertArrayEquals(chunk(staleCapture), (byte[]) install.getPayload(),
+                    "the streamed bytes are the stale capture itself");
+            assertTrue(laggard.appendEntriesSent.isEmpty(), "a laggard gets the snapshot, not appends");
+            closeCurrent(node);
+        }
+    }
+
+    @Test
+    void payloadWithoutCaptureCoordinates_fallsBackToAppends_neverGuessesABoundary() {
+        // Sibling of the previous test, aimed at the untyped supplier seam: a payload that
+        // IS Serializable but carries no capture coordinates at all (not a
+        // CoordinatedSnapshot). The only boundary the leader could advertise for such a
+        // payload is a guess -- and a guessed boundary is exactly how entries get stranded
+        // (BUG-3). It must fail the way a declined capture does: no install at all, the
+        // slow replay path instead, and no lingering transfer state. (A byte[] is the
+        // simplest such payload: it serializes cleanly, unlike an anonymous inner class,
+        // which drags in its non-serializable outer instance.)
+        final Object untypedPayload = new byte[]{1, 2, 3};
+        try (final PassThruMiddleware middleware = new PassThruMiddleware();
+             final RaftManager raftManager = new RaftManager(new InMemoryTopologyDiscovery(), middleware)) {
+            final RaftNodeImpl node = newLeader(raftManager);
+            final RaftNodeBehaviorLeader leader = (RaftNodeBehaviorLeader) node.currentReceiver();
+            node.setSnapshotSupplier(() -> untypedPayload);
+
+            final RecordingConnection upToDate = new RecordingConnection("upToDate", new TermIndex(TERM, LAST_INDEX));
+            final RecordingConnection laggard = new RecordingConnection("laggard", new TermIndex(TERM, LAGGARD_INDEX));
+            node.activeConnections.add(upToDate);
+            node.activeConnections.add(laggard);
+
+            leader.onAcknowledgeEntries(upToDate, new AcknowledgeEntries(TERM, true, ti(TERM, LAST_INDEX)));
+
+            assertTrue(laggard.installSnapshotsSent.isEmpty(),
+                    "an untyped payload must not start a snapshot transfer: the boundary would be a guess (BUG-3)");
+            assertEquals(1, laggard.appendEntriesSent.size(), "the slow replay path must still send");
+            final List<AppendEntries.RaftLog> entries = laggard.appendEntriesSent.get(0).getEntries();
+            assertEquals(RaftNodeBehaviorLeader.SNAPSHOT_TRIGGER_ENTRIES, entries.size());
+            assertEquals(LAGGARD_INDEX + 1, entries.get(0).getTermIndex().getIndex(), "the replay starts where the follower's log ends");
+            assertEquals(LAST_INDEX, entries.get(entries.size() - 1).getTermIndex().getIndex());
             closeCurrent(node);
         }
     }
@@ -1176,29 +1268,36 @@ class RaftNodeBehaviorLeaderInstallSnapshotTest {
             // (the :206-:213 contract above: a duplicate install is a no-op for the
             // follower, who answers its own term + tail), and the sibling pins in this
             // class tolerate it the same way (>=, never ==). The discriminating facts
-            // are the ones below: a fresh offset-0 install at the committed boundary,
-            // from the healthy supplier -- impossible while a failed transfer lingers.
+            // are the ones below: a fresh offset-0 install at the CAPTURE's boundary
+            // (this supplier captures at LAST_INDEX, so here the capture and the commit
+            // point coincide), from the healthy supplier -- impossible while a failed
+            // transfer lingers.
             assertTrue(laggard.installSnapshotsSent.size() >= 1,
                     "a healthy supplier resumes the snapshot transfer on the next pass");
             assertEquals(0L, laggard.installSnapshotsSent.get(0).getOffset(), "the resumed transfer starts at byte 0");
-            assertEquals(LAST_INDEX, laggard.installSnapshotsSent.get(0).getLastIncludedIndex(), "the boundary is the committed point");
+            assertEquals(LAST_INDEX, laggard.installSnapshotsSent.get(0).getLastIncludedIndex(),
+                    "the boundary is the capture's own coordinates (== the commit point, since this capture is at the tail)");
             closeCurrent(node);
         }
     }
 
     @Test
-    void snapshotPayloadThatCantBeSerialized_fallsBackToAppends_withoutEscaping() {
-        // (6d) sibling of the previous test, aimed at the SERIALIZATION step: a supplier that
-        // hands out a payload that is NOT Serializable blows up inside
-        // serializeSnapshotPayload (NotSerializableException) -- the capture never reaches the
-        // "transfer started" state. Same contract as a null or throwing supplier: the follower
-        // falls back to appends, the pass continues, the leader keeps its position.
+    void snapshotPayloadThatIsNeitherCoordinatedNorSerializable_fallsBackToAppends_withoutEscaping() {
+        // (6d) sibling of the previous test, aimed at the DOUBLE-unsuitable payload: a supplier
+        // that hands out a payload that is neither a CoordinatedSnapshot nor Serializable.
+        // Pre-BUG-3 this payload exploded inside serializeSnapshotPayload
+        // (NotSerializableException); since the fix the leader rejects it at the
+        // CoordinatedSnapshot gate BEFORE serialization is even attempted. The observable
+        // contract is the same either way, and is what this test pins: the follower falls back
+        // to appends, the pass continues, the leader keeps its position, and nothing escapes.
         try (final PassThruMiddleware middleware = new PassThruMiddleware();
              final RaftManager raftManager = new RaftManager(new InMemoryTopologyDiscovery(), middleware)) {
             // Deliberately a bare Object: not Serializable, so the leader's exact JDK
-            // serialization of it MUST fail (sanity-check the precondition the same way the
+            // serialization of it WOULD fail (sanity-check the precondition the same way the
             // leader serializes -- a raw ObjectOutputStream, since chunk() swallows the exact
-            // exception type into an IllegalStateException).
+            // exception type into an IllegalStateException). The post-fix gate rejects it
+            // earlier, on the coordinates check, so the probe documents a second, independent
+            // disqualifier of the same payload.
             final Object payload = new Object() {
             };
             assertThrows(NotSerializableException.class, () -> {
@@ -1221,7 +1320,8 @@ class RaftNodeBehaviorLeaderInstallSnapshotTest {
             node.activeConnections.add(needsMore);
 
             leader.onAcknowledgeEntries(upToDate, new AcknowledgeEntries(TERM, true, ti(TERM, LAST_INDEX)));
-            assertEquals(0, laggard.installSnapshotsSent.size(), "a non-serializable payload must not start a snapshot transfer");
+            assertEquals(0, laggard.installSnapshotsSent.size(),
+                    "a payload without capture coordinates must not start a snapshot transfer (its serializability failure is a redundant disqualifier)");
             assertTrue(laggard.appendEntriesSent.stream().anyMatch(a -> a.getEntries().size() >= 1),
                     "the failed follower still falls back to the slow appends path");
             assertTrue(needsMore.appendEntriesSent.stream().anyMatch(a -> a.getEntries().size() >= 1),

@@ -14,10 +14,8 @@ import com.github.jocull.raftcache.lib.raft.events.SnapshotInstalled;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
-import java.util.HashSet;
 import java.util.Objects;
 import java.util.Set;
-import java.util.concurrent.atomic.AtomicReference;
 
 /**
  * Applies committed Raft logs to a state machine ({@link PartitionMap}).
@@ -44,31 +42,25 @@ import java.util.concurrent.atomic.AtomicReference;
  * {@code lastIncludedTerm}/{@code lastIncludedIndex}), and {@link #adopt(Snapshot)}
  * reinstalls that state on this node, re-anchoring the applied position so the replay
  * guard then skips exactly the entries the snapshot's state already reflects.
+ *
+ * <p>APPLIED STATE IS MAP-OWNED (BUG-3, 2026-12-14): the applied position and the
+ * applied-write token set live in {@link PartitionMap} -- they are state of the state
+ * machine, which outlives this bridge. A bridge dies when its facade is rebuilt over
+ * the SAME map (StressCluster.restart) while the applied data survives the rebuild;
+ * had the position/tokens lived here, a rebuilt bridge would report (0, 0) with an
+ * empty token set over fully-applied data, poisoning every snapshot it captures (the
+ * boundary a leader trusts would no longer be where the payload was captured) and
+ * re-opening the BUG-2 retry-reapply hole. This bridge is the ephemeral adapter: it
+ * drives the map from the event bus and reports the map's state, nothing more.
  */
 public class StateMachineBridge extends EventSubscriber implements AutoCloseable {
     private static final Logger LOGGER = LoggerFactory.getLogger(StateMachineBridge.class);
 
-    // Log indices start at 1 (TermIndex.EPOCH is term 0, index 0), so (0, 0) means
-    // "nothing applied". Term and index are held as one pair so the snapshot boundary
-    // ({@link #getSnapshot()}) always reports the term of the entry at the applied index.
-    private static final TermIndex NO_POSITION_APPLIED = new TermIndex(0, 0L);
-
     private final EventBus eventBus;
     private final PartitionMap partitionMap;
-    private final AtomicReference<TermIndex> lastApplied = new AtomicReference<>(NO_POSITION_APPLIED);
-
-    // IDEMPOTENCY (BUG-2, 2026-12-10): the set of idempotency tokens of writes this
-    // node has already applied. A put carrying a token already in the set is a retried
-    // duplicate of an applied write -- it is applied as a NO-OP (no partitionMap
-    // mutation) but still advances the applied index. The set is never pruned, not
-    // even on DELETE/FLUSHALL: pruning would let a late-arriving retry of a pre-delete
-    // write re-apply its value onto the removed key. Deliberate unbounded-growth
-    // tradeoff, documented in JEPSEN.md / the bug #2 postmortem.
-    //
-    // A plain set suffices: the bridge is driven exclusively by the synchronous event
-    // bus on the node's mailbox thread (single-threaded-per-node model), the same
-    // thread that serves getSnapshot()/adopt() calls.
-    private final Set<String> appliedWriteTokens = new HashSet<>();
+    // NOTE: the applied position and the applied-write token set are NOT held here --
+    // they are map-owned state (see the class javadoc, BUG-3). This bridge only drives
+    // and reports them through the synchronized PartitionMap accessors.
 
     public StateMachineBridge(EventBus eventBus, PartitionMap partitionMap) {
         this.eventBus = Objects.requireNonNull(eventBus, "eventBus");
@@ -102,7 +94,7 @@ public class StateMachineBridge extends EventSubscriber implements AutoCloseable
             for (RaftLog<?> raftLog : logsCommitted.getLogs()) {
                 applyLog(raftLog);
             }
-            LOGGER.trace("Applied logs up to index {}", lastApplied.get().getIndex());
+            LOGGER.trace("Applied logs up to index {}", partitionMap.getAppliedIndex());
             return;
         }
         if (event instanceof SnapshotInstalled) {
@@ -140,8 +132,11 @@ public class StateMachineBridge extends EventSubscriber implements AutoCloseable
     private void applyLog(RaftLog<?> raftLog) {
         final TermIndex termIndex = raftLog.getTermIndex();
         final long index = termIndex.getIndex();
-        if (index <= lastApplied.get().getIndex()) {
-            LOGGER.debug("Skipping log @ index {}: already applied (last applied is {})", index, lastApplied.get());
+        // Replay guard against the MAP-OWNED position (BUG-3): on a shared bus the first
+        // bridge to apply advances the shared position, so a sibling bridge over the same
+        // map skips here -- exactly-once application per entry.
+        if (index <= partitionMap.getAppliedIndex()) {
+            LOGGER.debug("Skipping log @ index {}: already applied (last applied is {})", index, partitionMap.getAppliedIndex());
             return;
         }
 
@@ -149,7 +144,7 @@ public class StateMachineBridge extends EventSubscriber implements AutoCloseable
         if (entry instanceof KeyDataInput) {
             final KeyDataInput input = (KeyDataInput) entry;
             final String token = input.getIdempotencyToken();
-            if (token != null && appliedWriteTokens.contains(token)) {
+            if (token != null && partitionMap.hasAppliedWriteToken(token)) {
                 // IDEMPOTENCY (BUG-2, 2026-12-10): this entry is a retry of a write this
                 // node already applied -- the leader appended a SECOND log entry for the
                 // same logical write after losing the first attempt's ack. Skip the
@@ -159,10 +154,19 @@ public class StateMachineBridge extends EventSubscriber implements AutoCloseable
                 // acknowledged as applied.
                 LOGGER.debug("Applied log @ index {} (key={}) as idempotent no-op -- token {} already applied", index, input.getKey(), token);
             } else {
-                if (token != null) {
-                    appliedWriteTokens.add(token);
-                }
+                // TORN-CAPTURE SAFETY (BUG-3, 2026-12-14): the data is in place BEFORE
+                // the token records it. A snapshot capture runs on the wire thread,
+                // concurrent with this apply; if it interleaved between a token-add and
+                // the data-set, the payload would carry the token WITHOUT the data, and
+                // the adopting node's token-suppression would then skip re-applying an
+                // entry the payload never contained. Data-first, token-second keeps every
+                // interleaving safe (a capture before the data-set sees neither; between
+                // them it sees the data without the token -- a redundant, idempotent
+                // re-apply at worst).
                 partitionMap.setData(input);
+                if (token != null) {
+                    partitionMap.addAppliedWriteToken(token);
+                }
                 LOGGER.debug("Applied log @ index {} (key={}) to the state machine", index, input.getKey());
             }
         } else if (entry instanceof KeyDataDeleteInput) {
@@ -198,24 +202,26 @@ public class StateMachineBridge extends EventSubscriber implements AutoCloseable
             LOGGER.debug("No state-machine handling for entry type {} @ index {}", raftLog.getLogClass().getName(), index);
         }
 
-        TermIndex current = lastApplied.get();
-        while (current.getIndex() < index && !lastApplied.compareAndSet(current, termIndex)) {
-            current = lastApplied.get();
-        }
+        // Map-owned position (BUG-3): forward-only, and this entry passed the guard
+        // above, so the advance always takes -- the map's synchronized accessor is the
+        // single writer's authority.
+        partitionMap.advanceAppliedPosition(termIndex.getTerm(), index);
     }
 
     /**
      * The highest log index applied to the state machine so far (0 if none).
+     * Map-owned state (BUG-3): truthful even on a bridge rebuilt over the same map.
      */
     public long getLastAppliedIndex() {
-        return lastApplied.get().getIndex();
+        return partitionMap.getAppliedIndex();
     }
 
     /**
      * The term of the entry at the last applied index (0 if nothing has been applied).
+     * Map-owned state (BUG-3): truthful even on a bridge rebuilt over the same map.
      */
     public long getLastAppliedTerm() {
-        return lastApplied.get().getTerm();
+        return partitionMap.getAppliedTerm();
     }
 
     /**
@@ -229,11 +235,11 @@ public class StateMachineBridge extends EventSubscriber implements AutoCloseable
      * reading is embedded, so the snapshot restores identically on any node.
      */
     public Snapshot getSnapshot() {
-        final TermIndex position = lastApplied.get();
-        // IDEMPOTENCY (BUG-2, 2026-12-10): capture the applied-token set with the data
-        // -- the compact constructor copies it, so later application cannot mutate the
-        // snapshot already handed to the wire path.
-        return new Snapshot(position.getTerm(), position.getIndex(), partitionMap.capture(), appliedWriteTokens);
+        // Map-owned state (BUG-3): one atomic capture of data + applied position +
+        // applied tokens (BUG-2 rides along -- the Snapshot compact constructor copies
+        // the set, so later application cannot disturb the captured one). The boundary
+        // is exactly the coordinate where the payload was captured -- never a guess.
+        return partitionMap.captureState();
     }
 
     /**
@@ -257,19 +263,25 @@ public class StateMachineBridge extends EventSubscriber implements AutoCloseable
      */
     public void adopt(Snapshot snapshot) {
         Objects.requireNonNull(snapshot, "snapshot");
-        final TermIndex position = lastApplied.get();
-        if (snapshot.index() < position.getIndex()) {
+        // Forward-only (S2/S5), checked BEFORE any state change: a snapshot behind what
+        // this state machine already applied is refused with zero state change.
+        if (snapshot.index() < partitionMap.getAppliedIndex()) {
             LOGGER.info("Refusing to adopt a snapshot (term={}, index={}, entries={}) behind the last applied position {} -- the applied position only moves forward",
-                    snapshot.term(), snapshot.index(), snapshot.size(), position);
+                    snapshot.term(), snapshot.index(), snapshot.size(), partitionMap.getAppliedIndex());
             return;
         }
+        // TORN-CAPTURE SAFETY (BUG-3, 2026-12-14): the boundary (the applied position)
+        // is the LAST thing this method changes. A snapshot capture runs on the wire
+        // thread, concurrent with this adopt; it must never observe the new boundary
+        // WITHOUT the new data -- a boundary ahead of the payload's coverage strands the
+        // gap (BUG-3 itself), while a boundary behind it is only a redundant, idempotent
+        // re-apply. So: data, then tokens, then the position.
         partitionMap.restore(snapshot.entries());
         // IDEMPOTENCY (BUG-2, 2026-12-10): adopt the sender's applied-token set -- it is
         // the authoritative record of which writes the snapshot's state already reflects;
         // a retry of one of them arriving after the install must stay a no-op here too.
-        appliedWriteTokens.clear();
-        appliedWriteTokens.addAll(snapshot.appliedWriteTokens());
-        lastApplied.set(new TermIndex((int) snapshot.term(), snapshot.index()));
+        partitionMap.replaceAppliedWriteTokens(snapshot.appliedWriteTokens());
+        partitionMap.setAppliedPosition((int) snapshot.term(), snapshot.index());
         LOGGER.info("Installed snapshot (term={}, index={}, entries={}, appliedTokens={}) on the state machine",
                 snapshot.term(), snapshot.index(), snapshot.size(), snapshot.appliedWriteTokens().size());
     }
@@ -277,9 +289,10 @@ public class StateMachineBridge extends EventSubscriber implements AutoCloseable
     /**
      * A defensive copy of the idempotency tokens applied so far (BUG-2, 2026-12-10).
      * Exposed for tests and for the snapshot-carry assertions in the bug #2 postmortem.
+     * Map-owned state (BUG-3): survives a facade rebuild over the same map.
      */
     public Set<String> appliedWriteTokens() {
-        return new HashSet<>(appliedWriteTokens);
+        return partitionMap.getAppliedWriteTokens();
     }
 
     @Override

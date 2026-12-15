@@ -341,24 +341,46 @@ class RaftNodeBehaviorLeader extends RaftNodeBehavior {
                 if (transfer == null) {
                     try {
                         final Object payload = snapshotSupplier.get();
-                        if (payload == null) {
-                            // The state machine refused to capture (e.g. nothing to capture yet):
-                            // fall back to the slow replay path rather than stall this follower.
-                            // (For a below-start-point follower that replay path is empty, but a
-                            // null capture only ever happens while nothing has been applied, which
-                            // is transient as soon as entries exist.)
-                            LOGGER.warn("{} Follower {} is {} behind committed {} but the snapshot source returned null - falling back to appends",
-                                    self.id, nodeId, committedTermIndex.getIndex() - followerIndex, committedTermIndex);
-                        } else {
+                        if (payload instanceof CoordinatedSnapshot coordinated && coordinated.index() > 0) {
+                            // The boundary MUST be the coordinates the payload was captured at
+                            // (BUG-3, 2026-12-14). The payload is a true image of the state
+                            // machine only through its own (term, index); pinning it to the
+                            // committed point (the previous behavior) advertised entries the
+                            // payload never contained: the follower saved those wire bytes
+                            // under the committed boundary and compacted to it, so every entry
+                            // in between was lost -- the follower could never re-apply them
+                            // (the replay guard blocks indices at or below its applied
+                            // position), and its state machine was missing the writes they
+                            // carried. With the boundary at the capture coordinates instead,
+                            // both follower shapes converge: one behind the capture installs
+                            // it, anchors its applied position to the capture index, and
+                            // re-applies the gap ahead of it (idempotent -- the applied-write
+                            // tokens ride the snapshot); one at or past the capture index
+                            // simply refuses the no-progress install (S2), replies with its
+                            // tail, and the leader resumes appends from there.
+                            final long boundaryIndex = coordinated.index();
+                            final int boundaryTerm = (int) coordinated.term();
                             transfer = new SnapshotTransfer(
                                     serializeSnapshotPayload(payload),
-                                    committedTermIndex.getIndex(),
-                                    committedTermIndex.getTerm());
+                                    boundaryIndex,
+                                    boundaryTerm);
                             snapshotsInFlight.put(nodeId, transfer);
-                            LOGGER.info("{} Follower {} is {} below committed {} (start point {}) - transferring {} bytes of snapshot in {}-byte chunks",
+                            LOGGER.info("{} Follower {} is {} below committed {} (start point {}) - transferring {} bytes of snapshot in {}-byte chunks (boundary ({}, {}))",
                                     self.id, nodeId,
                                     committedTermIndex.getIndex() - followerIndex, committedTermIndex, startPoint,
-                                    transfer.data.length, SNAPSHOT_CHUNK_BYTES);
+                                    transfer.data.length, SNAPSHOT_CHUNK_BYTES, boundaryTerm, boundaryIndex);
+                        } else {
+                            // The state machine refused to capture (null), offered an empty
+                            // capture (index 0 -- nothing applied yet), or handed out a payload
+                            // that carries no capture coordinates at all: the only boundary we
+                            // could advertise in those cases is a guess, and a guessed boundary
+                            // is exactly how entries get stranded (BUG-3). Fall back to the
+                            // slow replay path rather than stall this follower -- a null or
+                            // empty capture only happens while nothing has been applied, which
+                            // is transient as soon as entries exist.
+                            LOGGER.warn("{} Follower {} is {} behind committed {} but the snapshot source offered no usable capture (payload={}) - falling back to appends",
+                                    self.id, nodeId, committedTermIndex.getIndex() - followerIndex, committedTermIndex,
+                                    payload == null ? "null" : payload.getClass().getSimpleName());
                         }
                     } catch (RuntimeException e) {
                         // A capture that THROWS (a flaky state machine, a payload that is not
@@ -703,7 +725,23 @@ class RaftNodeBehaviorLeader extends RaftNodeBehavior {
                 && replicas.stream().allMatch(
                         c -> c.getTermIndex().getIndex() >= self.logs.getCommittedTermIndex().getIndex())) {
             final Object snapshotPayload = self.snapshotSupplier().get();
-            if (snapshotPayload != null) {
+            if (snapshotPayload instanceof CoordinatedSnapshot coordinated
+                    && coordinated.index() > 0
+                    && coordinated.index() >= self.logs.getCommittedTermIndex().getIndex()) {
+                // The boundary is the committed point -- but ONLY because the gate above
+                // proved the payload COVERS it (BUG-3, 2026-12-14). The payload is a true
+                // image of the state machine only through its own capture coordinates;
+                // compacting to a point BEYOND the capture advertised entries the payload
+                // never contained: a fresh node installing those bytes under the committed
+                // boundary then replay-guarded every entry in between (its applied
+                // position re-anchored past them) and the state they carried was gone for
+                // good -- the endurance-extreme WGL on key 69. The gate makes every
+                // dropped entry state the payload reflects (a capture AHEAD of committed
+                // is the redundant direction: entries between the two are dropped from
+                // the log but already folded into the payload -- idempotent re-apply at
+                // worst). A capture BEHIND committed has no safe boundary here (RaftLogs
+                // refuses to compact below committed, and compacting to committed would
+                // strand the gap), so it takes the skip path below.
                 final TermIndex boundary = self.logs.getCommittedTermIndex();
                 // SNAPSHOT STORE (stage 6b): persist the exact wire bytes this boundary
                 // reflects BEFORE compacting the log. A save failure must never drop log
@@ -716,8 +754,18 @@ class RaftNodeBehaviorLeader extends RaftNodeBehavior {
                         self.getId(), boundary);
                 self.logs.compact(boundary, snapshotPayload);
             } else {
-                LOGGER.warn("{} Follower caught up to {} but no snapshot payload available - cannot compact",
-                        self.getId(), self.logs.getCommittedTermIndex());
+                // A null or coordinate-free payload (index 0 -- nothing applied yet), or
+                // a capture BEHIND the committed point (the payload lacks the state of
+                // the entries in between -- compacting to committed would strand them:
+                // BUG-3). Skip the compaction and keep the log INTACT -- the condition
+                // is re-checked on every update, and a usable capture exists as soon as
+                // the applied position has caught up (coordinate-free: as soon as
+                // anything has been applied). Fresh followers meanwhile converge through
+                // the laggard branch, which transfers at the capture's OWN coordinates
+                // and lets the follower replay the gap ahead of it.
+                LOGGER.warn("{} All live followers at committed {} but the snapshot source offered no usable capture (payload={}) - skipping compaction, log intact",
+                        self.getId(), self.logs.getCommittedTermIndex(),
+                        snapshotPayload == null ? "null" : snapshotPayload.getClass().getSimpleName());
             }
         }
     }

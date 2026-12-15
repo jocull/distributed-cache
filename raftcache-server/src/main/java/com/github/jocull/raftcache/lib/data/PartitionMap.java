@@ -4,12 +4,15 @@ import com.github.jocull.raftcache.lib.communication.KeyDataExpireInput;
 import com.github.jocull.raftcache.lib.communication.KeyDataOutput;
 import com.github.jocull.raftcache.lib.communication.KeyDataInput;
 import com.github.jocull.raftcache.lib.event.EventBus;
+import com.github.jocull.raftcache.lib.raft.TermIndex;
 
 import java.time.Clock;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
+import java.util.Set;
 import java.util.concurrent.atomic.AtomicLong;
 
 public class PartitionMap {
@@ -17,6 +20,24 @@ public class PartitionMap {
     private final AtomicLong globalVersion = new AtomicLong(0L);
     private final Map<Partition, KeyMap> partitionMap = new HashMap<>();
     private final Clock clock;
+
+    // APPLIED STATE (BUG-3, 2026-12-14): the applied position (term, index) and the
+    // applied-write token set are STATE of this state machine -- they live HERE, with
+    // the data, not in the ephemeral adapter ({@link StateMachineBridge}): a bridge
+    // dies when its facade is rebuilt (StressCluster.restart) while this map's data
+    // survives the rebuild, and a rebuilt bridge reporting (0, 0) over fully-applied
+    // data poisons every snapshot capture (the leader then installs payload that
+    // already contains entries the follower must re-apply -- or worse, pins it to a
+    // boundary the payload never reflected) and silently drops the token set (BUG-2
+    // retries re-apply). The position starts at (0, 0) = nothing applied and only
+    // ever moves forward; the token set is never pruned, not even on DELETE/FLUSHALL
+    // (pruning would let a late retry of a pre-delete write re-apply).
+    //
+    // Synchronized like {@link #flush()}/{@link #restore()}: the data is read from
+    // other threads ({@link #getData}), so the applied state it accompanies takes the
+    // same protection.
+    private TermIndex appliedPosition = new TermIndex(0, 0L);
+    private final Set<String> appliedWriteTokens = new HashSet<>();
 
     public PartitionMap(EventBus eventBus, int size) {
         this(eventBus, size, Clock.systemUTC());
@@ -165,9 +186,10 @@ public class PartitionMap {
      * key, its data, version counter and absolute expiration. Entries already expired at
      * this map's {@link #getClock()} are no longer part of the state and are not captured.
      *
-     * <p>This is the state half of a {@link Snapshot}; the boundary (term, index) belongs
-     * to the state machine ({@link StateMachineBridge#getSnapshot()}) and the raft log,
-     * not to the data layer.
+     * <p>This is the DATA half of a {@link Snapshot}; the applied position and the
+     * applied-write tokens that complete it live with the data here (see
+     * {@link #captureState()} for the atomic full-state capture a snapshot needs, and
+     * {@link StateMachineBridge#getSnapshot()} for the bridge's public view of it).
      *
      * <p>The returned map is a detached copy: {@link DataVersion}s are immutable, and the
      * map itself is a fresh copy, so later mutations do not disturb a captured state.
@@ -178,6 +200,106 @@ public class PartitionMap {
             state.putAll(keyMap.capture());
         }
         return state;
+    }
+
+    // ==================================================================
+    // APPLIED STATE: position + applied-write tokens (BUG-3 home, BUG-2 record)
+    // ==================================================================
+
+    /**
+     * The index of the last entry applied to the state machine (0 while nothing has
+     * been applied). The position only ever moves forward.
+     */
+    public synchronized long getAppliedIndex() {
+        return appliedPosition.getIndex();
+    }
+
+    /**
+     * The term of the entry at the last applied index (0 while nothing has been
+     * applied).
+     */
+    public synchronized long getAppliedTerm() {
+        return appliedPosition.getTerm();
+    }
+
+    /**
+     * Advances the applied position to ({@code term}, {@code index}) -- forward-only:
+     * an index at or below the current one is refused, which is exactly the replay
+     * guard's acceptance rule (the bridge checks the same condition before applying).
+     *
+     * @return whether the position moved
+     */
+    public synchronized boolean advanceAppliedPosition(int term, long index) {
+        if (index <= appliedPosition.getIndex()) {
+            return false;
+        }
+        appliedPosition = new TermIndex(term, index);
+        return true;
+    }
+
+    /**
+     * Re-anchors the applied position to ({@code term}, {@code index}) after adopting
+     * a snapshot -- forward-only (invariants S2/S5): an index BELOW the current one is
+     * refused, an index at the current one is an idempotent re-install.
+     *
+     * @return whether the position was accepted (true also for a same-index re-install)
+     */
+    public synchronized boolean setAppliedPosition(int term, long index) {
+        if (index < appliedPosition.getIndex()) {
+            return false;
+        }
+        appliedPosition = new TermIndex(term, index);
+        return true;
+    }
+
+    public synchronized boolean hasAppliedWriteToken(String token) {
+        return appliedWriteTokens.contains(token);
+    }
+
+    public synchronized void addAppliedWriteToken(String token) {
+        appliedWriteTokens.add(token);
+    }
+
+    /**
+     * Replaces the applied-token set wholesale -- adopting a snapshot installs the
+     * SENDER's set, the authoritative record of the writes its state already reflects
+     * (BUG-2): a retry of one of them arriving after the install must stay a no-op.
+     *
+     * @throws NullPointerException if {@code tokens} is null
+     */
+    public synchronized void replaceAppliedWriteTokens(Set<String> tokens) {
+        Objects.requireNonNull(tokens, "tokens must not be null");
+        appliedWriteTokens.clear();
+        appliedWriteTokens.addAll(tokens);
+    }
+
+    /**
+     * A detached copy of the applied-write tokens so far (BUG-2).
+     */
+    public synchronized Set<String> getAppliedWriteTokens() {
+        return new HashSet<>(appliedWriteTokens);
+    }
+
+    /**
+     * Captures the state machine's COMPLETE state in one atomic step
+     * (SNAPSHOTS.md stage 1 + BUG-3, 2026-12-14): the data ({@link #capture()}) AND
+     * the applied position AND the applied-write tokens -- one consistent point in
+     * time. The position IS the snapshot's boundary (Raft §5.2.2
+     * {@code lastIncludedTerm}/{@code lastIncludedIndex}): the boundary is the
+     * coordinate where the payload was captured, never a guess, and a consumer
+     * (the leader's install/compaction paths) can trust that the payload reflects
+     * exactly that state.
+     *
+     * <p>The returned snapshot is fully detached: {@link DataVersion}s are immutable,
+     * the position a value copy, the token set a copy -- later application cannot
+     * disturb a captured state.
+     */
+    public synchronized Snapshot captureState() {
+        final Map<String, DataVersion> state = new HashMap<>();
+        for (final KeyMap keyMap : partitionMap.values()) {
+            state.putAll(keyMap.capture());
+        }
+        return new Snapshot(appliedPosition.getTerm(), appliedPosition.getIndex(), state, appliedWriteTokens);
     }
 
     /**
