@@ -14,13 +14,13 @@ is enforced by the client (ops retry to `:ok`).
 
 ## Verdict
 
-**GREEN — all 11 suites validate linearizability** under WGL, with zero `:fail` data ops.
+**GREEN — all 15 suites validate linearizability** under WGL, with zero `:fail` data ops.
 
 ## Summary
 
 | suite | verdict | linearizability | ok read/write | info ops | run (s) | data span (s) | throughput (ops/s) | read p50/p99 (ms) | write p50/p99 (ms) | fault ops |
 |---|---|---|---|---|---|---|---|---|---|---|
-| register | GREEN | valid | 5/5 | 0 | 0.1 | 0.1 | 86.3 | 10.4/14.8 | 10.1/16.9 | 0 |
+| register | GREEN | valid | 5/5 | 0 | 0.2 | 0.2 | 46.7 | 13.3/20.2 | 10.6/81.0 | 0 |
 | register-multi | GREEN | valid | 28/22 | 0 | 4.1 | 0.5 | 105.5 | 73.0/123.2 | 79.0/275.0 | 2 |
 | kill-leader | GREEN | valid | 28/22 | 0 | 17.2 | 0.3 | 156.0 | 43.2/130.0 | 60.9/150.3 | 6 |
 | double-kill | GREEN | valid | 27/23 | 0 | 15.1 | 0.2 | 292.1 | 22.1/108.4 | 18.4/122.6 | 8 |
@@ -31,6 +31,10 @@ is enforced by the client (ops retry to `:ok`).
 | snapshot-install | GREEN | valid | 520/480 | 0 | 16.1 | 2.5 | 398.8 | 22.1/54.7 | 22.6/121.7 | 2 |
 | soak | GREEN | valid | 50/50 | 0 | 85.8 | 10.4 | 9.6 | 21.7/10027.9 | 23.0/10267.5 | 20 |
 | marathon | GREEN | valid | 1007/993 | 0 | 150.6 | 4.9 | 407.3 | 21.1/53.8 | 20.8/64.1 | 32 |
+| endurance-smoke | GREEN | valid | 3983/4001 | 0 | 399.9 | 399.9 | 20.0 | 2.2/11.3 | 2.3/13.1 | 16 |
+| endurance | GREEN | valid | 97843/97421 | 20 | 9899.9 | 9899.9 | 19.7 | 1.7/15.8 | 1.8/17.9 | 400 |
+| endurance-hot | GREEN | valid | 446765/445641 | 20 | 9000.1 | 9000.1 | 99.2 | 1.9/160.9 | 1.9/160.1 | 348 |
+| endurance-extreme | GREEN | valid | 245048/243607 | 139 | 5400.0 | 5400.0 | 90.5 | 1.7/165.2 | 1.8/160.8 | 248 |
 
 `run` is the full wall-clock span of the run (first to last op, including fault
 injection); `data span` is the span over which data ops were issued, which is the
@@ -47,15 +51,15 @@ Baseline: 1 key, concurrency 1, no faults (10 ops).
 
 | op | n | min | mean | p50 | p75 | p90 | p99 | p99.9 | max |
 |---|---|---|---|---|---|---|---|---|---|
-| read | 5 | 9.4 | 11.6 | 10.4 | 13.0 | 14.8 | 14.8 | 14.8 | 14.8 |
-| write | 5 | 6.6 | 11.5 | 10.1 | 14.8 | 16.9 | 16.9 | 16.9 | 16.9 |
+| read | 5 | 8.0 | 14.4 | 13.3 | 17.2 | 20.2 | 20.2 | 20.2 | 20.2 |
+| write | 5 | 9.7 | 27.4 | 10.6 | 25.3 | 81.0 | 81.0 | 81.0 | 81.0 |
 
-**Throughput over time (10 equal windows of 0.01s):**
+**Throughput over time (10 equal windows of 0.02s):**
 
 | window | 1 | 2 | 3 | 4 | 5 | 6 | 7 | 8 | 9 | 10 |
 |---|---|---|---|---|---|---|---|---|---|---|
-| ops | 0 | 1 | 1 | 1 | 1 | 1 | 1 | 1 | 1 | 2 |
-| ops/s | 0 | 86.3 | 86.3 | 86.3 | 86.3 | 86.3 | 86.3 | 86.3 | 86.3 | 172.6 |
+| ops | 0 | 0 | 0 | 1 | 1 | 1 | 1 | 2 | 2 | 2 |
+| ops/s | 0 | 0 | 0 | 46.7 | 46.7 | 46.7 | 46.7 | 93.3 | 93.3 | 93.3 |
 
 Completions — read: 5 ok / 0 info / 0 fail; write: 5 ok / 0 info / 0 fail; nemesis ops: 0.
 
@@ -299,6 +303,86 @@ the window table below is therefore relative to the data span, not the full run.
 
 Completions — read: 1007 ok / 0 info / 0 fail; write: 993 ok / 0 info / 0 fail; nemesis ops: 32.
 
+### endurance-smoke
+
+Fast smoke of the endurance harness: 5 keys at 20 ops/s over 3 chaos rotations (kill/start cycles plus one 2v3 partition/heal), ~6.7 min — verifies the rotation loop, token propagation, and the snapshot path at realistic pace before the long runs.
+
+**Latency (ms, `:ok` ops only):**
+
+| op | n | min | mean | p50 | p75 | p90 | p99 | p99.9 | max |
+|---|---|---|---|---|---|---|---|---|---|
+| read | 3983 | 1.2 | 2.8 | 2.2 | 3.0 | 4.3 | 11.3 | 28.0 | 93.9 |
+| write | 4001 | 1.2 | 3.2 | 2.3 | 3.1 | 4.7 | 13.1 | 88.3 | 123.1 |
+
+**Throughput over time (10 equal windows of 40.0s):**
+
+| window | 1 | 2 | 3 | 4 | 5 | 6 | 7 | 8 | 9 | 10 |
+|---|---|---|---|---|---|---|---|---|---|---|
+| ops | 815 | 791 | 785 | 819 | 818 | 823 | 802 | 783 | 791 | 757 |
+| ops/s | 20.4 | 19.8 | 19.6 | 20.5 | 20.5 | 20.6 | 20.1 | 19.6 | 19.8 | 18.9 |
+
+Completions — read: 3983 ok / 0 info / 0 fail; write: 4001 ok / 0 info / 0 fail; nemesis ops: 16.
+
+### endurance
+
+Long-duration consistency soak: 5 keys at 20 ops/s through 80 chaos rotations with 75 s holds (single and double kills at the thinnest 3-of-5 quorum, 2v3 partitions, churn bursts, single-node isolations), ~2 h 45 m — sustained traffic across repeated leadership changes and snapshot installs.
+
+**Latency (ms, `:ok` ops only):**
+
+| op | n | min | mean | p50 | p75 | p90 | p99 | p99.9 | max |
+|---|---|---|---|---|---|---|---|---|---|
+| read | 97843 | 0.9 | 8.2 | 1.7 | 2.2 | 3.2 | 15.8 | 213.1 | 26968.6 |
+| write | 97421 | 0.9 | 6.4 | 1.8 | 2.4 | 3.4 | 17.9 | 194.5 | 25683.3 |
+
+**Throughput over time (10 equal windows of 990.0s):**
+
+| window | 1 | 2 | 3 | 4 | 5 | 6 | 7 | 8 | 9 | 10 |
+|---|---|---|---|---|---|---|---|---|---|---|
+| ops | 19858 | 19402 | 19815 | 19789 | 19683 | 19710 | 19656 | 17944 | 19821 | 19606 |
+| ops/s | 20.1 | 19.6 | 20.0 | 20.0 | 19.9 | 19.9 | 19.9 | 18.1 | 20.0 | 19.8 |
+
+Completions — read: 97843 ok / 8 info / 0 fail; write: 97421 ok / 12 info / 0 fail; nemesis ops: 400.
+
+### endurance-hot
+
+High-load soak: 50 keys at 120 ops/s under the same 70-rotation chaos profile as `endurance` (~2 h 30 m). Pushes throughput, memory, and network while the unbounded idempotency-token set stays sized under the 320 MB per-node heap ceiling, so an OOM kill cannot masquerade as a consistency RED.
+
+**Latency (ms, `:ok` ops only):**
+
+| op | n | min | mean | p50 | p75 | p90 | p99 | p99.9 | max |
+|---|---|---|---|---|---|---|---|---|---|
+| read | 446765 | 0.8 | 27.1 | 1.9 | 5.9 | 17.8 | 160.9 | 5953.0 | 31689.9 |
+| write | 445641 | 0.8 | 23.7 | 1.9 | 6.1 | 17.9 | 160.1 | 5666.8 | 28538.4 |
+
+**Throughput over time (10 equal windows of 900.0s):**
+
+| window | 1 | 2 | 3 | 4 | 5 | 6 | 7 | 8 | 9 | 10 |
+|---|---|---|---|---|---|---|---|---|---|---|
+| ops | 105137 | 102385 | 97857 | 89450 | 82324 | 63807 | 60008 | 105785 | 106344 | 79329 |
+| ops/s | 116.8 | 113.8 | 108.7 | 99.4 | 91.5 | 70.9 | 66.7 | 117.5 | 118.2 | 88.1 |
+
+Completions — read: 446765 ok / 9 info / 0 fail; write: 445641 ok / 11 info / 0 fail; nemesis ops: 348.
+
+### endurance-extreme
+
+Highest-load soak: a HUNDRED WGL-validated keys at a 180 ops/s target (1.5x `endurance-hot`) under the same 75 s-hold chaos (50 rotations, every restart a forced snapshot install), ~1 h 30 m. The write count stays inside `endurance-hot`'s proven ~540k appliedWriteTokens budget, so the token set and its snapshot-install double-hold stay under the 320 MB per-node heap ceiling.
+
+**Latency (ms, `:ok` ops only):**
+
+| op | n | min | mean | p50 | p75 | p90 | p99 | p99.9 | max |
+|---|---|---|---|---|---|---|---|---|---|
+| read | 245048 | 0.8 | 60.4 | 1.7 | 4.0 | 12.1 | 165.2 | 13363.5 | 38783.5 |
+| write | 243607 | 0.8 | 44.8 | 1.8 | 4.1 | 12.3 | 160.8 | 10069.1 | 31129.6 |
+
+**Throughput over time (10 equal windows of 540.0s):**
+
+| window | 1 | 2 | 3 | 4 | 5 | 6 | 7 | 8 | 9 | 10 |
+|---|---|---|---|---|---|---|---|---|---|---|
+| ops | 77321 | 46228 | 25858 | 27992 | 76001 | 52261 | 40751 | 77416 | 50192 | 14774 |
+| ops/s | 143.2 | 85.6 | 47.9 | 51.8 | 140.7 | 96.8 | 75.5 | 143.4 | 92.9 | 27.4 |
+
+Completions — read: 245048 ok / 84 info / 0 fail; write: 243607 ok / 55 info / 0 fail; nemesis ops: 248.
+
 ## Reproduction & evidence
 
 Each suite's history and result are on disk under `jepsen/jepsen-data/<suite>/latest/`
@@ -309,4 +393,4 @@ CP="$(cat <jepsen-classpath>):jepsen/src/clj"
 java -Xmx1g -cp "$CP" clojure.main -m raftcache.runner <suite>
 ```
 
-where `<suite>` is one of: register | register-multi | kill-leader | double-kill | churn | partition-halves | partition-random | mixed | snapshot-install | soak | marathon | `all`.
+where `<suite>` is one of: register | register-multi | kill-leader | double-kill | churn | partition-halves | partition-random | mixed | snapshot-install | soak | marathon | endurance-smoke | endurance | endurance-hot | endurance-extreme | `all`.

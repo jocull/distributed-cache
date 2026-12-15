@@ -1,10 +1,24 @@
-# KNOWN ISSUE — Residual HOLLOW-NODE STALE READ (defect #6 residual) — OPEN
+# KNOWN ISSUE — Residual HOLLOW-NODE STALE READ (defect #6 residual) — CLOSED
 
-**Status:** OPEN (RED). Defect #6 is **reduced, not closed**: the committed-index vote
-rule (shipped, `6cc3620`) cut the wound population **17 → 3 (82%)** but did not eliminate
-it. The residual 3 wounds are the same defect shape with a sharper mechanism that a
-vote-rule fix structurally cannot reach. Escalated to **G8** (durability/consistency of
-applied state). See `design/G8-APPLIED-STATE-CONSISTENCY-SPEC.md`.
+**Status:** CLOSED (GREEN, 2026-12-15). The G8 campaign (spec
+`design/G8-APPLIED-STATE-CONSISTENCY-SPEC.md`, fix `794dfc4`) closed the residual:
+the closeout `endurance-extreme` re-run (fresh cluster, test version `794dfc4`) is
+**GREEN — `:linearizability {:valid? true}`, `:failures []`, zero `:fail`** — run 4's
+3 wounds (keys 83/84/98) → 0. The fix makes the suppression decision about the
+write's **effect** (recorded per token: key, exact data, stamped version; plus the
+per-key mutation order and the flush marker), suppresses only when the effect is
+still in the data or a later mutation superseded it, otherwise **applies** (the safe
+direction — the wound shape is healed, never suppressed stale); the adopt is one
+atomic critical section that reconciles against (I-APPLY) before the boundary
+advances, so a wound state is never published on an adopting node. Not the §8.6
+watermark; nemesis/gate/checker untouched (`negctl` PASS). Full record: postmortem
+§10 (`design/ENDURANCE-EXTREME-WGL-POSTMORTEM-2026-12-14.md`) and the defect #6
+CLOSED note in `design/JEPSEN.md`. The remainder of this document is the historical
+record of the OPEN state (the issue, the 3 wounds, the repro recipe).
+
+**Historical status (superseded):** was OPEN (RED). The committed-index vote rule
+(shipped, `6cc3620`) cut the wound population **17 → 3 (82%)** but did not eliminate
+it; the residual was escalated to **G8** and closed by the campaign above.
 
 **Do not** "fix" this by re-introducing the removed two-gate
 "LEADER-COMPLETENESS" watermark (postmortem §8.6 — it livelocked a live 5-node test).

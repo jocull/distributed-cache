@@ -424,3 +424,24 @@ all fixed in the product (#4 closeout-GREEN; #5 and #6's closeout is the post-#6
   issue + the repro recipe to re-run `endurance-extreme`) and
   `design/G8-APPLIED-STATE-CONSISTENCY-SPEC.md` (the G8 spec: invariant to enforce,
   root-cause candidates, candidate designs, RED→GREEN test plan, acceptance criteria).**
+   **CLOSED by the G8 campaign (2026-12-15).** The residual token/data divergence of
+   applied state is fixed in the product (spec options C+B+A, one shared decision
+   rule): the suppression in `applyLog` is now **effect-proven, not token-assumed** —
+   `PartitionMap` records each applied token's effect (key, exact data, stamped
+   version), the per-key mutation order, and the flush marker, and suppresses a retried
+   write only when its effect is still in the data or a later mutation superseded it —
+   otherwise it **applies** (the safe, idempotent direction; the run-4 wound shape is
+   healed, never suppressed stale). The adopt is ONE atomic critical section (data +
+   token records + boundary, mutually exclusive with an in-flight apply — the H1
+   apply↔adopt interleave closed at the map) that **reconciles against (I-APPLY)**
+   before the boundary advances: per key, the highest-version carried effect is the
+   settled one and is materialized if missing and un-superseded — no wound state is
+   ever published on an adopting node. Not the §8.6 watermark (the guard only ADDS a
+   wrongly-skipped apply; no persistent refusal), nemesis/gate/checker untouched.
+   RED→GREEN discriminator (`G8AppliedStateConsistencyTest`, 3/3; RED `cc7a7f7` → fix
+   `794dfc4`), BUG-2 pins P1-P6 and the 6 vote-rule pins stay GREEN, full
+   `raftcache-server` module and full reactor `mvn test` BUILD SUCCESS (0 failures),
+   `negctl` PASS (gate intact). **Closeout re-run (ground truth, 2026-12-15T12:01,
+   fresh cluster, test version `794dfc4`): GREEN — `:linearizability {:valid? true}`,
+   `:failures []`, zero `:fail` (read 245048 ok / 0 fail; write 243607 ok / 0 fail;
+   248 nemesis ops; 5400 s). Run 4's 3 wounds (keys 83/84/98) → 0. Postmortem §10.**

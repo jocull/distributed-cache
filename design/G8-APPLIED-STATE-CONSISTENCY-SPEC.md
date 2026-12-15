@@ -1,7 +1,10 @@
 # G8 SPEC — Consistency of Applied State (close the residual HOLLOW-NODE STALE READ)
 
 **Tier:** G8 (durability/consistency of applied state — the ceiling of the in-memory
-contract). **Status:** SPEC (not yet implemented). **Closes:** defect #6 residual
+contract). **Status:** CLOSED (GREEN, 2026-12-15) — implemented as options C + B + A
+(one shared decision rule), fix `794dfc4`, RED→GREEN `cc7a7f7`; closeout
+`endurance-extreme` GREEN (run 4's 3 wounds → 0). Postmortem §10.
+**Closes:** defect #6 residual
 (3 wounds in run 4; see `design/KNOWN-ISSUE-RESIDUAL-HOLLOW-NODE.md`).
 
 **Hard constraints (non-negotiable):**

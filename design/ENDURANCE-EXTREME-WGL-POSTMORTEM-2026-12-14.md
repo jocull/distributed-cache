@@ -741,3 +741,102 @@ token-suppressed-but-data-missing key.
     (A verify-on-adopt, B atomic adopt, C suppression guard, D durability), the
     "reflects-the-effect" predicate (the crux), the RED→GREEN test plan, acceptance
     criteria, and risks.
+
+## 10. G8 — APPLIED-STATE CONSISTENCY: the residual is CLOSED (GREEN, 2026-12-15T12:01 EST)
+
+The G8 campaign (spec `design/G8-APPLIED-STATE-CONSISTENCY-SPEC.md`) closed the residual.
+Closeout re-run `endurance-extreme` (test version `794dfc4`, fresh cluster, the untouched
+nemesis/gate/checker): **GREEN — `:linearizability {:valid? true}`, `:failures []`, zero
+`:fail`** (read 245048 ok / 84 info / 0 fail; write 243607 ok / 55 info / 0 fail; 248
+nemesis ops; 5400 s). **Run 4's 3 wounds → 0 (100% reduction).**
+
+### 10.1 The invariant (spec §2)
+
+> **(I-APPLY)** On every node, at all times: `hasAppliedWriteToken(T) ⇒ the data
+> reflects the effect of the write whose token is T`.
+>
+> Equivalently **(I-SUPPRESS)**: `applyLog` may skip a write W (token T) **iff**
+> `getData(key(W))` already reflects W's effect — otherwise it **must** apply W.
+
+Run 4's wounds were exactly the false direction: token present, data absent, the retry
+suppressed on token presence alone, the pinned read serving the stale value.
+
+### 10.2 The fix (spec §4 options C + B + A — one shared decision rule)
+
+The suppression decision is about the **effect** of the applied write, not the token
+alone. `PartitionMap` now records, with the token set, under the same monitor as the
+data:
+
+- `tokenEffects` — token → (key, exact data, stamped version);
+- `keyMutationVersions` — key → version of the last put/delete/expire;
+- `lastFlushVersion` — the flush marker (a flush is a superseding mutation of every key
+  and consumes no version — the no-op-flush pin holds).
+
+**C — the suppression guard** (`PartitionMap.shouldSuppressWrite`, called from
+`StateMachineBridge.applyLog`): suppress a retried write iff its token is applied AND
+either its recorded effect is still in the data, or a LATER mutation (newer write /
+delete / expire / flush — the order record) superseded it. Otherwise — the effect is
+**missing and un-superseded** (the run-4 wound) or the token has **no effect record**
+(the pre-G8 payload shape, undecidable) — it **applies** the entry: the safe,
+idempotent direction. A false negative degrades to a redundant apply; a false positive
+is impossible by construction (every suppression is proven by the recorded effect or
+the order record). Sound suppression is *proven, not assumed* — which is why BUG-2's
+pins (retry after intervening write/delete/flush stays a no-op) all hold unchanged.
+
+**B — atomic adopt** (`PartitionMap.installSnapshot`): the install — data, token
+records, applied position — is ONE critical section, mutually exclusive with an
+in-flight apply. The H1 apply↔adopt interleaving (spec §3) is closed at the map, not
+assumed away by the adopt's "no in-flight applications" expectation.
+
+**A — verify-on-adopt**: before the boundary advances, the installed state is
+RECONCILED against (I-APPLY): per key, the highest-version carried effect is the
+settled one (versions are the sender's strictly-increasing application order); it is
+materialized iff missing from the sender's data and not superseded by the sender's
+order record. A wound state (token present, data absent) is never published on the
+adopting node.
+
+Supporting changes: `Snapshot` carries the effect/order records (serialVersionUID 3L;
+a 2L payload deserializes to the pre-G8 shape and takes the safe direction; the
+3-arg/4-arg convenience constructors are kept); `setData`/`deleteData`/`expireData`/
+`flush` are synchronized and record their order; `setAppliedPosition` (a position-only
+writer that bypassed the atomic install) is removed — `advanceAppliedPosition` and
+`installSnapshot` are the only position writers.
+
+**Liveness:** the guard only ADDS an apply that was wrongly skipped — no persistent
+refusal, no watermark. It is not the §8.6 shape: a fresh voter is never refused (the
+vote rule is untouched and its 6 pins stay GREEN), a sound suppression stays a no-op
+that the applied position advances past, and a legitimate catch-up is not blocked.
+Nemesis, gate, and checker are untouched; `negctl` re-proves the gate (stale read
+`:valid? false`, valid run `:valid? true`).
+
+### 10.3 RED→GREEN (the discriminator, `G8AppliedStateConsistencyTest`)
+
+- **H1 post-state** (apply↔adopt interleave, constructed deterministically): the retry
+  over the wound state was suppressed stale (read served the pre-write value) —
+  **RED pre-fix → GREEN post-fix**.
+- **H2/H3** (adopt of a payload whose token set is not reflected in its data, boundary
+  past the original entry so the original is compacted out and the retry is the only
+  heal): **RED pre-fix → GREEN post-fix**.
+- **Liveness pin** (sound suppression stays a no-op; the position advances; a
+  subsequent write and a fresh-node catch-up are not blocked): GREEN both sides.
+
+Commits: RED `cc7a7f7`, fix `794dfc4`.
+
+### 10.4 Gates (all GREEN)
+
+- `G8AppliedStateConsistencyTest` 3/3 · `StateMachineBridgeTest` 37/37 (BUG-2 pins P1-P6)
+  · `PartitionMapTest` 18/18 · `WireSerializationTest` 19/19 (the new `Snapshot` shape
+  round-trips) · `RaftNodeBehaviorCommittedVoteRuleTest` 6/6 (defect #5's vote rule).
+- Full `raftcache-server` module: BUILD SUCCESS, 66 test classes, 0 failures.
+- Full reactor `mvn test`: **BUILD SUCCESS**, 0 failures.
+- `negctl`: **PASS** (the gate is intact).
+- Closeout `endurance-extreme` on the G8 image, fresh cluster: **GREEN** (above).
+
+### 10.5 What this is NOT
+
+- **Not the §8.6 watermark** — no persistent refusal, no two-gate observed-committed
+  mechanism; the guard is a per-entry decision with the safe direction as the default.
+- **Not a nemesis/gate/checker change** — all untouched; `negctl` re-proves the bar.
+- **Not Option D (durability)** — the in-memory contract now holds (I-APPLY) on every
+  path that mutates applied state (apply, adopt, replay). D remains the documented
+  ceiling for a future campaign, not something this defect required.
