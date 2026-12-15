@@ -22,19 +22,28 @@ class RaftNodeBehaviorCandidate extends RaftNodeBehavior {
         // After the election timeout the follower becomes a candidate and starts a new election term...
         // ...and sends out Request Vote messages to other nodes.
         //
-        // Per Raft §5.4.1 the candidate reports the term and index of its LAST log entry.
-        // §5.4.2 (up-to-date rule) says a voter grants its vote iff the candidate's last entry
-        // is at least as up-to-date as the voter's own (higher term, or equal term and higher
-        // or equal index). Report the last entry — NOT the committed index: the committed
-        // index is always at or below the last entry, so the committed-based report would be
-        // strictly more conservative and could refuse votes §5.4.1 permits to a candidate whose
-        // trailing uncommitted entries are all of an OLD term (a liveness deviation in the
-        // split-brain case; never a safety deviation, since committed entries only exist when
-        // a quorum held them, which bounds how far behind it can be).
+        // Per Raft §5.4.1 the candidate reports the term and index of its LAST log entry;
+        // §5.4.2 (up-to-date rule) then lets a voter decide against its OWN log tail.
+        //
+        // COMMITTED-INDEX VOTE RULE (ENDURANCE-EXTREME-WGL-POSTMORTEM-2026-12-14, defect #6):
+        // the request ADDITIONALLY carries our own committed point. The tail rule alone
+        // cannot see through a "hollow" candidate — a HIGH log tail (a snapshot boundary)
+        // with a committed point far below the cluster's: a fresh/restarted peer (empty log)
+        // rubber-stamps its vote to ANY non-empty candidate, so a hollow node assembles a
+        // quorum and leads from pre-commit state. A voter that holds committed data now
+        // refuses a candidate whose committed index is below its own (a strictly stricter
+        // grant rule: safe by construction, at most a liveness cost). The tail rule stays
+        // as the baseline clause (and is the whole rule for a legacy frame that reports no
+        // committed point).
         final TermIndex lastLogTermIndex = self.logs.getCurrentTermIndex();
-        final VoteRequest voteRequest = new VoteRequest(term, self.getId(), new com.github.jocull.raftcache.lib.raft.messages.TermIndex(
-                lastLogTermIndex.getTerm(),
-                lastLogTermIndex.getIndex()));
+        final TermIndex committedTermIndex = self.logs.getCommittedTermIndex();
+        final VoteRequest voteRequest = new VoteRequest(term, self.getId(),
+                new com.github.jocull.raftcache.lib.raft.messages.TermIndex(
+                        lastLogTermIndex.getTerm(),
+                        lastLogTermIndex.getIndex()),
+                new com.github.jocull.raftcache.lib.raft.messages.TermIndex(
+                        committedTermIndex.getTerm(),
+                        committedTermIndex.getIndex()));
 
         LOGGER.info("{} Candidate starting a new election at term {}", self.getId(), term);
         votes.add(self.getId()); // ...votes for itself...
@@ -167,6 +176,14 @@ class RaftNodeBehaviorCandidate extends RaftNodeBehavior {
         }
         LOGGER.info("{} Received vote response from {} for term {} - new vote count {}", self.getId(), sender.getRemoteNodeId(), voteResponse.getTerm(), newVoteSize);
         if (newVoteSize >= self.clusterTopology.getMajorityCount()) {
+            // The hollow-node case (ENDURANCE-EXTREME-WGL-POSTMORTEM-2026-12-14, defect #6)
+            // is prevented at the VOTE GATE, not here: a voter that holds committed data
+            // refuses a candidate whose committed point is behind its own (the
+            // committed-index clause in the follower's onVoteRequest), so a hollow node
+            // cannot assemble a quorum out of fresh peers' rubber-stamp votes whenever any
+            // data-holder can see its request. A post-majority step-down (the former
+            // BUG-4 gate) livelocked the cluster (observe-based refusal after winning) and
+            // has been removed.
             self.convertToLeader();
             LOGGER.info("{} Became leader of term {} with {}/{} votes", self.getId(), voteResponse.getTerm(), newVoteSize, self.clusterTopology.getClusterCount());
         }

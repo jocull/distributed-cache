@@ -117,7 +117,10 @@ public final class WireCodec {
         roundTrip(new StateResponse(new Request(), "warm", new NodeAddress("loopback:1"),
                 NodeStates.LEADER, 1, new TermIndex(1, 1L), new TermIndex(1, 1L),
                 List.of(new NodeAddress("loopback:1"))));
-        roundTrip(new VoteRequest(1, "warm", new TermIndex(0, 0L)));
+        // COMMITTED-INDEX VOTE RULE (defect #6): both presence paths — a reported committed
+        // point and a legacy frame (null -> absent on the wire, back to null, not (0,0)).
+        roundTrip(new VoteRequest(1, "warm", new TermIndex(0, 0L), new TermIndex(0, 0L)));
+        roundTrip(new VoteRequest(1, "warm", new TermIndex(0, 0L), null));
         roundTrip(new VoteResponse(1, new TermIndex(1, 1L), true));
         roundTrip(new PreVoteRequest(2, "warm", new TermIndex(0, 0L)));
         roundTrip(new PreVoteResponse(2, true));
@@ -497,11 +500,18 @@ public final class WireCodec {
     }
 
     private static com.github.jocull.raftcache.lib.raft.messages.proto.VoteRequest toProto(VoteRequest vote) {
-        return com.github.jocull.raftcache.lib.raft.messages.proto.VoteRequest.newBuilder()
-                .setTerm(vote.getTerm())
-                .setCandidateId(vote.getCandidateId())
-                .setLastLogTermIndex(toProto(vote.getLastLogTermIndex()))
-                .build();
+        com.github.jocull.raftcache.lib.raft.messages.proto.VoteRequest.Builder builder =
+                com.github.jocull.raftcache.lib.raft.messages.proto.VoteRequest.newBuilder()
+                        .setTerm(vote.getTerm())
+                        .setCandidateId(vote.getCandidateId())
+                        .setLastLogTermIndex(toProto(vote.getLastLogTermIndex()));
+        // COMMITTED-INDEX VOTE RULE (defect #6): the committed point is presence-optional —
+        // a legacy frame (null) is left ABSENT so a receiver can tell "not reported" from
+        // "reported at (0,0)" (the tail-only compatibility clause, keyed on absence).
+        if (vote.getCommittedTermIndex() != null) {
+            builder.setCommittedTermIndex(toProto(vote.getCommittedTermIndex()));
+        }
+        return builder.build();
     }
 
     private static com.github.jocull.raftcache.lib.raft.messages.proto.VoteResponse toProto(VoteResponse response) {
@@ -844,7 +854,12 @@ public final class WireCodec {
     }
 
     private static VoteRequest fromProto(com.github.jocull.raftcache.lib.raft.messages.proto.VoteRequest vote) {
-        return new VoteRequest(vote.getTerm(), vote.getCandidateId(), fromProto(vote.getLastLogTermIndex()));
+        // Absence (an old sender's frame) decodes to null, never to a phantom (0,0) —
+        // the voter's compatibility clause is keyed on exactly that distinction.
+        final TermIndex committed = vote.hasCommittedTermIndex()
+                ? fromProto(vote.getCommittedTermIndex())
+                : null;
+        return new VoteRequest(vote.getTerm(), vote.getCandidateId(), fromProto(vote.getLastLogTermIndex()), committed);
     }
 
     private static VoteResponse fromProto(com.github.jocull.raftcache.lib.raft.messages.proto.VoteResponse response) {

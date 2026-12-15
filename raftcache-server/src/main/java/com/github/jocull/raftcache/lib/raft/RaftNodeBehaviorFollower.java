@@ -258,7 +258,25 @@ class RaftNodeBehaviorFollower extends RaftNodeBehavior {
         final TermIndex committedIndex = self.logs.getCommittedTermIndex();
         final TermIndex incomingTermIndex = new TermIndex(
                 voteRequest.getLastLogTermIndex().getTerm(), voteRequest.getLastLogTermIndex().getIndex());
-        final boolean grantVote = incomingTermIndex.compareTo(currentIndex) >= 0;
+        final boolean grantTail = incomingTermIndex.compareTo(currentIndex) >= 0;
+        // COMMITTED-INDEX VOTE RULE (ENDURANCE-EXTREME-WGL-POSTMORTEM-2026-12-14, defect #6):
+        // on top of the tail clause, a voter that HOLDS committed data refuses a candidate
+        // whose committed point is BEHIND its own — even one whose LOG TAIL is ahead (the
+        // "hollow" node: a high snapshot-boundary tail with a committed point far below the
+        // cluster's; the second endurance-extreme served a stale read from exactly such a
+        // leader that a fresh/restarted peer's rubber-stamp vote had elected). Committed
+        // entries are immutable, so the committed INDEX alone orders committed data: a
+        // higher index is strictly more committed data, and the term axis adds nothing
+        // (a fresh node at (0,0) must not read a voter at (1,0) as ahead of it). Only a
+        // strictly lower committed index means missing committed data. A legacy frame
+        // (committed point absent — an older sender) falls back to the tail-only rule:
+        // the baseline clause is the compatibility clause, not an over-refusal.
+        // A hostile committed point (a negative index) fails the comparison and is
+        // refused fail-closed; no domain TermIndex is built from it, so it cannot throw.
+        final com.github.jocull.raftcache.lib.raft.messages.TermIndex incomingCommitted = voteRequest.getCommittedTermIndex();
+        final boolean grantCommitted = incomingCommitted == null
+                || incomingCommitted.getIndex() >= committedIndex.getIndex();
+        final boolean grantVote = grantTail && grantCommitted;
         // Grant at most one vote per term, but record votedForNodeId ONLY on a grant (Raft §5.4.1).
         // A denial must not burn the node's single vote: leaving votedForNodeId null lets a more
         // up-to-date candidate that arrives later in the same term still be granted. The old "vote
@@ -269,8 +287,10 @@ class RaftNodeBehaviorFollower extends RaftNodeBehavior {
         if (grantVote) {
             votedForNodeId = sender.getRemoteNodeId();
         }
-        LOGGER.info("{} vote term {} for {}: grant={} (candidate {} vs own log {})", self.getId(), term,
-                sender.getRemoteNodeId(), grantVote, voteRequest.getLastLogTermIndex(), currentIndex);
+        LOGGER.info("{} vote term {} for {}: grant={} (candidate log {} vs own log {}; candidate committed {} vs own committed {})",
+                self.getId(), term, sender.getRemoteNodeId(), grantVote,
+                voteRequest.getLastLogTermIndex(), currentIndex,
+                voteRequest.getCommittedTermIndex(), committedIndex);
         // Voting resets the election timeout to let the voting process settle
         scheduleNextElectionTimeout();
 

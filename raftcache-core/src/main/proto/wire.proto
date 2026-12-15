@@ -250,6 +250,12 @@ message VoteRequest {
   int32     term = 1;
   string    candidate_id = 2;
   TermIndex last_log_term_index = 3;
+  // Committed-index vote rule (ENDURANCE-EXTREME postmortem, defect #6, 2026-12-14):
+  // the candidate's OWN committed point. A voter holding committed data refuses a
+  // candidate whose committed index is below its own — even a "hollow" candidate
+  // whose log TAIL (a snapshot boundary) is ahead. OPTIONAL: an old sender omits it
+  // (absence = "legacy frame"; the voter then applies the tail-only §5.4.2 rule).
+  TermIndex committed_term_index = 4;
 }
 
 // Vote response.
