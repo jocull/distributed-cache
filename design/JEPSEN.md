@@ -403,6 +403,20 @@ all fixed in the product (#4 closeout-GREEN; #5 and #6's closeout is the post-#6
   discriminator, at-par grant, legacy clause, fresh-voter liveness, tail clause ANDed,
   candidate-side reporting); full `raftcache-server` build **618/618**; full reactor
   `mvn test` **679/679**; `negctl` PASS.
-  `design/ENDURANCE-EXTREME-WGL-POSTMORTEM-2026-12-14.md`. The post-fix
-  `endurance-extreme` re-run (fresh cluster) is the closeout gate for #5 **and** #6 —
-  verdict and stats in `jepsen/REPORT.md`.**
+  `design/ENDURANCE-EXTREME-WGL-POSTMORTEM-2026-12-14.md`.
+  **Closeout re-run (ground truth, 2026-12-15T00:16): RED — but 17 → 3 failing keys
+  (82% reduction), the vote rule measurably effective yet not closing the defect.**
+  All 3 are the same shape (a committed write at a *lower* log index, token-tagged,
+  followed by a *higher*-index stale read returning a pre-write value — keys 83/84/98),
+  and forensics disprove the "frozen apply" reading: `appliedTokens` tracked healthily
+  behind the log tail (index 409445 → appliedTokens 204266, ~2:1) through the wound
+  window, so apply was not stalled. The sharper mechanism is a **cross-node
+  token/data divergence of applied state** — the serving node held the write's
+  idempotency *token* (so `applyLog` took the idempotent-no-op branch and skipped the
+  mutation) but not the write's *data*, so the read entry pinned the stale value —
+  inside a leader-rotation storm (terms 287→354, 1–2 s flips, constant
+  `NOT_LEADER` step-downs). The vote rule bounds a winner's committed point only by the
+  voters who actually voted, so a low-committed node can still take a term mid-churn and
+  serve such a key. **Escalated to G8** (durability/consistency of applied state — make
+  the adopted applied-token set and adopted data atomically consistent on the
+  install/adopt path); NOT the §8.6 watermark shape. Postmortem §9.**

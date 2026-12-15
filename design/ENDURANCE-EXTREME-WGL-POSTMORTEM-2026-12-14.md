@@ -427,9 +427,12 @@ tests; do **not** weaken the nemesis, the gate, or the checker.
 
 ## 7. Follow-up
 
-- **Closeout gate:** the `endurance-extreme` re-run **#2** GREEN (zero WGL, `:fail` 0)
-  on a fresh cluster with the post-#5 **and** #6 image — see §5 and §8. Then
+- **Closeout gate:** the `endurance-extreme` re-run GREEN (zero WGL, `:fail` 0) on a
+  fresh cluster with the post-#5 **and** #6 image — see §5 and §8. Then
   `python3 jepsen/report_gen.py` to regenerate `jepsen/REPORT.md` with the GREEN row.
+  **Outcome (2026-12-15T00:16 run, the ground-truth re-run): RED — but 17 → 3 failing
+  keys (82% reduction), the vote rule measurably effective yet not closing the defect.**
+  Full record + residual-mechanism analysis + G8 escalation: **§9**.
 - **Docs:** keep the achieved-throughput note honest — `endurance-extreme` targeted
   180 ops/s and **measured 131.94 ops/s on this host** in the RED run (host
   load-dependent; not a product regression axis).
@@ -631,3 +634,101 @@ vote-gate rule in §8.3, which encodes the same safety property — *a voter tha
 committed data refuses a candidate that is behind it* — at the decision point where the
 cluster actually chooses a leader, with **no persistent state and no post-hoc refusal**.
 Do not re-attempt the watermark shape without a mechanism for the observation to expire.
+
+---
+
+## 9. Closeout re-run (ground truth, 2026-12-15T00:16) — RED, 17 → 3, same shape, sharper mechanism → G8
+
+The post-#5-AND-#6 image (vote rule shipped, two-gate mechanism removed) was re-run on a
+fresh cluster. It is the **ground-truth adjudication** of the §8 fix.
+
+**Run:** `jepsen/jepsen-data/endurance-extreme/2026-12-15T00:16:15.659737943-05:00/`
+- `:linearizability {:valid? false ... :failures [83 84 98]}` — **3** non-linearizable
+  keys (every one a *stale read* — a read returning a value older than a prior committed
+  write). `:perf {:valid? true}`.
+- Liveness: **zero `:fail`** on both axes. 629,355 data completions — read 315,048 `:ok` /
+  0 `:fail`, write 314,307 `:ok` / 0 `:fail`. Available throughout; the wounds are pure
+  consistency, all on the read path. Duration 5,404.8 s (full 5,400 s window).
+- **Quantification vs RED #2 (17 keys): 17 → 3 = an 82% reduction in failing keys.**
+  The committed-index vote rule is *measurably effective* — it removed 14 of the 17
+  wounds — but it did **not** close the defect. Per the objective, RED → quantify +
+  escalate. This section is that record.
+
+### 9.1 The three wounds (one shape, not three bugs)
+
+All three are the identical shape: a **committed write at a LOWER log index** (with an
+idempotency token), followed by a **stale read at a HIGHER index** that returns a value
+*older than* that committed write. The write was committed before the read was served, yet
+the serving node did not reflect it.
+
+| key | committed write (idx, token) | stale read (idx) | checker |
+|-----|------------------------------|------------------|---------|
+| 83  | 742 @ 818666 `bd98d607…`     | 166 @ 818839     | `742≠166` |
+| 84  | 538 @ 818668 `7fef565e…`     | 316 @ 818848     | `538≠316` |
+| 98  | 335 @ 818672 `e94a4e89…`     | 181 @ 818872     | `335≠181` |
+
+The reads are at indices *above* the writes (818839 > 818666, etc.), so the writes were
+committed and should have been applied before the reads were served. The serving node
+returned pre-write values for all three — a state machine that was **missing committed
+write data** at read time.
+
+### 9.2 What it is NOT (refuting the "frozen apply" hypothesis)
+
+The §8 framing (and the RED #2 read of it) implied a *behind/frozen* state machine — a
+hollow node whose apply had stalled far below its log tail. **Run 4 disproves that.**
+Snapshot-install lines in the wound window show `appliedTokens` tracking healthily right
+behind the log index — a consistent ~2:1 ratio:
+
+```
+06:01:18 node-5  Installed snapshot (term=297, index=409358, appliedTokens=204221)
+06:01:19 node-5  Installed snapshot (term=297, index=409445, appliedTokens=204266)
+06:01:32 node-5  Installed snapshot (term=300, index=411533, appliedTokens=205296)
+06:01:33 node-5  Installed snapshot (term=300, index=411830, appliedTokens=205424)
+```
+
+Apply was *not* stalled; the map was applying. So the residual is **not** an
+apply-liveness freeze. It is a **token/data consistency divergence**: the serving node
+held the write's **idempotency token** in its applied-token set (so
+`StateMachineBridge.applyLog` took the "idempotent no-op" branch and *skipped the
+mutation*, lines 147–155) but did **not** hold the write's **data** — so
+`getData(key)` returned the stale value, and the read entry (which pins
+`getData(key)` at apply time, line 197) served it. Token present, data absent: the
+apply path's own single-node invariant (BUG-3, data-first token-second, lines 157–169)
+guarantees `token ⟹ data` *on a node that applied the write itself*, but not on a node
+that *adopted* the token set without the matching data under churn.
+
+### 9.3 The context it fires in (the leader-rotation storm)
+
+The wound window (06:01:10–06:03:29 UTC) is an extreme **leader-rotation storm**:
+leadership flips every 1–2 s across all five nodes (node-1 term 293→354, node-2
+287→350, node-3 299→320, node-4/node-5 interleaved), with a continuous stream of
+`Stepped down from leader before entry was committed — replying NOT_LEADER (retryable)`.
+A read is served by *whichever node is leader at that instant*, pinning the value from
+**its own** state machine. The committed-index vote rule bounds a *winner's* committed
+point only by the voters who actually cast — a low-committed candidate can still take a
+term when the high-committed nodes are mid-election/mid-churn, then serve reads from a
+state machine that diverges from the cluster's committed log. The rule cut the
+population of such leaders (17 → 3) but cannot prevent the residual one from serving a
+token-suppressed-but-data-missing key.
+
+### 9.4 Disposition — escalate to G8 (durability/consistency of applied state)
+
+- **Defect #6 (HOLLOW-NODE STALE READ) is REDUCED, not CLOSED.** The committed-index
+  vote rule is the correct, sound, non-weakening election-gate fix for the *behind-node
+  leader* population; it is committed and effective (82% fewer wounds). Do not revert it.
+- **The residual 3 wounds are the same defect-#6 shape** (stale read; lower-index
+  committed write skipped) with a **sharper mechanism**: cross-node token/data
+  divergence of *applied state* under extreme leader-rotation churn — a node adopts an
+  applied-write-token set without the matching data, then suppresses a committed write
+  it never actually materialized. This is **G8 territory** (durability/consistency of
+  the applied state / snapshot token-data atomicity across the churn surface), not a
+  quick safe patch, and not the §8.6 watermark shape (do not re-attempt that).
+- **G8 target (for the next campaign):** make the adopted applied-token set and the
+  adopted data *atomically consistent* on the install/adopt path (the adopter must never
+  hold a token whose data it does not have), or refuse/skip-suppression when the token is
+  present but the entry's data is not — whichever keeps apply exactly-once without the
+  §8.6 liveness bomb. Same closeout discipline: RED→GREEN regression test, `negctl`,
+  full reactor, re-run GREEN, postmortem, commit + push.
+- **Report:** on GREEN, `python3 jepsen/report_gen.py` regenerates `jepsen/REPORT.md`.
+  The run-4 row is RED and must not be recorded as a closeout; record it as the
+  vote-rule quantification (17 → 3).
