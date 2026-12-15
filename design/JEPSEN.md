@@ -420,3 +420,7 @@ all fixed in the product (#4 closeout-GREEN; #5 and #6's closeout is the post-#6
   serve such a key. **Escalated to G8** (durability/consistency of applied state — make
   the adopted applied-token set and adopted data atomically consistent on the
   install/adopt path); NOT the §8.6 watermark shape. Postmortem §9.**
+  **Documentation of record:** `design/KNOWN-ISSUE-RESIDUAL-HOLLOW-NODE.md` (the exact
+  issue + the repro recipe to re-run `endurance-extreme`) and
+  `design/G8-APPLIED-STATE-CONSISTENCY-SPEC.md` (the G8 spec: invariant to enforce,
+  root-cause candidates, candidate designs, RED→GREEN test plan, acceptance criteria).**

@@ -732,3 +732,12 @@ token-suppressed-but-data-missing key.
 - **Report:** on GREEN, `python3 jepsen/report_gen.py` regenerates `jepsen/REPORT.md`.
   The run-4 row is RED and must not be recorded as a closeout; record it as the
   vote-rule quantification (17 → 3).
+- **Documentation of record (this residual, committed):**
+  - `design/KNOWN-ISSUE-RESIDUAL-HOLLOW-NODE.md` — the exact issue (the violated
+    invariant, the 3 wound pairs, proven-vs-hypothesized, and the full **repro recipe**
+    to run `endurance-extreme` again and read the result).
+  - `design/G8-APPLIED-STATE-CONSISTENCY-SPEC.md` — the **G8 spec**: the invariant to
+    enforce (I-APPLY/I-SUPPRESS), root-cause candidates (H1/H2/H3), candidate designs
+    (A verify-on-adopt, B atomic adopt, C suppression guard, D durability), the
+    "reflects-the-effect" predicate (the crux), the RED→GREEN test plan, acceptance
+    criteria, and risks.
