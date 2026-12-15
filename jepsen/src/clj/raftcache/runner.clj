@@ -8,7 +8,7 @@
   Suite names: register | register-multi | kill-leader | double-kill |
                churn | partition-halves | partition-random | mixed |
                snapshot-install | soak | marathon | endurance | endurance-smoke |
-               endurance-hot | endurance-extreme | all
+               endurance-hot | endurance-extreme | endurance-storm | storm-smoke | all
 
    negctl  the negative control: proves the consistency gate is not a
            no-op by feeding a stale-read counterexample (must be
@@ -65,7 +65,8 @@
                  (do (println "Usage: raftcache.runner <suite-name> [negctl] [recheck <suite> <time>]")
                      (println "Available: register | register-multi | kill-leader | double-kill |"
                               "churn | partition-halves | partition-random | mixed | snapshot-install | soak | marathon |"
-                               "endurance | endurance-smoke | endurance-hot | endurance-extreme | all | negctl | recheck")
+                               "endurance | endurance-smoke | endurance-hot | endurance-extreme | endurance-storm |"
+                               " storm-smoke | all | negctl | recheck")
                      (flush)
                      (System/exit 2)))
         name (if (= name "all") :all (keyword name))]

@@ -42,6 +42,17 @@
                            / churn) under a ~6.5 min time-limit. Proves clean
                            termination, snapshot install, and the checker
                            before committing to the full run.
+     endurance-storm    – the top of the stress ladder (the planned
+                           higher-stress campaign): 200 keys at a 240 ops/s
+                           target, 45 rotations of [kill -> 60 s hold -> start]
+                           under the NEW nemesis-storm :compound-kill phase
+                           (a partitioned node killed while its partition
+                           partner holds a divergent minority tail), 75 min
+                           wall. Run standalone.
+     storm-smoke        – the EXACT endurance-storm code path, short: 3
+                           nemesis rotations under a 400 s time-limit
+                           (~7 min wall); proves the compound phase, clean
+                           termination, and the checker before the full run.
 
   Bar (checker):
     WGL linearizability over the Register model. Both writes AND the return
@@ -548,10 +559,63 @@
          (take cycles phase-rot)
          (take cycles pair-rot)))))
 
-(defn- endurance-test [name budget-sec cycles hold-sec rate-ops-per-s keys]
+(defn- nemesis-storm [cycles hold-sec]
+  "The higher-stress gauntlet: the same self-pacing structure as
+   `nemesis-endurance` (kill a rotating victim -> hold `hold-sec` -> start),
+   but the light-phase rotation gains a FIFTH phase, `:compound-kill` -- a
+   shape no earlier suite has exercised:
+
+     partition [a b]  ->  hold 3 s  ->  KILL b (a PARTITIONED node)
+     ->  hold 10 s  ->  start b  ->  heal  ->  settle
+
+   While b is down, a -- still isolated on the 2-node minority side -- keeps
+   running and may accumulate an UNCOMMITTED divergent log tail (the minority
+   cannot commit, but it can append). b loses its volatile log entirely and
+   on rejoin MUST adopt a snapshot from the majority -- while a's divergent
+   tail is still live and about to be discarded by log matching. So the two
+   convergence paths the campaign has fixed so far (snapshot adopt with
+   idempotency effects, and divergent-tail replication) are exercised on the
+   SAME pair of nodes in the SAME window.
+
+   Liveness is preserved by construction: the 3-node majority side stays up
+   and quorate for the entire phase (b is on the MINORITY side), so the
+   proven-safe ceiling -- never below three live, committing nodes -- holds.
+   The phase also never exceeds one concurrent kill (the campaign ceiling),
+   and ends fully healed like every other phase."
+  (let [pair-rot  (partition 2 (cycle nodes))
+        phase-rot (cycle [:double-kill :partition-2v3 :compound-kill :churn :isolate])]
+    (apply concat
+     (map (fn [phase [a b]]
+            (concat
+             ;; Rotate a distinct victim each cycle: kill, hold it down long
+             ;; enough to force compaction, then bring it back.
+             [{:type :invoke :f :kill  :value a} (gen/sleep hold-sec)
+              {:type :invoke :f :start :value a} (gen/sleep 3)]
+             (case phase
+               :double-kill [{:type :invoke :f :kill  :value b} (gen/sleep 20)
+                             {:type :invoke :f :start :value b} (gen/sleep 5)]
+               :partition-2v3 [{:type :invoke :f :partition :value [a b]} (gen/sleep 12)
+                               {:type :invoke :f :heal-partition} (gen/sleep 5)]
+               :compound-kill [{:type :invoke :f :partition :value [a b]} (gen/sleep 3)
+                               {:type :invoke :f :kill  :value b} (gen/sleep 10)
+                               {:type :invoke :f :start :value b} (gen/sleep 3)
+                               {:type :invoke :f :heal-partition} (gen/sleep 5)]
+               :churn (vec (apply concat
+                          (repeatedly 3 (fn []
+                                          (let [n (nth nodes (rand/long 5))]
+                                            [{:type :invoke :f :kill  :value n} (gen/sleep 1)
+                                             {:type :invoke :f :start :value n} (gen/sleep 2)])))))
+               :isolate [{:type :invoke :f :partition :value [a]} (gen/sleep 10)
+                         {:type :invoke :f :heal-partition} (gen/sleep 5)])))
+          (take cycles phase-rot)
+          (take cycles pair-rot)))))
+
+(defn- endurance-test [name budget-sec cycles hold-sec rate-ops-per-s keys & [nemesis-fn]]
   "Assemble a time-driven endurance suite: an infinite staggered client
    over `keys` (duration set by `gen/time-limit budget-sec`) combined with
-   the finite, self-pacing `nemesis-endurance`. See the section note above
+   the finite, self-pacing nemesis (`nemesis-endurance` by default, or
+   `nemesis-fn` -- a `[cycles hold-sec]` function -- for the storm variant).
+   See the section note above
    for the termination contract."
   (base-test name 10
              (gen/time-limit budget-sec
@@ -560,7 +624,7 @@
                                             (independent/concurrent-generator 2
                                                                             (cycle keys)
                                                                             fgen-endurance))
-                               (gen/nemesis (nemesis-endurance cycles hold-sec))))
+                               (gen/nemesis ((or nemesis-fn nemesis-endurance) cycles hold-sec))))
              nemy/base))
 
 (def endurance
@@ -647,13 +711,54 @@
    until the deadline and the run drains. Run standalone."
   (endurance-test "endurance-extreme" 5400 50 75 180 (vec (range 1 101))))
 
+(def endurance-storm
+  "The top of the stress ladder (the planned higher-stress campaign per the
+   2026-12-14 ENDURANCE-EXTREME postmortem section 7 and the G8 spec's
+   out-of-scope note: 'raising the register surface / rate beyond
+   endurance-extreme comes after G8 is GREEN'): broader surface than
+   endurance-extreme (TWO HUNDRED keys, 2x), a higher rate target (240 ops/s,
+   1.33x), and the NEW `nemesis-storm` chaos with its :compound-kill phase
+   (a partitioned node killed while its partition partner holds a divergent
+   minority tail) -- a shape no earlier suite has exercised. 45 rotations of
+   [kill a victim -> hold 60 s -> start] under a 75 min time-limit.
+
+   Sizing against the proven ceilings:
+   - Write budget: even at a full 240 ops/s for the whole 75 min the run
+     would sustain 240 x 4500 / 2 ~= 540k writes -- exactly
+     endurance-hot's PROVEN token budget (peak heap ~256 MB, ~20% under the
+     320 MB per-node -Xmx ceiling). At the host's MEASURED ceiling under
+     chaos (~130-180 ops/s) the expected count (~300-400k) stays well inside
+     it, so an OOM kill cannot masquerade as a consistency RED.
+   - Every 60 s hold commits 3k+ entries at the measured rate -- 6x the
+     leader's 512-entry compaction trigger -- so all 45 restarts are forced
+     snapshot installs; the token-through-snapshot path is exercised 45
+     times in one run.
+   - Liveness: nemesis-storm never drops below three live, committing nodes
+     and never exceeds one concurrent kill -- the campaign's proven-safe
+     nemesis ceiling.
+
+   Termination: the nemesis self-paces to roughly 45 x 88 s ~= 66 min,
+   under the 4500 s (75 min) time-limit -- ~9 min of margin; the client then
+   writes until the deadline and the run drains. Run standalone."
+  (endurance-test "endurance-storm" 4500 45 60 240 (vec (range 1 201)) nemesis-storm))
+
+(def storm-smoke
+  "The EXACT endurance-storm code path, short: 3 nemesis rotations (60 s
+   holds + double-kill / 2v3 partition / the NEW :compound-kill phase) under
+   a 400 s time-limit (~7 min wall). Nemesis self-paces to ~4.5 min, leaving
+   ~2.5 min of margin. Used to prove clean termination, the compound phase,
+   and the checker before committing to the full 75 min run. Run standalone."
+  (endurance-test "storm-smoke" 400 3 60 240 (vec (range 1 201)) nemesis-storm))
+
 (def long-suites
   "Time-driven endurance suites. Run standalone (each is minutes to hours);
-   deliberately EXCLUDED from the `all` battery (adding ~6 h 52 m per pass)."
+   deliberately EXCLUDED from the `all` battery (adding ~7 h 34 m per pass)."
   {:endurance         endurance
    :endurance-smoke   endurance-smoke
    :endurance-hot     endurance-hot
-   :endurance-extreme endurance-extreme})
+   :endurance-extreme endurance-extreme
+   :endurance-storm   endurance-storm
+   :storm-smoke       storm-smoke})
 
 (def all
   {:register           register
