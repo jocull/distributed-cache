@@ -750,6 +750,66 @@
    and the checker before committing to the full 75 min run. Run standalone."
   (endurance-test "storm-smoke" 400 3 60 240 (vec (range 1 201)) nemesis-storm))
 
+;; ── 2-kill (non-majority) boundary for defect #7 ─────────────────────────────
+;;
+;; Defect #7 (stale-read-after-committed-write) fires only when THREE nodes are
+;; simultaneously in the low-state (just-restarted, not-yet-caught-up) window
+;; and one of them is a behind candidate: the candidate rubber-stamped by two
+;; low-state voters reaches a 3/5 majority while the up-to-date holders refuse
+;; (ENDURANCE-STORM-POSTMORTEM §10.3). The RED run's low-state set was
+;; node2+node3+node5 (three restarts overlapping within ~14 s) — NOT a majority
+;; kill (zero nodes were down at the election moment).
+;;
+;; The shape that is PROVABLY SAFE is the one this suite pins: at most TWO
+;; nodes low-state at any instant. With two down (a non-majority), every commit
+;; needs the three up nodes' acks, so all three hold the frontier and refuse any
+;; behind candidate; a behind candidate can then collect at most itself + one
+;; low voter = 2 < 3 votes and can never win. Expected GREEN; a RED would mean
+;; the 2-kill safety proof has a hole and must be escalated.
+(defn- nemesis-two-kill [cycles hold-sec]
+  "The NON-MAJORITY 2-kill boundary shape (defect #7): every cycle kills the
+   two victim nodes (node4, node5) SIMULTANEOUSLY -- two concurrent kills, a
+   strict non-majority -- holds them down `hold-sec` (the 3-node quorum commits
+   past the compaction trigger, so both restarts are forced snapshot installs),
+   then brings both back and gives them a catch-up window that CLOSES their
+   low-state window before the next cycle opens one.
+
+   The invariant this enforces is the whole point: only node4/node5 ever
+   restart and the quorum (node1/node2/node3) stays up and up-to-date for the
+   entire run, so at NO instant are more than two nodes low-state. That bounds
+   a behind candidate's votes to itself + one low voter = 2 < 3, so it can
+   never win and never serve a stale read.
+
+   Liveness: the 3-node quorum stays up and committing the whole run (never
+   below three live, committing nodes) and never exceeds two concurrent kills --
+   the campaign's proven-safe nemesis ceiling."
+  (let [victims (subvec nodes 3 5)]   ;; [:node4 :node5]
+    (apply concat
+     (map (fn [_]
+            (concat
+             [{:type :invoke :f :kill  :value (nth victims 0)}
+              {:type :invoke :f :kill  :value (nth victims 1)}
+              (gen/sleep hold-sec)
+              {:type :invoke :f :start :value (nth victims 0)}
+              {:type :invoke :f :start :value (nth victims 1)}
+              (gen/sleep 15)]))       ;; catch-up window: close the low-state
+          (range cycles)))))          ;; window before the next cycle opens one
+
+(def two-kill-storm
+  "The NON-MAJORITY 2-kill boundary test for defect #7 (see
+   ENDURANCE-STORM-POSTMORTEM §10.3/§10.4): the exact shape that is PROVABLY
+   SAFE -- two concurrent kills (a non-majority) with the 3-node quorum staying
+   up and up-to-date the whole run, so at NO instant are more than two nodes
+   low-state. A behind candidate can then collect at most 2 < 3 votes and can
+   never win an election, so no stale read is possible. Expected GREEN; a RED
+   would mean the 2-kill safety proof has a hole and must be escalated.
+
+   12 rotations of [kill node4+node5 -> hold 60 s -> start both -> 15 s
+   catch-up] under a 30-min time-limit, 120 ops/s across 50 keys (a solid,
+   proven-safe register surface so any latent violation would be caught).
+   Nemesis self-paces to ~16 min, leaving ~14 min of margin. Run standalone."
+  (endurance-test "two-kill-storm" 1800 12 60 120 (vec (range 1 51)) nemesis-two-kill))
+
 (def long-suites
   "Time-driven endurance suites. Run standalone (each is minutes to hours);
    deliberately EXCLUDED from the `all` battery (adding ~7 h 34 m per pass)."
@@ -758,7 +818,8 @@
    :endurance-hot     endurance-hot
    :endurance-extreme endurance-extreme
    :endurance-storm   endurance-storm
-   :storm-smoke       storm-smoke})
+   :storm-smoke       storm-smoke
+   :two-kill-storm    two-kill-storm})
 
 (def all
   {:register           register

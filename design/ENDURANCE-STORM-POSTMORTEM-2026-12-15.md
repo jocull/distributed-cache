@@ -88,23 +88,28 @@ rule) does not hold here: a node can hold a HIGH log tail (it re-replicated)
 while its committed reference has zeroed out.
 
 **The decisive RED evidence (UTC).** Write 708 committed @ idx 114073 (ACK
-21:09:21.29, n1 term 544). Nemesis then killed n3/n5/n4
-(21:09:21.8 → 21:09:32.9). They restarted empty and re-replicated to
-≤ 114072. Node 2 (tail `(543, 114072)`, **behind** 114073, reporting its
-honest in-memory committed 114072) won term 583 at **21:09:34.134** on the
-restarted n3+n4 votes — both re-seeded to ≤ 114072, committed reference regressed
-to 0 → **rubber-stamp** — outvoting up-to-date node 1 (tail `(549, 114206)`,
-which correctly **refused** n2 on the tail clause). Node 2 then served the stale
-value 248 at **21:09:38.57**.
+21:09:21.29, n1 term 544). Three nodes were then in overlapping restart windows
+— node2 restarted 21:09:20 (60 s-hold rotation), node3 21:09:29 and node5
+21:09:33 (rapid `:churn` flaps) — and **zero nodes were down** at the election;
+node4's first kill in the run is 21:09:35, one second *after* it. The
+restarted nodes came back with their committed reference regressed to 0. Node 2
+(tail `(543, 114072)`, **behind** 114073, reporting its honest in-memory
+committed 114072) won term 583 at **21:09:34.134** on the low-state node3 +
+node5 votes — both regressed to `(0,0)` → **rubber-stamp** — outvoting the two
+up-to-date holders node1 (tail `(549, 114206)`) and node4, which correctly
+**refused** node2 on the tail clause. Node 2 then served the stale value 248 at
+**21:09:38.57**.
 
-Two facts fix the attribution: (1) the two restarted voters (n3, n4) each had a
-committed reference of **0** after their restart, so their defect-#6 committed-
-index clause was a no-op that granted n2's candidacy — node 1, which held the
-frontier, correctly refused it, but 2-of-5 (n2 itself + n3 + n4) is a quorum
-and n2 won despite node 1's refusal; (2) node 2 was **behind** the committed
-frontier (tail 114072 < committed 114073) yet won on the restarted peers'
-rubber-stamps — the stale read it then served is the direct consequence of a
-leader elected without entry 114073.
+Two facts fix the attribution: (1) the two low-state voters (node3, node5) each
+had a committed reference of **0** after their restart, so their defect-#6
+committed-index clause was a no-op that granted node2's candidacy — node1 and
+node4, which held the frontier, correctly refused it, but 3-of-5 (node2 itself
++ node3 + node5) is a quorum and node2 won despite both refusals; (2) node2 was
+**behind** the committed frontier (tail 114072 < committed 114073) yet won on
+the low-state peers' rubber-stamps — the stale read it then served is the
+direct consequence of a leader elected without entry 114073. **And the trigger
+was three overlapping low-state windows, not a majority kill** — the full
+log-verified account and the 2-kill (non-majority) safety proof are in §10.3.
 
 ## 4. The fix attempted: a durable committed-frontier watermark
 
@@ -311,12 +316,20 @@ the user's go-ahead.
 **Honest severity statement.** This is **not** a routine durability or
 availability gap. It is a **linearizability safety** violation: under the
 trigger conditions, the cluster serves a **stale value for a committed key**.
-The trigger is extreme — a **majority** of the nodes holding committed state
-is killed and **restarted** — and had those nodes simply stayed down, the
-effect would be a mere (recoverable) liveness outage. The safety violation
-arises specifically because the nodes **return in a regressed state and
-vote**. This is a **safety risk that is being accepted, documented as such**,
-not a liveness trade-off.
+**The trigger is a NON-MAJORITY, and it is NOT a majority-kill.** It requires
+**three nodes in the low-state (recently-restarted, not-yet-caught-up) window
+at the same instant — one behind candidate + two low-state voters — i.e.,
+three overlapping restart windows, which alone form a 3/5 quorum of
+rubber-stamp votes.** See §10.3 for the corrected, log-verified account: in
+the decisive window **zero nodes were down** at the moment the behind
+candidate won (node4 was up the entire run — its first kill is one second
+*after* the election); the violation came from **node2 (behind) rubber-
+stamped by the two low-state voters node3 + node5**, outvoting the two
+up-to-date holders **node1 + node4**. The safety violation arises because
+those nodes **return in a regressed state and vote**. This is a **safety
+risk that is being accepted, documented as such**, not a liveness trade-off —
+and it is **not** the "extreme outlier" (majority-kill) case the earlier
+framing implied.
 
 ### 10.1 Why n2 instead of n1 — the election mechanism
 
@@ -325,54 +338,77 @@ best data" — it is "whoever gets the most votes."** Every node gets exactly
 **one** vote, no matter how much data it holds, and a candidate needs a
 **majority: 3 of 5.**
 
-State right before the election (the decisive window):
+State right before the election (the decisive window, **log-verified** from
+the run's per-node kill/start timeline):
 
-| node | tail (term, idx) | committed | note |
+| node | restart → election (21:09:34) | tail (term, idx) | role at the vote |
 |---|---|---|---|
-| **n1** | (549, **114206**) | ≥ 114073 | holds the frontier entry 114073; **never died** |
-| **n2** | (543, **114072**) | 114072 | **one behind**; never held entry 114073 |
-| n3 / n4 / n5 | **(0,0)** | **(0,0)** | killed + restarted — **forgot everything** (in-memory log regressed to EPOCH) |
+| **node1** | up since 21:08:11 (83 s) — caught up | (549, **114206**) | **up-to-date → REFUSES** node2 (tail clause) |
+| **node2** | restarted 21:09:20 (14 s) — re-replicated to ≤ 114072 | (543, **114072**) | **behind candidate → GRANTS self** |
+| **node3** | restarted 21:09:29 (5 s, rapid flap) — ≈ empty | (0,0) low-state | **GRANTS** node2 (rubber-stamp) |
+| **node4** | up the entire run — **first kill 21:09:35, *after* the election** | ≥ 114073 | **up-to-date → REFUSES** node2 (tail clause) |
+| **node5** | restarted 21:09:33 (1 s, rapid flap) — ≈ empty | (0,0) low-state | **GRANTS** node2 (rubber-stamp) |
+
+The **low-state set is node2 + node3 + node5 — three restarts overlapping
+within ~14 s** (node3/node5 from the rapid-flap `:churn` phase, node2 from the
+60 s-hold rotation). The **up-to-date blockers are node1 + node4**. **Zero
+nodes were down at the election moment** — this is not a majority-kill; it is
+three low-state windows overlapping.
 
 n2 starts the election first and collects votes. Each voter runs the
 up-to-date rule against **its own current** state (tail clause: candidate's
 tail ≥ my tail; committed clause: candidate's committed ≥ my committed):
 
-| voter | candidate n2 (tail 114072, committed 114072) vs its own state | decision |
+| voter | candidate node2 (tail 114072, committed 114072) vs its own state | decision |
 |---|---|---|
-| n2 | — (grants itself) | **grants** → 1 |
-| n3 (restarted) | 114072 ≥ 0 (own tail) and 114072 ≥ 0 (own committed) | **grants** → 2 |
-| n4 (restarted) | 114072 ≥ 0 and 114072 ≥ 0 | **grants** → 3 = **majority** |
-| n1 | 114072 ≥ 114206? **no** (own tail 114206) | **refuses** — 1 vote, outvoted |
-| n5 (restarted) | (not needed; 3 already reached) | — |
+| node2 | — (grants itself) | **grants** → 1 |
+| node3 (low-state, ≈ empty) | 114072 ≥ 0 (tail) and 114072 ≥ 0 (committed) | **grants** → 2 |
+| node5 (low-state, ≈ empty) | 114072 ≥ 0 and 114072 ≥ 0 | **grants** → 3 = **majority** |
+| node1 (up-to-date) | 114072 ≥ 114206? **no** (own tail 114206) | **refuses** |
+| node4 (up-to-date) | 114072 ≥ (own tail ≥ 114073)? **no** | **refuses** |
 
-n2 reaches 3/5 and becomes leader. **n1's refusal is correct** — n2 is behind
-n1 on the tail — but a refusal is only **one** vote, and Raft has **no veto
-and no "best data wins."** One "no" cannot block a three-vote majority.
+node2 reaches 3/5 and becomes leader. **node1's and node4's refusals are
+correct** — node2 is behind both on the tail — but each refusal is only
+**one** vote, and Raft has **no veto and no "best data wins."** Two "no"s
+(node1 + node4) cannot block a three-vote majority (node2 + node3 + node5).
 
-**The deeper wound.** At least two of the killed nodes **held entry 114073
-before they died** (n2 is out of the commit quorum — it is at 114072 — so the
-other two quorum members came from the killed set). Had they still held it,
-the tail clause would have read "114072 < 114073, n2 is behind →
-**refuse**," and n2 would never have reached 3 votes. But they **forgot it on
-restart** (in-memory log, nothing on disk) — their tail is now (0,0). So the
-rule compares n2's 114072 against **0**, not against the 114073 they once
-held. **The vote rule is correct; it is simply fed a forgotten tail instead
-of the real one.** That is the wound, and it is why the durable Raft log
-(F2) — which restores the *data* so the restarted voters *remember* their
-114073 — is the fix.
+**The deeper wound.** The two low-state voters (node3, node5) **held entry
+114073 before they died** (they were in the commit quorum — node2, at 114072,
+was not). Had they still held it, the tail clause would have read "114072 <
+114073, node2 is behind → **refuse**," and node2 would never have reached 3
+votes. But they **forgot it on restart** (in-memory log, nothing on disk) —
+their tail is now (0,0). So the rule compares node2's 114072 against **0**,
+not against the 114073 they once held. **The vote rule is correct; it is
+simply fed a forgotten tail instead of the real one.** That is the wound, and
+it is why the durable Raft log (F2) — which restores the *data* so the
+restarted voters *remember* their 114073 — is the fix.
+
+**And the trigger is a count of low-state nodes, not a count of down nodes.**
+The low-state set (node2 + node3 + node5) is what formed the 3/5 quorum, and
+it is formed by **three restarts overlapping in ~14 s** with **zero nodes
+down** at the election. §10.3 shows the 2-kill (non-majority, ≤2 low-state)
+shape cannot form this quorum and is therefore safe; the boundary is exactly
+three low-state nodes.
 
 ### 10.2 Why it is deferred, and what that means
 
-- **The user's call (2026-12-16):** the trigger — losing committed state on a
-  **majority** of nodes (kill + restart) — is a fairly extreme outlier case,
-  and **no disk writes are wanted in this phase.** Defect #7 is therefore
-  accepted as a known limitation of the in-memory-log model and deferred.
-- **What is accepted:** under a majority kill + restart, the cluster may
-  elect a behind leader (n2) and serve a **stale value for a committed key** —
-  a linearizability violation, not a mere availability loss. Single-node
-  kills, partitions, and the minority-side shapes that the other suites
-  exercise do **not** trigger this: they keep liveness and, on the suites
-  that passed, stay linearizable.
+- **The user's call (2026-12-16):** the trigger — **three nodes returning in a
+  regressed (low-state) state within the same election window** (one behind
+  candidate + two low-state voters, i.e., three overlapping restart windows) —
+  is a fairly rare shape (it needs restarts to overlap faster than a node
+  catches up), and **no disk writes are wanted in this phase.** Defect #7 is
+  therefore accepted as a known limitation of the in-memory-log model and
+  deferred. **Note the correction:** the trigger is **not** a "majority kill"
+  (the RED run had at most one node down at any point, **zero** at the
+  election moment) — it is a **low-state count** of three.
+- **What is accepted:** when **≥3 nodes are simultaneously low-state**, the
+  cluster may elect a behind leader (node2) and serve a **stale value for a
+  committed key** — a linearizability violation, not a mere availability
+  loss. The non-majority shapes do **not** trigger this: **a 2-kill (two down,
+  two low-state) is provably safe** (§10.3 — the two up-to-date holders form a
+  blocking 3/5 and a behind candidate can collect at most 2 votes), and
+  single-node kills, partitions, and the minority-side shapes that the other
+  suites exercise keep liveness and stay linearizable.
 - **What is unchanged:** the `negctl` gate **still hard-rejects** the
   stale-read shape (the bar is not lowered); the defect-#6 and G8 pins stay
   GREEN; no checker/client/nemesis change.
@@ -382,3 +418,99 @@ of the real one.** That is the wound, and it is why the durable Raft log
   actually holds, and the defect-#6 rule needs no change). Spec:
   `design/FOLLOWUP-2-DURABLE-RAFT-LOG-SPEC.md`. It is **not started** and
   will be resumed only on the user's go-ahead.
+
+### 10.3 The 2-kill (non-majority) boundary — corrected account and proof
+
+#### 10.3.1 What the RED window actually was (log-verified)
+
+Reading each node's full kill/start history from the run's `jepsen.log`
+nemesis timeline:
+
+- The low-state quorum that elected node2 was **node2 + node3 + node5**, all
+  restarted within ~14 s of the election (node2 @ 21:09:20, node3 @ 21:09:29,
+  node5 @ 21:09:33). node3/node5 came from the **rapid-flap `:churn` phase**
+  (1–2 s kill/start); node2 from the 60 s-hold rotation. Their **low-state
+  (not-yet-caught-up) windows overlapped**.
+- The up-to-date blockers were **node1** (up 83 s) and **node4** — node4 was
+  **up the entire run; its first kill is 21:09:35, one second *after* the
+  election.**
+- **Zero nodes were down at the election moment.** Max concurrent-down across
+  the whole window was 1.
+
+So the earlier "majority kill" framing was wrong. The trigger is a **low-state
+count of three**, produced by **overlapping restarts**, not by taking a
+majority down.
+
+#### 10.3.2 The precise trigger condition (proved, not just observed)
+
+The vote rule (`RaftNodeBehaviorFollower.onVoteRequest`): a voter grants iff
+`candidateTail ≥ voterTail` **and** `candidateCommitted ≥ voterCommitted`. An
+**up-to-date** voter (tail ≥ frontier F) refuses any **behind** candidate
+(tail < F), because `candidateTail < F ≤ voterTail` fails the tail clause.
+So a behind candidate's votes can come **only from low-state nodes** (tail < F).
+To win, a behind candidate needs 3 votes ⇒ **≥3 low-state nodes must be
+simultaneously up**.
+
+> **Trigger condition:** ≥3 nodes simultaneously low-state (recently-restarted,
+> not-yet-caught-up), of which one is a behind candidate — i.e., **three
+> restarts overlapping faster than a node catches up.**
+
+#### 10.3.3 Why the 2-kill (non-majority) shape is provably safe
+
+At any election moment with **two nodes down** (a non-majority), three are up.
+The frontier entry F was committed by **3 acks**, and only up nodes can ack.
+If all three up nodes were behind F, then F's three acks would have to come
+from the two down nodes — impossible (2 < 3). So **at least one up node holds
+F (is up-to-date) and at most two up nodes are low-state.**
+
+By §10.3.2, up-to-date nodes refuse behind candidates and a behind candidate's
+votes come only from low-state nodes. A behind candidate is up (it is
+voting), so it is one of the ≤2 low-state up nodes; its votes can come only
+from those ≤2. **Maximum votes for a behind candidate = itself + one other =
+2 < 3.** It **cannot win** — and no stale read is possible.
+
+| shape | low-state up nodes at election | behind candidate's max votes | outcome |
+|---|---|---|---|
+| single-kill / partition / minority-side | ≤1 | ≤1 < 3 | **safe** |
+| **2-kill (non-majority, 2 down)** | **≤2** | **≤2 < 3** | **safe (this test)** |
+| **3-restart (churn overlap, 0 down)** | **≥3** | **≥3 = 3/5** | **RED (defect #7)** |
+
+The boundary is exactly **three low-state nodes**: **2-kill = safe; 3-restart
+= trigger.** This holds for *any* two-down configuration, not just a fixed
+quorum — the frontier's own commit quorum guarantees an up-to-date blocker
+exists, and two low-state nodes cannot outvote it.
+
+#### 10.3.4 F2 reconciliation
+
+F2 (durable Raft log) makes a restarted node **retain** its log (not regress
+to `(0,0)`). A restarted node then reloads its committed data, so its tail ≥ F
+and committed ≥ F ⇒ it is **up-to-date** ⇒ it **refuses** behind candidates.
+So even the 3-restart shape can no longer rubber-stamp a behind candidate ⇒
+defect #7 closed by construction, with the defect-#6 vote rule **unchanged**.
+
+Because the **2-kill non-majority shape is already safe** (it never forms the
+3-low-state quorum), **F2 is not needed for the non-majority shapes** — F2 is
+relevant only to the **3+-restart shape**. The deferral (no disk writes this
+phase) is therefore consistent: the non-majority / single-node / partition
+shapes remain safe, and the 3+-restart shape is the accepted known limitation
+until F2 is resumed on the user's go-ahead.
+
+### 10.4 The 2-kill (non-majority) stress test — `two-kill-storm`
+
+**Design.** `nemesis-two-kill` (`jepsen/src/clj/raftcache/tests.clj`) pins the
+provably-safe shape by construction: a fixed 3-node quorum (node1/node2/node3)
+stays up and up-to-date for the entire run, and a fixed victim pair
+(node4/node5) is killed **simultaneously** (two concurrent kills — a strict
+non-majority), held down 60 s (forcing compaction ⇒ both restarts are snapshot
+installs), brought back, and given a 15 s catch-up window that **closes** their
+low-state window before the next cycle. Invariant: **at no instant are more
+than two nodes low-state.** 12 rotations under a 30-min time-limit, 120 ops/s
+across 50 keys (a solid register surface so any latent violation would be
+caught).
+
+**Expected.** **GREEN** — the shape cannot form the 3-low-state quorum, so no
+behind leader, no stale read. A **RED would mean the §10.3.3 safety proof has
+a hole** and must be escalated immediately.
+
+**Result.** _[PENDING — `two-kill-storm` run in progress; the checker verdict,
+run dir, and ops count will be recorded here on completion.]_

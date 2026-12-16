@@ -150,14 +150,20 @@ leader-completeness proof (committed entries survive via durable logs + the
 up-to-date rule) does not hold here: a node can hold a HIGH log tail (it
 re-replicated) while its committed reference has zeroed out.
 
-The decisive RED evidence (UTC): write 708 committed @ idx 114073 (ACK
-21:09:21.29, n1 term 544). Nemesis then killed n3/n5/n4 (21:09:21.8–21:09:32.9).
-They restarted empty and re-replicated to ≤ 114072. Node 2 (tail `(543,114072)`,
+The decisive RED evidence (UTC, log-verified per-node timeline, corrected
+2026-12-16): write 708 committed @ idx 114073 (ACK 21:09:21.29, n1 term 544).
+Node 2 / node 3 / node 5 then sat in overlapping restart windows (21:09:20 /
+21:09:29 / 21:09:33 — node3/node5 rapid `:churn` flaps) and returned regressed
+to `(0,0)`; **zero nodes were down at the election** (node4's first kill in the
+run is 21:09:35, one second *after* it). Node 2 (tail `(543,114072)`,
 **behind** 114073, reporting its honest in-memory committed 114072) won term 583
-at 21:09:34.134 on the restarted n3+n4 votes (both re-seeded to ≤ 114072,
-committed reference regressed to 0 → rubber-stamp), outvoting up-to-date node 1
-(tail `(549,114206)`, which correctly **refused** n2 on the tail clause). Node 2
-then served the stale value 248 at 21:09:38.57.
+at 21:09:34.134 on the low-state node3 + node5 rubber-stamp votes, outvoting the
+two up-to-date holders node 1 (tail `(549,114206)`) and node 4, both of which
+correctly **refused** n2 on the tail clause. Node 2 then served the stale value
+248 at 21:09:38.57. The trigger is therefore **≥3 simultaneous low-state nodes
+(one behind candidate + two low-state voters), not a majority kill** — and the
+2-kill (non-majority) shape is provably safe (postmortem §10.3); the empirical
+boundary test is `two-kill-storm` (postmortem §10.4).
 
 ### 6.2 The fix attempted: a durable committed-frontier watermark (REJECTED)
 

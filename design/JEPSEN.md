@@ -462,12 +462,20 @@ pre-write** value (write 708 → read 248).
   `(0,0)`; the defect-#6 committed-index vote clause compares the candidate's
   commit against the voter's **in-memory** committed point — 0 after a restart
   — so the clause is a no-op that GRANTS any non-empty candidate. Decisive
-  evidence: write 708 committed @ 114073 (ACK 21:09:21.29, n1 term 544);
-  nemesis killed n3/n5/n4; they restarted empty and re-replicated to ≤ 114072;
-  node 2 (tail `(543,114072)`, BEHIND the frontier, honest in-memory committed
-  114072) won term 583 at 21:09:34.134 on the restarted n3+n4 rubber-stamps,
-  outvoting up-to-date node 1 (`(549,114206)`, which correctly refused on the
-  tail clause); node 2 served the stale 248 at 21:09:38.57.
+  evidence (log-verified per-node timeline, corrected 2026-12-16): write 708
+  committed @ 114073 (ACK 21:09:21.29, n1 term 544); node2/node3/node5 sat in
+  OVERLAPPING restart windows (21:09:20 / 21:09:29 / 21:09:33, the latter two
+  rapid `:churn` flaps) and returned regressed to `(0,0)`; ZERO nodes were down
+  at the election (node4's first kill is 21:09:35, AFTER it); node 2 (tail
+  `(543,114072)`, BEHIND the frontier, honest in-memory committed 114072) won
+  term 583 at 21:09:34.134 on the low-state node3+node5 rubber-stamps,
+  outvoting up-to-date node1 (`(549,114206)`) + node4, both of which correctly
+  refused on the tail clause; node 2 served the stale 248 at 21:09:38.57.
+  **The trigger is NOT a majority kill — it is ≥3 simultaneous low-state
+  (recently-restarted) nodes, one of them a behind candidate** (a behind
+  candidate's votes come only from low-state voters; 3 votes need 3 of them).
+  The 2-kill (non-majority) shape bounds low-state to ≤2 and is PROVABLY SAFE
+  (postmortem §10.3); the empirical boundary test is `two-kill-storm` (§10.4).
   **Fix ATTEMPTED (durable committed-frontier watermark, opt-in
   `node.dataDir`): REJECTED.** It was discriminator- and gate-green
   (`raftcache-server` 620/620, core 25/25, reactor 6/6, `negctl` PASS) and
