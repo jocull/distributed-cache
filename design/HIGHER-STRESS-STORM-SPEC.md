@@ -1,6 +1,7 @@
 # Higher-Stress Campaign — `endurance-storm` (post-G8)
 
-**Status:** RED — OPEN, fix DEFERRED to Follow-up #2 (durable log)
+**Status:** RED — **KNOWN LIMITATION** (defect #7), **DEFERRED 2026-12-16**;
+fix = Follow-up #2 (durable log), **on hold** pending user go-ahead
 (2026-12-15/16). `storm-smoke` GREEN; full `endurance-storm` run **RED**
 (stale-read-after-committed-write, 29 keys). Root cause pinned (§6.1: in-
 memory log + regressed committed point → rubber-stamped vote). A fix was
@@ -10,8 +11,12 @@ but the cluster collapsed into a ~20k-term election storm (throughput 108.8 →
 40.8 ops/s, −62%) and a NEW stale key (69, absent from the RED set) still
 failed — the watermark is self-defeating against its own wound. The fix was
 **REVERTED** (code back to `50a95c9`); the real fix is the deferred
-Follow-up #2 (a durable Raft log). Full record:
-`design/ENDURANCE-STORM-POSTMORTEM-2026-12-15.md`.
+Follow-up #2 (a durable Raft log). **At the user's decision (2026-12-16) the
+defect is accepted as a known limitation of the in-memory-log model, no disk
+writes are introduced this phase, and Follow-up #2 is on hold pending
+go-ahead** — see the deferral decision and the n1–n5 election-mechanism
+walkthrough in `design/ENDURANCE-STORM-POSTMORTEM-2026-12-15.md` §10. Full
+record: `design/ENDURANCE-STORM-POSTMORTEM-2026-12-15.md`.
 **Branch:** `finish` · **Baseline:** post-G8 GREEN (`794dfc4`, defect #6 CLOSED,
 `endurance-extreme` `:linearizability {:valid? true}` / `:failures []` / zero `:fail`).
 

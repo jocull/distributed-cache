@@ -1,12 +1,15 @@
 # endurance-storm — Defect Post-Mortem: STALE-READ-AFTER-COMMITTED-WRITE — 2026-12-15
 
-**Status: RED — OPEN. Fix ATTEMPTED, REJECTED by the decisive re-run, and
-REVERTED.** The Jepsen gate was correct on the full `endurance-storm` suite.
-Root cause pinned (§3). A fix was implemented, discriminator-tested, and
-gate-green (§5–§6) — and then **rejected by the fresh-cluster re-run** (§7):
-it closed the original wound and opened a worse one (a ~20k-term election
-storm at −62% throughput, plus a NEW stale key) (§8). The fix was reverted
-(§9); the durable Raft log (deferred Follow-up #2) is the real fix. Recorded
+**Status: RED — KNOWN LIMITATION (defect #7), DEFERRED 2026-12-16.** The
+Jepsen gate was correct on the full `endurance-storm` suite. Root cause
+pinned (§3). A fix was implemented, discriminator-tested, and gate-green
+(§5–§6) — and then **rejected by the fresh-cluster re-run** (§7): it closed
+the original wound and opened a worse one (a ~20k-term election storm at
+−62% throughput, plus a NEW stale key) (§8). The fix was reverted (§9).
+**At the user's decision (2026-12-16) the defect is accepted as a known
+limitation of the in-memory-log model, no disk writes are introduced this
+phase, and the durable Raft log (Follow-up #2) is on hold pending go-ahead
+(§10).** Recorded
 on `finish` after the **full** `endurance-storm` run (the top of the stress
 ladder, one step above `endurance-extreme`: 200 keys / 240 ops/s target /
 45 restart rotations incl. the new `:compound-kill` shape / 75 min wall),
@@ -296,3 +299,86 @@ unblocks): `design/FOLLOWUP-2-DURABLE-RAFT-LOG-SPEC.md`.
 the nemesis effect functions, and `negctl` (the gate that RED'd here still
 hard-rejects the stale-read shape — the bar is not vacuous, as `negctl`'s
 PASS on the valid run confirms).
+
+## 10. Known limitation — deferral decision (2026-12-16)
+
+**Decision (user, 2026-12-16):** defect #7 is **deferred** and **accepted as
+a known limitation** of the in-memory-log model for this phase. **No disk
+writes are introduced in this phase.** The durable Raft log (Follow-up #2)
+remains the **designated fix**, but it is **on hold** — to be resumed only on
+the user's go-ahead.
+
+**Honest severity statement.** This is **not** a routine durability or
+availability gap. It is a **linearizability safety** violation: under the
+trigger conditions, the cluster serves a **stale value for a committed key**.
+The trigger is extreme — a **majority** of the nodes holding committed state
+is killed and **restarted** — and had those nodes simply stayed down, the
+effect would be a mere (recoverable) liveness outage. The safety violation
+arises specifically because the nodes **return in a regressed state and
+vote**. This is a **safety risk that is being accepted, documented as such**,
+not a liveness trade-off.
+
+### 10.1 Why n2 instead of n1 — the election mechanism
+
+The single rule that decides it: **the Raft leader is not "whoever has the
+best data" — it is "whoever gets the most votes."** Every node gets exactly
+**one** vote, no matter how much data it holds, and a candidate needs a
+**majority: 3 of 5.**
+
+State right before the election (the decisive window):
+
+| node | tail (term, idx) | committed | note |
+|---|---|---|---|
+| **n1** | (549, **114206**) | ≥ 114073 | holds the frontier entry 114073; **never died** |
+| **n2** | (543, **114072**) | 114072 | **one behind**; never held entry 114073 |
+| n3 / n4 / n5 | **(0,0)** | **(0,0)** | killed + restarted — **forgot everything** (in-memory log regressed to EPOCH) |
+
+n2 starts the election first and collects votes. Each voter runs the
+up-to-date rule against **its own current** state (tail clause: candidate's
+tail ≥ my tail; committed clause: candidate's committed ≥ my committed):
+
+| voter | candidate n2 (tail 114072, committed 114072) vs its own state | decision |
+|---|---|---|
+| n2 | — (grants itself) | **grants** → 1 |
+| n3 (restarted) | 114072 ≥ 0 (own tail) and 114072 ≥ 0 (own committed) | **grants** → 2 |
+| n4 (restarted) | 114072 ≥ 0 and 114072 ≥ 0 | **grants** → 3 = **majority** |
+| n1 | 114072 ≥ 114206? **no** (own tail 114206) | **refuses** — 1 vote, outvoted |
+| n5 (restarted) | (not needed; 3 already reached) | — |
+
+n2 reaches 3/5 and becomes leader. **n1's refusal is correct** — n2 is behind
+n1 on the tail — but a refusal is only **one** vote, and Raft has **no veto
+and no "best data wins."** One "no" cannot block a three-vote majority.
+
+**The deeper wound.** At least two of the killed nodes **held entry 114073
+before they died** (n2 is out of the commit quorum — it is at 114072 — so the
+other two quorum members came from the killed set). Had they still held it,
+the tail clause would have read "114072 < 114073, n2 is behind →
+**refuse**," and n2 would never have reached 3 votes. But they **forgot it on
+restart** (in-memory log, nothing on disk) — their tail is now (0,0). So the
+rule compares n2's 114072 against **0**, not against the 114073 they once
+held. **The vote rule is correct; it is simply fed a forgotten tail instead
+of the real one.** That is the wound, and it is why the durable Raft log
+(F2) — which restores the *data* so the restarted voters *remember* their
+114073 — is the fix.
+
+### 10.2 Why it is deferred, and what that means
+
+- **The user's call (2026-12-16):** the trigger — losing committed state on a
+  **majority** of nodes (kill + restart) — is a fairly extreme outlier case,
+  and **no disk writes are wanted in this phase.** Defect #7 is therefore
+  accepted as a known limitation of the in-memory-log model and deferred.
+- **What is accepted:** under a majority kill + restart, the cluster may
+  elect a behind leader (n2) and serve a **stale value for a committed key** —
+  a linearizability violation, not a mere availability loss. Single-node
+  kills, partitions, and the minority-side shapes that the other suites
+  exercise do **not** trigger this: they keep liveness and, on the suites
+  that passed, stay linearizable.
+- **What is unchanged:** the `negctl` gate **still hard-rejects** the
+  stale-read shape (the bar is not lowered); the defect-#6 and G8 pins stay
+  GREEN; no checker/client/nemesis change.
+- **The designated fix (on hold):** Follow-up #2 — a durable Raft log — is
+  the only candidate that closes #7 by construction (a restarted node reloads
+  its committed **data**, so its vote reference is backed by entries it
+  actually holds, and the defect-#6 rule needs no change). Spec:
+  `design/FOLLOWUP-2-DURABLE-RAFT-LOG-SPEC.md`. It is **not started** and
+  will be resumed only on the user's go-ahead.

@@ -446,7 +446,9 @@ all fixed in the product (#4 closeout-GREEN; #5 and #6's closeout is the post-#6
    `:failures []`, zero `:fail` (read 245048 ok / 0 fail; write 243607 ok / 0 fail;
    248 nemesis ops; 5400 s). Run 4's 3 wounds (keys 83/84/98) → 0. Postmortem §10.**
 **Status (2026-12-15/16): the top of the stress ladder — `endurance-storm` — is
-RED, and its first fix attempt was rejected by the decisive re-run.**
+RED (defect #7), a KNOWN LIMITATION — DEFERRED 2026-12-16 (accepted as an
+in-memory-log-model limitation; the fix, Follow-up #2, is on hold pending
+go-ahead). Its first fix attempt was rejected by the decisive re-run.**
 The campaign suite landed (`50a95c9`): `storm-smoke` GREEN (163.9 ops/s at a
 240 target, incl. the new `:compound-kill` phase), then the full
 `endurance-storm` (200 keys / 240 target / 45 restart rotations / 75 min,
@@ -490,7 +492,9 @@ pre-write** value (write 708 → read 248).
   it actually holds; the defect-#6 rule then needs no change, and the
   remembered-number trap is sidestepped entirely. Spec (goals, design options,
   RED→GREEN plan, acceptance criteria):
-  `design/FOLLOWUP-2-DURABLE-RAFT-LOG-SPEC.md`. **Full record:**
+  `design/FOLLOWUP-2-DURABLE-RAFT-LOG-SPEC.md`. **Deferral decision (2026-12-16)
+  + the n1–n5 election-mechanism walkthrough (why n2 not n1):**
+  `design/ENDURANCE-STORM-POSTMORTEM-2026-12-15.md` §10. **Full record:**
   `design/ENDURANCE-STORM-POSTMORTEM-2026-12-15.md` (run dirs
   `jepsen/jepsen-data/endurance-storm/2026-12-15T16:03:57.628251685-05:00`
   [RED] and `.../2026-12-15T23:09:51.00046924-05:00` [re-run]); campaign

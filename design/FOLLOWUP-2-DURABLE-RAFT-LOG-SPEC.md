@@ -1,13 +1,16 @@
 # Follow-up #2 — Durable Raft Log (spec)
 
-**Status:** SPEC — not started (2026-12-16). This is **Follow-up #2** of
-`design/SCOPE.md` (the user-deferred durable store), promoted to the active
+**Status:** SPEC — **DEFERRED / ON HOLD** (user decision, 2026-12-16). Not
+started; to be resumed only on the user's go-ahead. This is **Follow-up #2**
+of `design/SCOPE.md` (the user-deferred durable store), promoted to the active
 campaign by the `endurance-storm` closeout: defect **#7** (stale-read-after-
-committed-write, 29 keys) is **OPEN**, and the first fix attempt (the durable
-committed-frontier watermark) was **REJECTED** by the decisive re-run and
-reverted. The durable Raft log is the only candidate that closes #7 by
-construction without re-attempting the watermark shape the 2026-12-14
-postmortem forbids.
+committed-write, 29 keys) is an **accepted known limitation** of the
+in-memory-log model (deferral decision + the n1–n5 election-mechanism
+walkthrough: `design/ENDURANCE-STORM-POSTMORTEM-2026-12-15.md` §10), and the
+first fix attempt (the durable committed-frontier watermark) was **REJECTED**
+by the decisive re-run and reverted. The durable Raft log remains the only
+candidate that closes #7 by construction without re-attempting the watermark
+shape the 2026-12-14 postmortem forbids.
 
 **Context documents (read in order):**
 - `design/ENDURANCE-STORM-POSTMORTEM-2026-12-15.md` — the RED, the root
