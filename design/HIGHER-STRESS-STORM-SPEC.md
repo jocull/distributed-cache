@@ -1,6 +1,17 @@
 # Higher-Stress Campaign — `endurance-storm` (post-G8)
 
-**Status:** OPEN (2026-12-15). `storm-smoke` in flight; full run pending.
+**Status:** RED — OPEN, fix DEFERRED to Follow-up #2 (durable log)
+(2026-12-15/16). `storm-smoke` GREEN; full `endurance-storm` run **RED**
+(stale-read-after-committed-write, 29 keys). Root cause pinned (§6.1: in-
+memory log + regressed committed point → rubber-stamped vote). A fix was
+attempted (durable committed-frontier watermark, §6.2) and rejected by the
+decisive fresh-cluster re-run (§6.4): it eliminated all 29 original failures
+but the cluster collapsed into a ~20k-term election storm (throughput 108.8 →
+40.8 ops/s, −62%) and a NEW stale key (69, absent from the RED set) still
+failed — the watermark is self-defeating against its own wound. The fix was
+**REVERTED** (code back to `50a95c9`); the real fix is the deferred
+Follow-up #2 (a durable Raft log). Full record:
+`design/ENDURANCE-STORM-POSTMORTEM-2026-12-15.md`.
 **Branch:** `finish` · **Baseline:** post-G8 GREEN (`794dfc4`, defect #6 CLOSED,
 `endurance-extreme` `:linearizability {:valid? true}` / `:failures []` / zero `:fail`).
 
@@ -93,4 +104,185 @@ nemesis SEQUENCE (the test data), per the campaign rules.
   assumes -> full run expected at ~370k writes, inside the ~540k budget).
   All three light phases of the new rotation fired, including the NEW
   `:compound-kill` phase, fully healed at the end.
-- `endurance-storm` (full): _pending_
+- `endurance-storm` (full, 2026-12-15T21:03:57 UTC, run
+  `jepsen/jepsen-data/endurance-storm/2026-12-15T16:03:57.628251685-05:00`):
+  **RED** — `:linearizability {:valid? false}`, **29 keys** failing with the
+  same shape: a committed write is followed by a later committed read that
+  serves the **stale pre-write value** (e.g. write 708 → later read 248).
+  Zero `:fail` data ops, no OOM (exit 1 = the checker verdict only). This is
+  a **linearizability safety** violation, not a liveness or harness artifact —
+  see §6.
+- `endurance-storm` (full RE-RUN after the watermark fix, 2026-12-16T04:09 UTC,
+  run `jepsen/jepsen-data/endurance-storm/2026-12-15T23:09:51.00046924-05:00`):
+  **RED — and worse on liveness.** All 29 original failures gone, but key
+  **69** (ABSENT from the RED set — a NEW wound, not a residual) fails with
+  the same stale-read shape; throughput **40.8 ops/s** (vs 108.8, −62%),
+  read p999 17.5 s (vs 12.2 s), 185k data completions (vs 491k), and ~20k
+  election terms over the run (the cluster spends most of its wall in failed
+  elections). `:fail 0` — alive but half-dead. Verdict: the watermark is
+  self-defeating (§6.4); fix **REVERTED**.
+
+## 6. RED: stale-read-after-committed-write
+
+**Violated invariant (one sentence):** leader-completeness — a restarted peer's
+up-to-date / committed-index vote check is evaluated against its regressed
+(in-memory, post-restart) committed point rather than the frontier it had
+actually committed, so it rubber-stamps a candidacy (n2, tail 114072) that is
+BEHIND the true committed frontier (114073), electing a leader lacking a
+committed entry and serving a stale read.
+
+### 6.1 Root cause (confirmed)
+
+The Raft log here is **purely in-memory** (no durable log — the deferred
+Follow-up #2). On a restart, `RaftLogs.committedTermIndex` regresses to
+`TermIndex.EPOCH` (0,0) — or, with a snapshot store, to the snapshot boundary.
+The defect-#6 committed-index vote rule
+(`RaftNodeBehaviorFollower.onVoteRequest`) compares the candidate's reported
+commit against the voter's **own in-memory** `committedIndex`. After a restart
+that reference is 0, so the clause is a **no-op that grants any non-empty
+candidate** (committed N ≥ 0 always holds). The canonical Raft
+leader-completeness proof (committed entries survive via durable logs + the
+up-to-date rule) does not hold here: a node can hold a HIGH log tail (it
+re-replicated) while its committed reference has zeroed out.
+
+The decisive RED evidence (UTC): write 708 committed @ idx 114073 (ACK
+21:09:21.29, n1 term 544). Nemesis then killed n3/n5/n4 (21:09:21.8–21:09:32.9).
+They restarted empty and re-replicated to ≤ 114072. Node 2 (tail `(543,114072)`,
+**behind** 114073, reporting its honest in-memory committed 114072) won term 583
+at 21:09:34.134 on the restarted n3+n4 votes (both re-seeded to ≤ 114072,
+committed reference regressed to 0 → rubber-stamp), outvoting up-to-date node 1
+(tail `(549,114206)`, which correctly **refused** n2 on the tail clause). Node 2
+then served the stale value 248 at 21:09:38.57.
+
+### 6.2 The fix attempted: a durable committed-frontier watermark (REJECTED)
+
+A minimal durable marker that gives a restarted node the reference point it lost
+on restart, enforced in the vote gate. It was implemented, discriminator-tested
+and gate-green (§6.3) — and then **rejected by the decisive re-run** (§6.4):
+the wound it closed was only half the wound, and its own asymmetry opened a
+worse one. Recorded for the record of what was tried and why it was not enough:
+
+- **New:** `CommitWatermarkStore` (interface), `FileCommitWatermarkStore`
+  (atomic write-to-temp + rename, no per-commit `fsync` — the nemesis is
+  `docker kill`, whose page cache survives). The record is the highest
+  committed `(term, index)`.
+- **Persist** on every commit, in BOTH commit sites: the leader
+  (`RaftNodeBehaviorLeader`, on a quorum ack) and the follower
+  (`RaftNodeBehaviorFollower`, on the leader's commit index) — via
+  `RaftNodeImpl.recordCommitted`, which advances the in-memory reference and
+  saves to the store (a failed save is a liveness degradation, never a commit
+  failure).
+- **Load** at startup (`RaftNodeImpl.startInternal`, after
+  `seedFromSnapshotStore`) into `durableCommitted`.
+- **Enforce** in the vote gate: the voter's committed-point reference is
+  `max(in-memory committed, durable watermark)` — the highest committed point
+  the node has ever known in any incarnation. This preserves the defect-#6 rule
+  (in-memory case) AND refuses a stale candidate behind the durable frontier
+  (restart case). A **legacy frame** (no committed point) and a **fresh voter**
+  (no watermark) still grant — elections stay possible.
+- **Wire** in production, **opt-in**: `NodeMain` wires a
+  `FileCommitWatermarkStore` only when `node.dataDir` is configured. The Jepsen
+  deployment sets it (`docker-compose.jepsen.yml`: `-Dnode.dataDir=/app/data`,
+  one file per node container). The container filesystem survives `docker
+  kill`/`docker start` (the nemesis), so the watermark persists across the
+  restart.
+
+  **Why opt-in, not always-on:** surefire runs every test class in ONE JVM
+  sharing ONE cwd. An always-on `<cwd>/data` watermark would let one test
+  class's committed frontier land in the shared file and be LOADED by a later
+  class's fresh nodes, whose vote gate then refuses every candidacy behind that
+  FOREIGN frontier — a liveness deadlock the in-JVM cluster tests (the rebind
+  smoke, the redis-CLI cluster, the client cluster) do not expect, and one the
+  pre-fix suite never saw. Opt-in keeps those tests on the non-persistent path
+  (a legitimate configuration: a node that persists no watermark runs the
+  baseline in-memory committed rule) while the production path — the one the
+  Jepsen nemesis actually exercises — carries the fix. The fix is fully present
+  in the product; the discriminator test wires it explicitly and pins both
+  halves.
+
+The candidate is UNCHANGED: it still reports its **own in-memory** committed
+point (honest about the data it holds) — so a "hollow" node that lost data
+cannot lie about it, and a voter that holds the frontier refuses it.
+
+**Liveness:** a stale node (in-memory committed < its durable watermark) is
+correctly unelectable until it re-replicates past the frontier — a liveness
+cost, never a safety grant. A full-cluster restart with committed data past the
+last snapshot is honest fail-closed (data genuinely lost by the in-memory-log
+model), not a regression; the RED case keeps liveness (n1 is up-to-date and wins).
+
+**Unchanged (per the campaign rules):** the checker, the client, the nemesis
+effect functions, and `negctl` (the gate still hard-rejects the stale-read
+shape). The defect-#6 pins in `RaftNodeBehaviorCommittedVoteRuleTest` and the
+G8 pins in `G8AppliedStateConsistencyTest` stay GREEN.
+
+### 6.3 Discriminator (in-process, since removed with the revert)
+
+`RaftNodeBehaviorCommitWatermarkVoteTest` reproduced the wound in-process
+(restarted voter, regressed in-memory committed point) and asserted against the
+**same** stale candidate:
+- **RED shape** — no durable watermark: committed 3 ≥ 0 → **granted** (the bug).
+- **GREEN** — durable watermark (term 1, idx 5) survives the restart:
+  committed 3 ≥ 5? no → **denied**.
+- **Liveness** — watermark present, candidate at par (committed 5): 5 ≥ 5 →
+  **granted** (no over-refusal).
+
+It proved the gate works against THAT specific wound (a restarted voter, a
+BEHIND candidate). It did not — and could not — foresee the mass-restart case,
+where the same honest candidate-reporting rule makes EVERY candidacy hollow
+against armed voters (§6.4). The test file was deleted with the revert.
+
+### 6.4 The rejection (decisive re-run) and the path forward
+
+**The re-run (fresh cluster, same suite, same bar):** the watermark
+eliminated all 29 original failures — but the cluster collapsed:
+
+| metric            | RED (no fix)  | re-run (watermark)             |
+|-------------------|---------------|--------------------------------|
+| failing keys      | 29            | **1 (key 69 — NOT in the 29)** |
+| throughput        | 108.8 ops/s   | **40.8 ops/s (−62%)**          |
+| data completions  | 490,869       | **185,220 (−62%)**             |
+| read p999         | 12.2 s        | **17.5 s**                     |
+| election terms    | (normal)      | **~20,000 over the run**       |
+| liveness `:fail`  | 0             | 0 (alive, but half-dead)       |
+
+**Why it self-defeats (the mechanism, verified in the node logs).** The fix is
+**asymmetric** by design: the VOTER holds `max(in-memory committed, durable
+watermark)` — its strictest ever-committed frontier — while the CANDIDATE still
+reports only its in-memory committed point (honest: it cannot claim data it
+lost). After a mass kill + restart, every node is FRESH as a candidate
+(in-memory committed = 0) but ARMED as a voter (watermark ≈ 185k): every
+candidacy is refused, the term inflates (~20k terms ≈ the entire 4500 s wall
+at ~225 ms election timeouts), and the cluster only advances in the rare window
+where a node re-replicates far enough to outgrow the watermarks. The one
+residual stale read (key 69) came from exactly such a narrow, churn-driven
+window. The asymmetry cannot be repaired from the candidate side: letting a
+candidate report its durable watermark would let a "hollow" node that LOST its
+data claim the frontier it once held — re-opening the defect-#6 family (the
+original stale read). A watermark only answers "what did I commit?", and on a
+mass restart the honest answer ("nothing anymore") is precisely the answer
+that makes it unelectable.
+
+**Conclusion:** the true fix is the deferred **Follow-up #2 — a durable Raft
+log** — so that a restarted node reloads its committed DATA (and hence its
+committed frontier) rather than merely remembering a number that its data no
+longer backs. Until then the 29-key RED of §6.1 stands as the campaign's
+open defect.
+
+Note for future attempts: this codebase has already tripped this trap once.
+`design/ENDURANCE-EXTREME-WGL-POSTMORTEM-2026-12-14.md` §8.6 records a prior
+"observed-committed watermark" attempt that livelocked the live 5-node test
+cluster, with the standing instruction *"Do not re-attempt the watermark
+shape without a mechanism for the observation to expire"* (carried in the G8
+spec §1 and `design/KNOWN-ISSUE-RESIDUAL-HOLLOW-NODE.md`). A persistent
+watermark can **never** expire — §6.4's rejection is that warning vindicated
+in a new shape.
+
+**Revert state (this tree):** all fix code removed (`CommitWatermarkStore`,
+`FileCommitWatermarkStore`, the `RaftNodeImpl`/`RaftNode`/both-behavior
+changes, the `NodeMain` opt-in wiring, the compose `node.dataDir` opt-in, and
+the discriminator test) — the tree is back to `50a95c9`, the pre-fix baseline
+(the 29-key RED configuration). Verification: module + reactor gates re-run
+GREEN after the revert (`raftcache-server` **617 tests, 0 failures, 0
+errors** — the 620 gate minus the 3 deleted discriminator tests;
+core/client/cli/server all SUCCESS). Full record:
+`design/ENDURANCE-STORM-POSTMORTEM-2026-12-15.md`.
