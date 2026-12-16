@@ -265,8 +265,10 @@ that makes it unelectable.
 **Conclusion:** the true fix is the deferred **Follow-up #2 — a durable Raft
 log** — so that a restarted node reloads its committed DATA (and hence its
 committed frontier) rather than merely remembering a number that its data no
-longer backs. Until then the 29-key RED of §6.1 stands as the campaign's
-open defect.
+longer backs. Spec (design, RED→GREEN plan, acceptance criteria incl. the
+throughput/election-storm guards learned from this rejection):
+`design/FOLLOWUP-2-DURABLE-RAFT-LOG-SPEC.md`. Until it lands, the 29-key RED
+of §6.1 stands as the campaign's open defect.
 
 Note for future attempts: this codebase has already tripped this trap once.
 `design/ENDURANCE-EXTREME-WGL-POSTMORTEM-2026-12-14.md` §8.6 records a prior

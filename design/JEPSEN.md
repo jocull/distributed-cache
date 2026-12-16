@@ -445,3 +445,53 @@ all fixed in the product (#4 closeout-GREEN; #5 and #6's closeout is the post-#6
    fresh cluster, test version `794dfc4`): GREEN — `:linearizability {:valid? true}`,
    `:failures []`, zero `:fail` (read 245048 ok / 0 fail; write 243607 ok / 0 fail;
    248 nemesis ops; 5400 s). Run 4's 3 wounds (keys 83/84/98) → 0. Postmortem §10.**
+**Status (2026-12-15/16): the top of the stress ladder — `endurance-storm` — is
+RED, and its first fix attempt was rejected by the decisive re-run.**
+The campaign suite landed (`50a95c9`): `storm-smoke` GREEN (163.9 ops/s at a
+240 target, incl. the new `:compound-kill` phase), then the full
+`endurance-storm` (200 keys / 240 target / 45 restart rotations / 75 min,
+~491k `:ok` ops, 108.8 ops/s, zero `:fail`, no OOM) RED'd on **29** keys, all
+one shape — a committed write followed by a later read serving the **stale
+pre-write** value (write 708 → read 248).
+- **#7 (RESTARTED-VOTER COMMITTED-REFERENCE REGRESSION)** — a DISTINCT defect
+  at a distinct site from #6 (there: a FRESH voter rubber-stamped a hollow
+  leader; here: the RESTART path itself). Root cause (confirmed): the Raft
+  log is purely in-memory, so on restart `committedTermIndex` regresses to
+  `(0,0)`; the defect-#6 committed-index vote clause compares the candidate's
+  commit against the voter's **in-memory** committed point — 0 after a restart
+  — so the clause is a no-op that GRANTS any non-empty candidate. Decisive
+  evidence: write 708 committed @ 114073 (ACK 21:09:21.29, n1 term 544);
+  nemesis killed n3/n5/n4; they restarted empty and re-replicated to ≤ 114072;
+  node 2 (tail `(543,114072)`, BEHIND the frontier, honest in-memory committed
+  114072) won term 583 at 21:09:34.134 on the restarted n3+n4 rubber-stamps,
+  outvoting up-to-date node 1 (`(549,114206)`, which correctly refused on the
+  tail clause); node 2 served the stale 248 at 21:09:38.57.
+  **Fix ATTEMPTED (durable committed-frontier watermark, opt-in
+  `node.dataDir`): REJECTED.** It was discriminator- and gate-green
+  (`raftcache-server` 620/620, core 25/25, reactor 6/6, `negctl` PASS) and
+  the fresh-cluster re-run eliminated all 29 original failures — but a NEW key
+  (69, ABSENT from the RED set) still stale-read, and the cluster collapsed:
+  throughput 108.8 → 40.8 ops/s (−62%), 185k completions (vs 491k), ~20k
+  election terms over the 75-min run. Mechanism (verified in node logs): the
+  fix is asymmetric BY DESIGN — the voter holds `max(in-memory, durable
+  watermark)` (~185k) while the candidate honestly reports only in-memory
+  committed (`(0,0)` post-restart) — so after a mass kill every candidacy is
+  refused and every voter is armed: `vote term 20342 for node-5: grant=false
+  (candidate committed (0,0) vs own committed (5240, 184981))`. The asymmetry
+  cannot be repaired from the candidate side without letting a hollow node
+  claim data it lost (re-opening #6). This is the §8.6 warning of
+  `ENDURANCE-EXTREME-WGL-POSTMORTEM-2026-12-14.md` vindicated in a new shape:
+  a persistent watermark can **never** expire, so it is a liveness bomb under
+  mass restart. **Fix REVERTED** (tree back to `50a95c9`, post-revert gate
+  GREEN 617/617, cluster recreated clean) — the 29-key RED stands as the
+  campaign's open defect.**
+  **The real fix is Follow-up #2 — a durable Raft log** — so a restarted node
+  replays its committed DATA and its committed frontier is backed by entries
+  it actually holds; the defect-#6 rule then needs no change, and the
+  remembered-number trap is sidestepped entirely. Spec (goals, design options,
+  RED→GREEN plan, acceptance criteria):
+  `design/FOLLOWUP-2-DURABLE-RAFT-LOG-SPEC.md`. **Full record:**
+  `design/ENDURANCE-STORM-POSTMORTEM-2026-12-15.md` (run dirs
+  `jepsen/jepsen-data/endurance-storm/2026-12-15T16:03:57.628251685-05:00`
+  [RED] and `.../2026-12-15T23:09:51.00046924-05:00` [re-run]); campaign
+  state: `design/HIGHER-STRESS-STORM-SPEC.md` §5–6.

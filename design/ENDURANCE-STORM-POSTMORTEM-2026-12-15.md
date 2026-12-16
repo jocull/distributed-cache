@@ -288,7 +288,9 @@ server all SUCCESS).
 campaign's open defect. **Next:** the durable Raft log (Follow-up #2) — the
 only fix that makes a restarted node's committed frontier *backed by data it
 actually holds* — with the same closeout discipline (discriminator test,
-gates, `negctl`, fresh-cluster re-run) before it is considered closed.
+gates, `negctl`, fresh-cluster re-run) before it is considered closed. Spec
+(design, RED→GREEN plan, acceptance criteria, and the H2 total-loss stage it
+unblocks): `design/FOLLOWUP-2-DURABLE-RAFT-LOG-SPEC.md`.
 
 **Unchanged throughout (per the campaign rules):** the checker, the client,
 the nemesis effect functions, and `negctl` (the gate that RED'd here still
