@@ -9,9 +9,10 @@ The spec behind this harness is [`design/JEPSEN.md`](../design/JEPSEN.md).
 
 ## What it covers
 
-Eleven suites make up the standard `all` battery, plus three standalone
-long-duration soaks (each a 2½-2¾ h window, deliberately kept out of `all`).
-All run over the same 5-node cluster (`node1`–`node5`, quorum 3/5):
+Eleven suites make up the standard `all` battery, plus seven standalone
+endurance/storm suites (each ~7 min to 75 min, deliberately kept out of
+`all` — see `tests.clj` `long-suites`). All run over the same 5-node cluster
+(`node1`–`node5`, quorum 3/5):
 
 | suite             | shape                                    | faults injected                          |
 |-------------------|------------------------------------------|------------------------------------------|
@@ -30,6 +31,9 @@ All run over the same 5-node cluster (`node1`–`node5`, quorum 3/5):
 | `endurance`       | 5 keys, 20 ops/s, concurrency 10, ~195k data ops | **standalone**: 80 chaos rotations with 75 s holds (single + double kills at the thinnest 3/5 quorum, 2v3 partitions, churn bursts, isolations), ~2h45m — sustained consistency soak |
 | `endurance-hot`   | 50 keys, 120 ops/s (target), concurrency 10, ~500k data ops | **standalone**: the same 70-rotation chaos profile as `endurance` at ~6× the rate and 10× the key breadth, ~2h30m — pushes throughput, memory, and network under the 320 MB per-node heap ceiling |
 | `endurance-extreme` | 100 keys, 180 ops/s (target), concurrency 10, ~970k data ops | **standalone**: the highest-load soak — 2× the WGL-validated register surface of `endurance-hot` at 1.5× the pacing target under the same 75 s-hold chaos (50 rotations, every restart a forced snapshot install), ~1h30m — write count stays inside `endurance-hot`'s proven ~540k token budget |
+| `storm-smoke` | 200 keys, 240 ops/s (target), concurrency 10 | **standalone**: the exact `endurance-storm` profile shortened — 3 nemesis rotations (60 s holds, double-kill, 2v3 partition, the `:compound-kill` phase) under a 400 s limit (~7 min): proves clean termination and the compound phase before committing to the full run |
+| `endurance-storm` | 200 keys, 240 ops/s (target), concurrency 10 | **standalone**: the top of the stress ladder — 45 rotations of [kill a victim → hold 60 s → start] under a 75 min limit, with the new `nemesis-storm` chaos incl. the `:compound-kill` phase (a partitioned node killed while its partner holds a divergent minority tail). **RED 2026-12-15 — defect #7 (stale read after committed write), deferred: `design/FOLLOWUP-2-DURABLE-RAFT-LOG-SPEC.md`** |
+| `two-kill-storm` | 50 keys, 120 ops/s, concurrency 10 | **standalone**: the 2-kill (non-majority) boundary — 12 rotations of [kill node4+node5 → hold 60 s → start both] under a 30 min limit; safe by proof within one connected group. **RED 2026-12-16 — defect #8 (stale leader via split quorum-wipe), deferred: `design/AUTO-RECONNECT-SPEC.md` / F2 spec** |
 
 **Measured throughput on this host (2026-12-13):** `endurance-hot`'s **120 ops/s
 target achieves ~55 on this host** (55.28 ops/s measured over 9,003.7 s → 497,703

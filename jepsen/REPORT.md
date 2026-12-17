@@ -1,5 +1,15 @@
 # RaftCache Jepsen Report
 
+> **POINT-IN-TIME SNAPSHOT — as of 2026-12-15 (G8 closeout). Superseded in
+> part.** This report predates the 2026-12-15/16 higher-stress campaign: the
+> three suites added since — `storm-smoke` (GREEN), `endurance-storm`
+> (**RED, defect #7 — deferred**), `two-kill-storm` (**RED, defect #8 —
+> deferred**) — are NOT in the table below, and the "all 15 suites GREEN"
+> verdict reflects only this snapshot's suites. The current state of the
+> system is the defect ledger in `design/JEPSEN.md` §7 (defects #5–#8,
+> statuses and deferral decisions) — read that for the truth, this file for
+> the 2026-12-15 perf/consistency evidence.
+
 5-node Docker cluster (`node1`–`node5`), Jepsen 0.3.16.
 
 **Consistency bar:** WGL write-linearizability over the Knossos

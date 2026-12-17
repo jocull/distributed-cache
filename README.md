@@ -162,8 +162,13 @@ Where to read next
 - `DOCKER.md` — the cluster as a Docker Compose stack: build, up, CLI from host or container, failover, teardown
 - `SCOPE.md` — the signed-off scope, decisions log, and test-evidence tallies
 - `NETWORKING.md` — the wire protocol, its invariants, and the non-JVM client contract
+- `design/JEPSEN.md` — the Jepsen consistency gate: run plan, the **defect ledger
+  (#1–#8 with statuses and deferral decisions)**, and the pointer chain into every
+  campaign's post-mortem — read this first for the current state of consistency work
 - `design/` — the design record: client track (A/B/C/D), stress & chaos (S0–S6, H1),
-  the hardening plan, and the soak post-mortem
+  the hardening plan, the post-mortem series (one per incident, each with a status
+  banner), and the two deferred fix specs (`FOLLOWUP-2-DURABLE-RAFT-LOG-SPEC.md`,
+  `AUTO-RECONNECT-SPEC.md`)
 
 Development phases
 =====================

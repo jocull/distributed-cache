@@ -1,9 +1,12 @@
 # Multi-Module Split — Handoff Spec
 
-**Status:** **SPEC — ready to hand off.** No code changes yet. Single-module repo at
-98 main / 89 test files; every claim below was verified by command against the tree
-(appendix lists the evidence). Supersedes nothing; complements `REMOTE-CLIENT.md`
-and `OPERATIONS.md` (both need the §9/§12 touch-ups listed there).
+**Status:** **LANDED 2026-12-06** — all phases P0–P6 + the G4 consumer gate DONE;
+the repo is the four-module reactor (`raftcache-{core,client,server,cli}`) this
+spec describes. Phase-by-phase gate evidence and the spec deviations actually hit:
+`design/MULTI-MODULE-SPLIT-STATUS.md`. The body below is the as-specified design
+record (written pre-implementation, single-module repo at 98 main / 89 test files;
+every claim was verified by command against the tree — appendix lists the
+evidence). Supersedes nothing; complements `REMOTE-CLIENT.md` and `OPERATIONS.md`.
 
 **Why now.** The dependency graph is already a clean DAG — the split is a
 *reorganization*, not a decoupling project. The public client API
