@@ -575,10 +575,25 @@ different trigger, see below).
    the seam: `SocketChannelMiddleware` ("re-establishment is the node's own
    `connectWithTopology`/`connectTo` paths (auto-reconnect policy is a
    recorded follow-up, `NETWORKING.md` 6.1)") and `RaftNode` ("no
-   auto-reconnect; re-establishment is an explicit …"). Consequence, verified:
-   node-1/node-2's log tail stayed **`(2,2008)`** (marathon era: 5 keys incl.
-   key 5 = 352, 980 write tokens) for the entire 65-s window, and they
-   received **zero** AppendEntries from node-3 during the run.
+   auto-reconnect; re-establishment is an explicit …"). Mechanism, verified at
+   the code level: a socket in kernel retransmit limbo still accepts writes
+   (the bounded 128-frame outbound queue + drop-newest design —
+   `SocketChannelMiddleware` "dropped frames are safe to lose: raft traffic is
+   ack-gated and retransmitted" — retransmits over the *same* dead socket), so
+   no send error ever surfaces, the channel is never marked dead (the leader's
+   own log says as much: "Witness node-1 is not live (last ack …,
+   **dead=false**)"), and there is no re-dial path to trigger. Consequence,
+   verified: node-1/node-2's log tail stayed **`(2,2008)`** (marathon era: 5
+   keys incl. key 5 = 352, 980 write tokens) for the entire 65-s window, they
+   received **zero** AppendEntries from node-3 during the run, and node-1's
+   own log contains **zero dial/handshake/connection attempts to node-3** in
+   the whole window — the storm kept sending pre-votes to node-2 (live
+   channel) while the node-3 channel sat in limbo. Node-1's vote line at the
+   election records the split at the vote level: `vote term 4 for node-2:
+   grant=true (candidate log (2,2008) vs own log (2,2008); candidate committed
+   (2,2008) vs own committed (2,2008))` — the pair's *local* committed
+   frontier was still the pre-FLUSHALL `(2,2008)`, vs node-3's true
+   `(3,2025)`.
 4. **The FLUSHALL committed without the stale pair.** Routed to leader
    node-3, it committed on quorum {3,4,5} — the only quorum that excludes the
    frozen pair. Node-3's commit point is `(3,2025)`, covering the FLUSHALL
