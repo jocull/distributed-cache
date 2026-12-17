@@ -660,8 +660,11 @@ group nodes have cycled elections without a stable leader (terms 5 → 133+ by
 00:02 UTC; each new leader fails to commit and steps down — e.g. node-2
 "Became leader of term 14/24/33/…/127" between 22:04:14 and 22:04:37), and
 node-3 remains split, storming pre-votes at `(3,2247)`. A full
-`docker compose down`/`up` is required before any further run. Push of the 5
-unpushed commits is pending the user's unlocked ssh key.
+`docker compose down`/`up` is required before any further run. Push of the
+unpushed `finish`-branch commits is pending the user's unlocked ssh key.
+(Node logs for this window — the RED run, the marathon tail, and the post-run
+storm — were archived to the run dir's `node-logs/` on 2026-12-17 before the
+cluster teardown.)
 
 **Standing harness rule (2026-12-16, born of defect #8).** The "provably
 safe" shapes of §10.3 — including the 2-kill boundary — are safe **only on a

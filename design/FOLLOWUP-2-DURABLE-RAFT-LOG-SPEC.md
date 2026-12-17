@@ -2,7 +2,7 @@
 
 **Status:** SPEC — **DEFERRED / ON HOLD** (user decision, 2026-12-16). Not
 started; to be resumed only on the user's go-ahead. This is **Follow-up #2**
-of `design/SCOPE.md` (the user-deferred durable store), promoted to the active
+of `SCOPE.md` (repo root; the user-deferred durable store), promoted to the active
 campaign by the `endurance-storm` closeout: defect **#7** (stale-read-after-
 committed-write, 29 keys) is an **accepted known limitation** of the
 in-memory-log model (deferral decision + the n1–n5 election-mechanism
@@ -27,7 +27,7 @@ deferral now covers both the 3+-restart shape (#7) and the split 2-kill shape
   observation to expire."*
 - `design/STRESS-CHAOS.md` §5 (scope) and §6 stage **H2** — the disk-
   durability stage this work unblocks.
-- `design/SCOPE.md` Follow-up #2 — the original deferral and the clarified
+- `SCOPE.md` (repo root) Follow-up #2 — the original deferral and the clarified
   intent (data out of memory onto disk, consistent).
 
 ---
@@ -410,7 +410,7 @@ Follow-up #2":
 - `design/G8-APPLIED-STATE-CONSISTENCY-SPEC.md` (the adopt invariants F2
   relies on, unchanged)
 - `design/STRESS-CHAOS.md` §5 (durability scope), §6 (H2)
-- `design/SCOPE.md` Follow-up #2 (the deferral and clarified intent)
+- `SCOPE.md` (repo root) Follow-up #2 (the deferral and clarified intent)
 - Code: `RaftLogs.java`, `RaftNodeImpl.java` (`startInternal`,
   `seedFromSnapshotStore`), `RaftNodeBehaviorFollower.java`
   (`onAppendEntries` ack path, `onInstallSnapshot` S4, the vote gate
