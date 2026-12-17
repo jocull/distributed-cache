@@ -460,6 +460,14 @@ in a narrower, transient shape (25 stale reads in the post-heal storm window,
 no lost writes, converging) — the residual is the in-memory-log catch-up limit
 (defect #7 class), full closure pending the F2 durable log (deferred). See the
 #8 ledger entry below and `design/AUTO-RECONNECT-SPEC.md`.
+2026-12-17: **auto-reconnect A4 (boundedness + zero steady-state cost) LANDED —
+A1–A4 complete.** Fan-out cap (one dial per tick, round-robin), 100 ms bounded
+dial, §8.7 witness-warn rate-limit, no-new-threads + throughput A/B guard
+pinned; and the half-open re-dial heal (the stuck unbound handshake the
+episode test surfaced — a re-dial landing while the peer is half-open left a
+zombie that blocked the pair's next re-dial, so a partitioned old leader
+never heard the new term; now evicted after `NOT_LIVE_PERIOD` and the pair
+re-dials). Full suite 658/658 GREEN.
 **Standing harness rule (postmortem §10.4): the "provably safe" shapes hold
 only on a VERIFIED-healthy cluster (every node holds the frontier AND is
 reachable); "all 5 containers up" is not verification — after any aborted run

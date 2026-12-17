@@ -641,8 +641,15 @@ class RaftNodeBehaviorLeader extends RaftNodeBehavior {
                         // a mid-install peer at the epoch merely caps the commit (correct —
                         // the live quorum genuinely doesn't hold past it), never a tail.
                         if (!c.isCommitWitness(witnessNow) && !c.isCatchingUp(witnessNow)) {
-                            LOGGER.warn("{} Witness {} is not live (last ack {}, dead={}) - excluding from commit quorum",
-                                    self.getId(), witnessId, c.getLastEntriesAcknowledged(), c.isDead());
+                            // The exclusion is applied unconditionally (the quorum decision is
+                            // unchanged); only the WARN is rate-limited (spec §8.7, A4): one
+                            // per not-live transition + a periodic re-warn, not per-tick —
+                            // before this, the 28-minute defect-#8 split emitted this line
+                            // every ~50 ms heartbeat tick per excluded witness.
+                            if (c.shouldWarnWitnessExclusion(witnessNow)) {
+                                LOGGER.warn("{} Witness {} is not live (last ack {}, dead={}) - excluding from commit quorum",
+                                        self.getId(), witnessId, c.getLastEntriesAcknowledged(), c.isDead());
+                            }
                             return false;
                         }
                         if (!isPendingJoinNotAdmitted(witnessId)) {

@@ -8,7 +8,10 @@ import org.junit.jupiter.api.Test;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Random;
+import java.util.Set;
+import java.util.TreeSet;
 import java.util.function.Predicate;
+import java.util.stream.Collectors;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
@@ -29,7 +32,10 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
  *       re-dialed while it holds, and a LATER loss starts the ramp at the base again;</li>
  *   <li>convergence: a healed split's next dial lands within one backoff cap of the loss
  *       (spec §5.3: "≤ cap + handshake");</li>
- *   <li>full-mesh independence: each peer's slot is its own (spec §5.3).</li>
+ *   <li>full-mesh independence: each peer's slot is its own (spec §5.3);</li>
+ *   <li>A4 fan-out cap: a tick dials at most one peer (the others stay due for the next
+ *       tick — the cap staggers, it does not extend any peer's backoff), and the policy
+ *       itself spawns no threads under heavy ticking (spec A4: "no new threads").</li>
  * </ul>
  */
 class ReconnectPolicyTest {
@@ -200,7 +206,7 @@ class ReconnectPolicyTest {
     }
 
     @Test
-    void perPeerSlots_areIndependent_fullMesh() {
+    void perPeerSlots_areIndependent_andTheCapStaggersPeersAcrossTicks() {
         final NodeAddress p1 = new NodeAddress("p1");
         final NodeAddress p2 = new NodeAddress("p2");
         final long[] clock = {0L};
@@ -208,27 +214,102 @@ class ReconnectPolicyTest {
         final List<NodeAddress> healed = new ArrayList<>();
         final Predicate<NodeAddress> usable = a -> healed.contains(a);
 
+        // A4 FAN-OUT CAP: both peers are due at t=0, but the tick takes exactly one —
+        // p1 (first in order). p2's slot is left UNTOUCHED, so it is still due next tick.
         clock[0] = 0;
-        assertEquals(List.of(p1, p2), policy.tick(List.of(p1, p2), usable),
-                "both unlinked peers dial on the first step");
+        assertEquals(List.of(p1), policy.tick(List.of(p1, p2), usable),
+                "one dial per tick (A4 cap); the other due peer keeps its slot");
         clock[0] = 100;
-        assertEquals(List.of(p1, p2), policy.tick(List.of(p1, p2), usable));
-        // p1's link heals at 150 (usable from now on); p2 keeps its OWN schedule.
+        assertEquals(List.of(p1), policy.tick(List.of(p1, p2), usable),
+                "p1 due at 100 (its own slot); p2 still due but capped behind it");
+        // p1's link heals at 150 (usable from now on): its slot RESETS and it is
+        // suppressed; p2 — whose slot was never advanced, still due — takes the tick.
         healed.add(p1);
         clock[0] = 150;
-        assertEquals(List.of(), policy.tick(List.of(p1, p2), usable),
-                "p1 suppressed by its usable link; p2's slot (due 300) not yet due");
+        assertEquals(List.of(p2), policy.tick(List.of(p1, p2), usable),
+                "p1 suppressed + reset by its usable link; p2 (untouched slot) dials");
+        // p2 dials on its OWN schedule (slot 250 due at 300) — the peers' backoffs are
+        // independent (spec §5.3): p1's ramp never advanced p2, and the cap only chose
+        // WHO takes a tick, never WHEN a peer's own dial lands.
         clock[0] = 300;
         assertEquals(List.of(p2), policy.tick(List.of(p1, p2), usable),
                 "p2 dials on its own slot — the peers' backoffs are independent (spec §5.3)");
-        // p1's link drops again at 400: its RESET slot means an immediate base-ramp dial,
-        // while p2 (slot 700) is still inside its step.
+        // p1's link drops again at 400: its RESET slot means an immediate base-ramp dial;
+        // p2 (now inside its 500 slot) is gated.
         healed.remove(p1);
         clock[0] = 400;
-        assertEquals(List.of(p1), policy.tick(List.of(p1, p2), usable));
+        assertEquals(List.of(p1), policy.tick(List.of(p1, p2), usable),
+                "a fresh loss dials immediately, at the base (reset)");
+        // Both due at 700 (p1 at 500, p2 at 500): the cap gives the tick to p1 (order)
+        // and p2's slot is still untouched — it remains due for the next tick.
         clock[0] = 700;
-        assertEquals(List.of(p1, p2), policy.tick(List.of(p1, p2), usable),
-                "p1 at base+2·base (400+100=500 was due already) and p2 at its own 700");
+        assertEquals(List.of(p1), policy.tick(List.of(p1, p2), usable),
+                "both due, but one dial per tick (A4 cap)");
+        clock[0] = 750;
+        assertEquals(List.of(p2), policy.tick(List.of(p1, p2), usable),
+                "p1 gated by its own step; p2 — still due from before — takes this tick");
+    }
+
+    @Test
+    void atMostOneDialPerTick_evenWhenEveryPeerIsDue() {
+        final NodeAddress p1 = new NodeAddress("p1");
+        final NodeAddress p2 = new NodeAddress("p2");
+        final NodeAddress p3 = new NodeAddress("p3");
+        final long[] clock = {0L};
+        final ReconnectPolicy policy = new ReconnectPolicy(() -> clock[0], new Random(99));
+        final List<NodeAddress> all = List.of(p1, p2, p3);
+
+        // All three due at t=0: three consecutive ticks dial exactly one peer each, in
+        // order — each loser's slot left untouched (still due), never advanced.
+        assertEquals(List.of(p1), policy.tick(all, a -> false),
+                "tick 1: the first due peer takes the single dial slot (A4 cap)");
+        assertEquals(List.of(p2), policy.tick(all, a -> false),
+                "tick 2: the next due peer (its slot was never advanced)");
+        assertEquals(List.of(p3), policy.tick(all, a -> false),
+                "tick 3: the last one");
+        assertTrue(policy.tick(all, a -> false).isEmpty(),
+                "tick 4: all three slots are now inside their backoff — no dial");
+        // At t=100 all three are due again (each dialed at t=0 with a 100 ms slot):
+        // the cap STILL limits the tick to one dial — the anti-storm bound per peer
+        // holds, and a tick never stacks more than one blocking connect (spec A4).
+        clock[0] = BASE;
+        assertEquals(List.of(p1), policy.tick(all, a -> false),
+                "one dial per tick, even when every peer is due (A4 fan-out cap)");
+    }
+
+    @Test
+    void thePolicySpawnsNoThreads_evenUnderHeavyTicking() {
+        // Spec A4: "no new threads" — the policy is a pure state machine (map + injected
+        // clock + Random). Drive it hard (100k ticks over a 3-peer set, every peer
+        // persistently down — the widest possible dial schedule) and pin that none of
+        // the work it does creates a thread: no Timer, no executor, no scheduler. JVM
+        // housekeeping (GC/compiler threads) is filtered out by the name check — the
+        // pin is about the reconnection machinery, not the JDK runtime.
+        final Set<String> before = threadNames();
+        final NodeAddress p1 = new NodeAddress("p1");
+        final NodeAddress p2 = new NodeAddress("p2");
+        final NodeAddress p3 = new NodeAddress("p3");
+        final long[] clock = {0L};
+        final ReconnectPolicy policy = new ReconnectPolicy(() -> clock[0], new Random(3));
+        for (long t = 0L; t < 100_000L; t++) {
+            clock[0] = t;
+            policy.tick(List.of(p1, p2, p3), a -> false);
+        }
+        final Set<String> added = new TreeSet<>(threadNames());
+        added.removeAll(before);
+        final List<String> offenders = added.stream()
+                .filter(n -> n.contains("raft") || n.startsWith("socket-mw-") || n.contains("pool-")
+                        || n.startsWith("Timer-") || n.toLowerCase().contains("reconnect"))
+                .toList();
+        assertTrue(offenders.isEmpty(),
+                "100k policy ticks spawn no reconnection/raft threads (spec A4: no new threads) — offenders: " + offenders);
+    }
+
+    /** The live thread names (a stable, comparable set — names include a unique counter). */
+    private static Set<String> threadNames() {
+        return Thread.getAllStackTraces().keySet().stream()
+                .map(Thread::getName)
+                .collect(Collectors.toCollection(TreeSet::new));
     }
 
     /** The dial count in {@code [0, window]} for a persistent split, at the given jitter. */

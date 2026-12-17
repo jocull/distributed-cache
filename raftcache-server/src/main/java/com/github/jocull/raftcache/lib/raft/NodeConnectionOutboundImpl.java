@@ -48,6 +48,19 @@ class NodeConnectionOutboundImpl implements NodeConnectionOutbound {
     // continuously fresh and the exemption holds for the whole catch-up.
     static volatile Duration CATCH_UP_WINDOW = Duration.ofMillis(5000L);
 
+    // WITNESS-EXCLUSION RE-WARN PERIOD (spec §8.7, A4): how long after the last emitted
+    // "Witness … is not live — excluding from commit quorum" WARN for this peer another one
+    // may be emitted. One warn per not-live TRANSITION (the first exclusion of an episode)
+    // + a periodic re-warn while the exclusion persists (a split can last 28+ minutes — the
+    // defect-#8 run — and the exclusion must stay visible, not go silent), NOT per-tick:
+    // before this, the exclusion fired on every ~50 ms heartbeat tick per excluded witness
+    // (up to ~120 WARNs/s/node/peer — the spec §8.7 named flood). Thirty seconds keeps a
+    // 28-minute split at ~56 lines per excluded witness instead of ~33,000, while a fresh
+    // exclusion is always announced on its first tick. Package-visible (and volatile) so
+    // same-package unit tests can shrink it to milliseconds and restore it in a try/finally
+    // (same precedent as NOT_LIVE_PERIOD above).
+    static volatile Duration WITNESS_WARN_PERIOD = Duration.ofSeconds(30L);
+
     private String remoteNodeId;
     // True once an Introduction or AnnounceClusterTopology handler has been dispatched on this
     // connection. The bind those handlers perform (setRemoteNodeId) runs ASYNCHRONOUSLY on the
@@ -57,6 +70,12 @@ class NodeConnectionOutboundImpl implements NodeConnectionOutbound {
     // sender retransmit once the bind completes) apart from a true rogue that never introduced
     // (still fails closed). See the guard in receive() below.
     private boolean introductionDispatched = false;
+    // SEND-DIRECTION handshake stamp (see isStuckHandshake): the instant this connection first
+    // sent its Introduction. Only a dialer sets it (RaftNodeImpl#newConnection is the sole
+    // caller of sendIntroduction — an incoming connection never sends one, and neither does a
+    // B4 wire client), so the stuck-handshake rule below can never flag a client or an
+    // incoming link. EPOCH = never sent (the fail-closed default, like lastEntriesSent).
+    private Instant introductionSentAt = Instant.EPOCH;
     private TermIndex currentTermIndex = new TermIndex(0, 0L);
     // VERIFIED MATCH INDEX (endurance-hot WGL, 2026-12-13): the furthest (term,index) the
     // leader has VERIFIED this peer holds — advanced only by the leader's own verification
@@ -77,6 +96,12 @@ class NodeConnectionOutboundImpl implements NodeConnectionOutbound {
     // a connection that never had an install in flight is never "catching up" (fail-closed,
     // exactly like lastEntriesAcknowledged).
     private Instant lastSnapshotInstallActivity = Instant.EPOCH;
+    // WITNESS-EXCLUSION WARN STAMP (see shouldWarnWitnessExclusion / WITNESS_WARN_PERIOD):
+    // the instant this peer's exclusion WARN last went out, for rate-limiting (spec §8.7).
+    // Written by the leader's commit-quorum filter, read by the same filter — both on the
+    // node executor, like the other stamps on this object. Starts at the epoch: the first
+    // exclusion of an episode always warns (one warn per not-live transition).
+    private Instant lastWitnessExclusionWarn = Instant.EPOCH;
 
     private final NodeCommunicationReceiverProvider receiverProvider;
     private final ChannelMiddleware.ChannelSide channel;
@@ -151,6 +176,12 @@ class NodeConnectionOutboundImpl implements NodeConnectionOutbound {
     @Override
     public void setLastEntriesAcknowledged(Instant lastEntriesAcknowledged) {
         this.lastEntriesAcknowledged = lastEntriesAcknowledged;
+    }
+
+    /* package-private-for-test: lets same-package tests place the handshake stamp in the past
+       without a real sleep (same precedent as the NOT_LIVE_PERIOD shrink in the tests) */
+    void setIntroductionSentAt(Instant t) {
+        this.introductionSentAt = t;
     }
 
     // TODO: Initial lazy version, not very maintainable with growing number of message types
@@ -290,6 +321,14 @@ class NodeConnectionOutboundImpl implements NodeConnectionOutbound {
 
     @Override
     public void sendIntroduction(Introduction introduction) {
+        // Stamp the handshake start (the first Introduction on this connection is the dialer's
+        // own — a dialer re-introduces after a bind only if the pair re-handshakes from scratch,
+        // which is exactly when the stuck-clock should restart too). The guard keeps a null
+        // payload from resetting the stamp (a null send drops below in send(), but the
+        // handshake-attempt this connection made still stands).
+        if (introduction != null && introductionSentAt.equals(Instant.EPOCH)) {
+            introductionSentAt = Instant.now();
+        }
         send(introduction);
     }
 
@@ -423,8 +462,26 @@ class NodeConnectionOutboundImpl implements NodeConnectionOutbound {
     }
 
     @Override
+    public boolean isStuckHandshake(Instant now) {
+        // The handshake is stuck when this connection SENT its Introduction (a dialer — an
+        // incoming link or a B4 wire client never does, so both stay protected) but is STILL
+        // unbound after the not-live period: the peer was half-open when the re-dial landed,
+        // so the Introduction or the announce reply was dropped and the bind ran on neither
+        // side. Such a link is skipped by the send loop (no remoteNodeId) and can never
+        // deliver raft messages; reporting it notLive is what frees hasUsableConnectionTo to
+        // schedule the pair's next re-dial, and with both sides up that bind completes.
+        // In-flight is protected: a healthy bind is one round trip, far inside the window.
+        return remoteNodeId == null
+                && !introductionSentAt.equals(Instant.EPOCH)
+                && introductionSentAt.plus(NOT_LIVE_PERIOD).isBefore(now);
+    }
+
+    @Override
     public boolean notLive(Instant now) {
         if (isDead()) {
+            return true;
+        }
+        if (isStuckHandshake(now)) {
             return true;
         }
         // A connection that has NEVER acknowledged is not a "was-healthy-then-silent" limbo —
@@ -465,5 +522,19 @@ class NodeConnectionOutboundImpl implements NodeConnectionOutbound {
         // and is excluded (and, on the same five-second horizon, evicted/re-dialed by the
         // not-live discipline) — the exemption never outlives the connection's own liveness.
         return lastSnapshotInstallActivity.plus(CATCH_UP_WINDOW).isAfter(now);
+    }
+
+    @Override
+    public boolean shouldWarnWitnessExclusion(Instant now) {
+        // Rate-limited per spec §8.7: the FIRST exclusion of an episode (the stamp at the
+        // epoch) always warns, then at most one WARN per WITNESS_WARN_PERIOD while the
+        // exclusion persists. The decision + the stamp move together (the caller invokes
+        // this only when it is about to log the exclusion), on the node executor with the
+        // other stamps on this object — simple comparison, like isCatchingUp above.
+        if (now.minus(WITNESS_WARN_PERIOD).isAfter(lastWitnessExclusionWarn)) {
+            lastWitnessExclusionWarn = now;
+            return true;
+        }
+        return false;
     }
 }

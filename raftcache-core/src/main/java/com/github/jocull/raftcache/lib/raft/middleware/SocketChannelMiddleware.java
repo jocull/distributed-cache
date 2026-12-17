@@ -107,14 +107,18 @@ public class SocketChannelMiddleware implements ChannelMiddleware, AutoCloseable
      * ({@code RaftNodeImpl#reconnectPeers}), so an unbounded connect freezes the WHOLE node:
      * heartbeats stop, peer handshakes stall ("introduction still in flight"), pre-vote
      * replies go late and are dropped — the 2026-12-17 A3 staging, where one staged 2v3
-     * partition held the majority side leaderless for 30+ minutes. 200 ms is ≫ a healthy
-     * in-cluster dial (single-digit milliseconds on the docker bridge) and ≪ the 2 s
-     * backoff cap, so a failed dial stays a cheap "one dial per step" (spec §5.3,
-     * {@code design/AUTO-RECONNECT-SPEC.md}); a {@code SocketTimeoutException} is an
-     * {@code IOException}, so it takes the same failure path as any other connect fault.
-     * Re-tune per spec §8.6 for a real WAN before any multi-host claim.
+     * partition held the majority side leaderless for 30+ minutes. 100 ms (A4 trim from
+     * 200, 2026-12-17) is ≫ a healthy in-cluster dial (single-digit milliseconds on the
+     * docker bridge) and ≪ the follower election timeout (150–300 ms,
+     * {@code RaftNodeBehaviorFollower}), so even a failed re-dial dial — at most one per
+     * tick ({@code ReconnectPolicy.MAX_DIALS_PER_TICK}) — blocks the node executor too
+     * briefly to starve a heartbeat or a pre-vote reply; a {@code SocketTimeoutException}
+     * is an {@code IOException}, so it takes the same failure path as any other connect
+     * fault. A failed dial stays a cheap "one dial per step" (spec §5.3,
+     * {@code design/AUTO-RECONNECT-SPEC.md}). Re-tune per spec §8.6 for a real WAN
+     * before any multi-host claim.
      */
-    static final int CONNECT_TIMEOUT_MS = 200;
+    static final int CONNECT_TIMEOUT_MS = 100;
 
     /**
      * How many encoded frames may wait in a connection's outbound queue. It bounds memory

@@ -136,6 +136,45 @@ class AutoReconnectEvictionTest {
                 "a healthy pair must never be declared notLive");
     }
 
+    @Test
+    void notLive_stuckHandshake_sentIntroUnboundPastThePeriod_isNotLive_theInFlightAndClientsAreNot() {
+        final NodeAddress remote = new NodeAddress("remote");
+        final Instant ref = Instant.EPOCH.plus(Duration.ofSeconds(1_000L));
+
+        // A connection that never sent an Introduction (an incoming link, or an unbound B4
+        // wire client) is never stuck, whatever its age — spec §8.5.
+        assertFalse(newConnection(new FakeChannelSide(remote), null, Instant.EPOCH)
+                        .isStuckHandshake(ref.plus(Duration.ofHours(1L))),
+                "a connection that never sent an Introduction is never stuck, whatever the age");
+
+        // Sent, unbound, FRESH: in flight, not stuck — and therefore not notLive (evicting
+        // it would tear down a live bind, the §8.1 shape the A2/A3 work pinned).
+        final NodeConnectionOutboundImpl inFlight = newConnection(new FakeChannelSide(remote), null, Instant.EPOCH);
+        inFlight.sendIntroduction(new Introduction("self", new NodeAddress("self-addr"), new com.github.jocull.raftcache.lib.raft.messages.TermIndex(1, 1L)));
+        assertFalse(inFlight.isStuckHandshake(Instant.now()), "an in-flight handshake is never stuck");
+        assertFalse(inFlight.notLive(Instant.now()),
+                "an in-flight handshake is not notLive — its bind may still land");
+
+        // Sent, unbound, stalled PAST the period: stuck (the A4 half-open re-dial zombie —
+        // the re-dial landed while the peer was half-open, so the bind ran on neither side).
+        // Same boundary discipline as the staleness pin above.
+        final NodeConnectionOutboundImpl stuck = newConnection(new FakeChannelSide(remote), null, Instant.EPOCH);
+        stuck.sendIntroduction(new Introduction("self", new NodeAddress("self-addr"), new com.github.jocull.raftcache.lib.raft.messages.TermIndex(1, 1L)));
+        stuck.setIntroductionSentAt(ref);
+        assertFalse(stuck.isStuckHandshake(ref.plus(NodeConnectionOutboundImpl.NOT_LIVE_PERIOD.minusMillis(1L))),
+                "inside the not-live period a stalled handshake is still in flight");
+        assertTrue(stuck.isStuckHandshake(ref.plus(NodeConnectionOutboundImpl.NOT_LIVE_PERIOD.plusMillis(1L))),
+                "a handshake stalled beyond the not-live period is stuck (the A4 half-open zombie)");
+        assertTrue(stuck.notLive(ref.plus(NodeConnectionOutboundImpl.NOT_LIVE_PERIOD.plusMillis(1L))),
+                "a stuck handshake is notLive — that is what frees hasUsableConnectionTo");
+
+        // Bound (the handshake completed): never stuck, whatever the age or the acks.
+        final NodeConnectionOutboundImpl bound = newConnection(new FakeChannelSide(remote), "peer", Instant.EPOCH);
+        bound.setIntroductionSentAt(ref);
+        assertFalse(bound.isStuckHandshake(ref.plus(Duration.ofHours(1L))),
+                "a completed bind is never stuck, whatever the age");
+    }
+
     private static FakeChannelSide dead(NodeAddress address) {
         final FakeChannelSide side = new FakeChannelSide(address);
         side.dead = true;
@@ -219,6 +258,56 @@ class AutoReconnectEvictionTest {
                 "the interface default must report not-catching-up for channel-less stubs");
     }
 
+    // ---- the witness-exclusion WARN rate limit (spec §8.7, A4) ----
+    // The defect-#8 run's 28-minute split emitted the "Witness … is not live" WARN every
+    // ~50 ms heartbeat tick per excluded witness. Spec §8.7: one warn per not-live
+    // TRANSITION + a periodic re-warn, not per-tick. The exclusion itself (the quorum
+    // decision) is applied unconditionally — only the log line is gated.
+
+    @Test
+    void shouldWarnWitnessExclusion_firstExclusionWarns_thenOnlyAfterTheRewarnPeriod() {
+        final NodeAddress remote = new NodeAddress("remote");
+        final NodeConnectionOutboundImpl peer = newConnection(new FakeChannelSide(remote), "peer", ACKED_ONCE);
+
+        // Synthetic time (no real waiting, no global constant mutation): the boundary is
+        // tracked against the constant itself, so a retune moves the pin.
+        final Duration period = NodeConnectionOutboundImpl.WITNESS_WARN_PERIOD;
+        final Instant t0 = Instant.EPOCH.plus(Duration.ofSeconds(1_000L));
+
+        assertTrue(peer.shouldWarnWitnessExclusion(t0),
+                "the FIRST exclusion of an episode always warns (one warn per not-live transition)");
+        assertFalse(peer.shouldWarnWitnessExclusion(t0.plusMillis(1L)),
+                "an exclusion 1 ms later is the SAME episode — suppressed (not per-tick)");
+        assertFalse(peer.shouldWarnWitnessExclusion(t0.plus(period.minusMillis(1L))),
+                "…and still suppressed one tick before the re-warn period lapses");
+        assertTrue(peer.shouldWarnWitnessExclusion(t0.plus(period.plusMillis(1L))),
+                "a PERSISTENT exclusion re-warns after the period (a 28-minute split must not go silent)");
+        assertFalse(peer.shouldWarnWitnessExclusion(t0.plus(period.plusMillis(2L))),
+                "…and the re-warn restarts the window (one warn per period, not per tick)");
+    }
+
+    @Test
+    void shouldWarnWitnessExclusion_isPerConnection_notSharedAcrossPeers() {
+        // The stamp is per-CONNECTION (the flood was per excluded witness): two excluded
+        // peers warn independently — one peer's re-warn must not suppress the other's first.
+        final NodeAddress remote = new NodeAddress("remote");
+        final NodeConnectionOutboundImpl p1 = newConnection(new FakeChannelSide(remote), "p1", ACKED_ONCE);
+        final NodeConnectionOutboundImpl p2 = newConnection(new FakeChannelSide(remote), "p2", ACKED_ONCE);
+        final Instant t0 = Instant.EPOCH.plus(Duration.ofSeconds(1_000L));
+        assertTrue(p1.shouldWarnWitnessExclusion(t0), "p1's first exclusion warns");
+        assertTrue(p2.shouldWarnWitnessExclusion(t0),
+                "p2's first exclusion warns too — the stamp is per connection, not global");
+    }
+
+    @Test
+    void shouldWarnWitnessExclusion_interface_default_is_true_for_channelless_stubs() {
+        // Stub-safety (NodeCommunicationState#shouldWarnWitnessExclusion): channel-less
+        // test doubles keep the pre-rate-limit per-exclusion logging exactly, preserving
+        // the pre-fix behavior (same precedent as isDead() / isCommitWitness() / notLive()).
+        assertTrue(StubConnection.INSTANCE.shouldWarnWitnessExclusion(Instant.now()),
+                "the interface default must keep logging every exclusion for channel-less stubs");
+    }
+
     // ---- node-level eviction: the flag-OFF / flag-ON split ----
 
     @Test
@@ -281,6 +370,54 @@ class AutoReconnectEvictionTest {
         }
     }
 
+    @Test
+    void flagOn_evictsTheStuckHandshake_notTheInFlightOne_notTheUnboundClient() {
+        try (final PassThruMiddleware middleware = new PassThruMiddleware();
+             final RaftManager raftManager = new RaftManager(new InMemoryTopologyDiscovery(), middleware)) {
+            final RaftNodeImpl node = (RaftNodeImpl) raftManager.newNode("A", new NodeAddress("A-addr"));
+
+            // The A4 half-open re-dial zombie: unbound (the Introduction never completed —
+            // the peer was half-open when the re-dial landed), sent by THIS node's dialer,
+            // stalled past the period. It must be evicted: otherwise hasNodeConnection keeps
+            // blocking the pair's re-dial forever, and a partitioned old leader never hears
+            // the new term (split-brain after the heal).
+            final FakeChannelSide stuckSide = new FakeChannelSide(new NodeAddress("B-addr"));
+            final NodeConnectionOutboundImpl stuck = newConnection(stuckSide, null, Instant.EPOCH);
+            stuck.sendIntroduction(new Introduction("A", new NodeAddress("A-addr"), new com.github.jocull.raftcache.lib.raft.messages.TermIndex(1, 1L)));
+            // The in-flight handshake: the same shape but FRESH — its bind may still land, so
+            // it must stay (tearing it down would loop the §8.1 double-dial).
+            final FakeChannelSide inFlightSide = new FakeChannelSide(new NodeAddress("C-addr"));
+            final NodeConnectionOutboundImpl inFlight = newConnection(inFlightSide, null, Instant.EPOCH);
+            inFlight.sendIntroduction(new Introduction("A", new NodeAddress("A-addr"), new com.github.jocull.raftcache.lib.raft.messages.TermIndex(1, 1L)));
+            // The unbound B4 wire client: never sends an Introduction, stale-looking ack —
+            // outside the policy entirely (spec §8.5). ACKED_ONCE keeps this the strong
+            // regression guard: dropping the bound gate of the limbo case would evict it.
+            final FakeChannelSide clientSide = new FakeChannelSide(new NodeAddress("D-addr"));
+            final NodeConnectionOutboundImpl client = newConnection(clientSide, null, ACKED_ONCE);
+            node.activeConnections.add(stuck);
+            node.activeConnections.add(inFlight);
+            node.activeConnections.add(client);
+
+            node.setAutoReconnect(true);
+            // Stale the zombie's handshake stamp (the package-private test hook — no real
+            // sleep, the same precedent as the NOT_LIVE_PERIOD shrink in the class header).
+            stuck.setIntroductionSentAt(
+                    Instant.now().minus(NodeConnectionOutboundImpl.NOT_LIVE_PERIOD).minusMillis(1L));
+            final List<NodeConnectionOutbound> evicted = node.evictUnusableConnections(true);
+
+            assertEquals(List.of((Object) stuck), evicted,
+                    "flag ON: exactly the stalled handshake is evicted (the in-flight bind and the client stay)");
+            assertTrue(stuckSide.closed, "the evicted zombie channel is torn down");
+            assertTrue(node.getActiveConnections().contains(inFlight),
+                    "the in-flight handshake stays — its bind may still land");
+            assertFalse(inFlightSide.closed, "the in-flight handshake's channel is untouched");
+            assertTrue(node.getActiveConnections().contains(client),
+                    "the unbound client stays (spec §8.5) — the bound gate of the limbo case and "
+                            + "the send stamp of the stuck case protect it");
+            assertFalse(clientSide.closed, "the unbound client's channel is untouched");
+        }
+    }
+
     // ---- the §1.3 structural block: eviction unblocks the re-dial ----
 
     @Test
@@ -318,6 +455,46 @@ class AutoReconnectEvictionTest {
             assertNotNull(replaced, "after eviction a new connection to the same remote can be established");
             assertTrue(nodeA.getActiveConnections().contains(replaced), "the replacement lands in the list");
             assertFalse(nodeA.getActiveConnections().contains(limbo), "the limbo channel is gone from the list");
+        }
+    }
+
+    @Test
+    void eviction_unblocksTheReDialBlockedByTheStuckHandshake() {
+        try (final PassThruMiddleware middleware = new PassThruMiddleware();
+             final RaftManager raftManager = new RaftManager(new InMemoryTopologyDiscovery(), middleware)) {
+            final RaftNodeImpl nodeA = (RaftNodeImpl) raftManager.newNode("A", new NodeAddress("A-addr"));
+            final RaftNode nodeB = raftManager.newNode("B", new NodeAddress("B-addr"));
+            middleware.addNode(nodeA).addNode(nodeB);
+
+            // The A4 zombie in the list: NOT dead (the half-open peer kept the transport up),
+            // never bound — hasNodeConnection reports "already connected" forever, so the
+            // re-dial must be blocked (the split-brain shape: node1's zombie to node3).
+            final NodeAddress bAddress = new NodeAddress("B-addr");
+            final FakeChannelSide zombieSide = new FakeChannelSide(bAddress);
+            final NodeConnectionOutboundImpl zombie = newConnection(zombieSide, null, Instant.EPOCH);
+            zombie.sendIntroduction(new Introduction("A", new NodeAddress("A-addr"), new com.github.jocull.raftcache.lib.raft.messages.TermIndex(1, 1L)));
+            zombie.setIntroductionSentAt(
+                    Instant.now().minus(NodeConnectionOutboundImpl.NOT_LIVE_PERIOD).minusMillis(1L));
+            nodeA.activeConnections.add(zombie);
+
+            final CompletionException blocked = assertThrows(CompletionException.class,
+                    () -> nodeA.connectTo(bAddress).join(),
+                    "a lingering stuck-handshake channel must keep blocking the re-dial");
+            assertTrue(blocked.getCause() instanceof IllegalStateException
+                            && String.valueOf(blocked.getCause().getMessage()).contains("already has a connection"),
+                    "the structural block must be the 'already has a connection' guard: " + blocked.getCause());
+
+            // Flag ON: the tick evicts the zombie (stuck past the period); the same
+            // connectTo now passes the guard by construction — the pair can re-dial.
+            nodeA.setAutoReconnect(true);
+            final List<NodeConnectionOutbound> evicted = nodeA.evictUnusableConnections(true);
+            assertEquals(List.of((Object) zombie), evicted);
+            assertTrue(zombieSide.closed);
+
+            final NodeConnectionOutbound replaced = nodeA.connectTo(bAddress).join();
+            assertNotNull(replaced, "after eviction the pair's re-dial can be established again");
+            assertTrue(nodeA.getActiveConnections().contains(replaced), "the replacement lands in the list");
+            assertFalse(nodeA.getActiveConnections().contains(zombie), "the zombie is gone from the list");
         }
     }
 

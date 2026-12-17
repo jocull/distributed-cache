@@ -229,7 +229,7 @@ class AutoReconnectRedialTest {
     // ---- the tick call sites: the leader's send pass and the follower's election timeout ----
 
     @Test
-    void leader_sendPath_flagOn_evictsAndRedialesTheLimboInOnePass() {
+    void leader_sendPath_flagOn_evictsTheLimbo_andRedialsOnePeerPerTick() {
         try (final PassThruMiddleware middleware = new PassThruMiddleware();
              final RaftManager raftManager = new RaftManager(new InMemoryTopologyDiscovery(), middleware)) {
             final RaftNodeImpl nodeA = (RaftNodeImpl) raftManager.newNode("L", new NodeAddress("L-addr"));
@@ -245,6 +245,9 @@ class AutoReconnectRedialTest {
             final RaftNodeBehaviorLeader leader = nodeA.convertToLeader();
 
             // L's link to B is the limbo; L has never linked C (a first-time full-mesh dial).
+            // Both need a re-dial — the A4 fan-out cap (ReconnectPolicy.MAX_DIALS_PER_TICK)
+            // gives the tick to exactly ONE of them; the other's slot stays untouched and
+            // it is still due on the next tick.
             final FakeChannelSide limboSide = new FakeChannelSide(new NodeAddress("B-addr"));
             final NodeConnectionOutboundImpl limbo = newConnection(limboSide, "B", ACKED_ONCE);
             nodeA.activeConnections.add(limbo);
@@ -256,18 +259,21 @@ class AutoReconnectRedialTest {
                     "the leader's send pass evicted the limbo channel");
             assertTrue(limboSide.closed, "the evicted limbo channel is torn down");
 
-            // The re-dial landed in the SAME pass and completed the handshake:
-            final List<NodeConnectionOutbound> toB = nodeA.getActiveConnections().stream()
-                    .filter(c -> c.getRemoteNodeAddress().equals(new NodeAddress("B-addr")))
-                    .toList();
-            assertEquals(1, toB.size(), "exactly one working link to B replaces the limbo");
-            assertBoundWithin(toB.get(0), "B", 2_000L);
-            // …and the full-mesh rule linked the never-linked peer C in the same tick:
-            final List<NodeConnectionOutbound> toC = nodeA.getActiveConnections().stream()
-                    .filter(c -> c.getRemoteNodeAddress().equals(new NodeAddress("C-addr")))
-                    .toList();
-            assertEquals(1, toC.size(), "a peer with no link at all gets its first dial (full mesh, spec §5.3)");
-            assertBoundWithin(toC.get(0), "C", 2_000L);
+            // The cap: the pass dialled exactly ONE of the two due peers (the first in
+            // order), and it completed the handshake over the real machinery:
+            assertEquals(1, connectionsTo(nodeA, "B-addr") + connectionsTo(nodeA, "C-addr"),
+                    "one re-dial per tick (A4 fan-out cap) — the other due peer is deferred, not dropped");
+            // …and the deferred peer lands on the NEXT pass (its slot was never advanced,
+            // so it is still due), while the first peer — now usable — is never re-dialed:
+            int extraPasses = 0;
+            while (connectionsTo(nodeA, "B-addr") + connectionsTo(nodeA, "C-addr") < 2 && extraPasses < 100) {
+                leader.appendEntries(RaftNodeBehaviorLeader.AppendEntriesTrigger.TIMEOUT);
+                extraPasses++;
+            }
+            assertEquals(1, connectionsTo(nodeA, "B-addr"),
+                    "exactly one working link to B — the limbo was replaced, no duplicate");
+            assertEquals(1, connectionsTo(nodeA, "C-addr"),
+                    "…and the full-mesh rule linked the never-linked peer C on a later tick (spec §5.3)");
         }
     }
 

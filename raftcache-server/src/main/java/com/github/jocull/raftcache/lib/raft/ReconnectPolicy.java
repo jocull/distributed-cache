@@ -4,7 +4,6 @@ import com.github.jocull.raftcache.lib.topology.NodeAddress;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
-import java.util.ArrayList;
 import java.util.Collection;
 import java.util.HashMap;
 import java.util.List;
@@ -24,13 +23,13 @@ import java.util.function.Predicate;
  * healed pair that later splits again starts at the base, not the cap).
  *
  * <p>State is in-memory and per-peer (spec §2: no persistent refusal state). The class is
- * a pure state machine — it does not dial; {@link #tick} returns the peers whose re-dial is
- * DUE and the caller enqueues {@code connectTo} for each (the dial itself — and its
- * failure — is the caller's, which is what makes "one dial per backoff step" observable and
- * testable). It is driven from the node executor (the leader's heartbeat tick, the
- * follower's election-timeout tick), so no locking is needed on {@link #peers} and no new
- * timer thread exists (spec A4: the policy checks on an existing tick, no new I/O beyond
- * the dial itself).
+ * a pure state machine — it does not dial; {@link #tick} returns the peer whose re-dial is
+ * DUE (at most {@link #MAX_DIALS_PER_TICK} per tick — the A4 fan-out cap) and the caller
+ * enqueues {@code connectTo} for it (the dial itself — and its failure — is the caller's,
+ * which is what makes "one dial per backoff step" observable and testable). It is driven
+ * from the node executor (the leader's heartbeat tick, the follower's election-timeout
+ * tick), so no locking is needed on {@link #peers} and no new timer thread exists (spec
+ * A4: the policy checks on an existing tick, no new I/O beyond the dial itself).
  *
  * <p>Threading: single-threaded by construction (the node executor). The injectable
  * {@link LongSupplier clock} and {@link Random} exist for the deterministic pins (the
@@ -61,6 +60,22 @@ final class ReconnectPolicy {
      */
     static volatile double JITTER_FRACTION = 0.5;
 
+    /**
+     * FAN-OUT CAP (A4, 2026-12-17): a single tick dials at most ONE peer. The dial is a
+     * bounded but BLOCKING connect ({@code SocketChannelMiddleware.CONNECT_TIMEOUT_MS})
+     * plus, only for a peer that accepts and then stalls, the 3 s handshake budget — and
+     * it runs on the node's single executor (spec §2: no reconnection threads). Without
+     * the cap, a tick with N due-but-down peers stacks N of those blocks back to back:
+     * at N &ge; 2 the tick blocks for ≥ 2 × the connect budget, which at/above the
+     * follower election timeout (150–300 ms, {@code RaftNodeBehaviorFollower}) delays the
+     * leader's heartbeat to its healthy quorum and can provoke spurious elections in the
+     * healthy subset. A peer the tick does not take is left UNTOUCHED — its slot is not
+     * advanced, so it is still due on the very next tick: the cap staggers peers across
+     * the ~50 ms tick cadence, it does not extend any peer's backoff (each peer's dial
+     * still costs exactly its own backoff step, spec §5.3).
+     */
+    static final int MAX_DIALS_PER_TICK = 1;
+
     /** One backoff slot per peer. Mutable; touched only on the node executor. */
     private static final class State {
         /** Epoch-ms after which the next dial is allowed. 0 = due immediately. */
@@ -84,8 +99,11 @@ final class ReconnectPolicy {
     }
 
     /**
-     * Advances the policy one tick for the node's peer set and returns the peers whose
-     * re-dial is DUE now (the caller dials exactly those, one dial each).
+     * Advances the policy one tick for the node's peer set and returns the peer whose
+     * re-dial is DUE now — at most {@link #MAX_DIALS_PER_TICK} (the A4 fan-out cap): the
+     * caller dials exactly that one, and only that peer's slot is advanced. A peer that
+     * is due but not taken keeps its slot UNTOUCHED, so it remains due on the very next
+     * tick (the cap staggers peers across ticks; it does not extend any peer's backoff).
      *
      * <p>For every peer a {@code hasUsableConnection} connection (bound, live, not
      * ack-stale — a completed handshake) resets the backoff slot and skips the dial: that
@@ -102,7 +120,8 @@ final class ReconnectPolicy {
     List<NodeAddress> tick(Collection<? extends NodeAddress> peerAddresses,
                            Predicate<? super NodeAddress> hasUsableConnection) {
         final long now = clockMillis.getAsLong();
-        final List<NodeAddress> due = new ArrayList<>();
+        int taken = 0;
+        NodeAddress dial = null;
         for (final NodeAddress remote : peerAddresses) {
             final State state = peers.computeIfAbsent(remote, r -> new State());
             if (hasUsableConnection.test(remote)) {
@@ -111,6 +130,13 @@ final class ReconnectPolicy {
                 // peer's slot is already zeroed, so this is a no-op on first contact.)
                 state.delay = 0L;
                 state.nextDialAt = 0L;
+                continue;
+            }
+            if (taken >= MAX_DIALS_PER_TICK) {
+                // This tick's dial slot(s) are already taken: leave this peer's slot
+                // untouched — it is still DUE on the next tick, and its backoff is not
+                // extended by the peer(s) ahead of it (MAX_DIALS_PER_TICK staggers, it
+                // does not back off).
                 continue;
             }
             if (now < state.nextDialAt) {
@@ -122,9 +148,10 @@ final class ReconnectPolicy {
             state.delay = Math.min(base * 2L, BACKOFF_CAP_MS);
             LOGGER.debug("Re-dial of {} due (delay {} ms, next no earlier than {})",
                     remote.getAddress(), delay, state.nextDialAt);
-            due.add(remote);
+            dial = remote;
+            taken++;
         }
-        return due;
+        return dial == null ? List.of() : List.of(dial);
     }
 
     /** Uniform in {@code [delay · (1 − JITTER_FRACTION), delay]} (exact when the fraction is 0). */

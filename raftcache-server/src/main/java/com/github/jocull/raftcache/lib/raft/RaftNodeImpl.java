@@ -346,8 +346,12 @@ class RaftNodeImpl implements RaftNode {
      * A link to this address this node can currently USE: not dead and live (not
      * {@code notLive} — the A1 predicate; channel-less test stubs report live via the
      * interface default). A never-acked, in-flight handshake link counts (its
-     * {@code lastEntriesAcknowledged} is the epoch and can never be notLive), so a
-     * handshake in progress already suppresses a redundant re-dial of the same peer.
+     * {@code lastEntriesAcknowledged} is the epoch and the stuck-handshake branch of
+     * {@code notLive} has not yet elapsed), so a handshake in progress already suppresses
+     * a redundant re-dial of the same peer — but only while it is in flight: a handshake
+     * STALLED beyond the not-live period (the A4 half-open re-dial shape) is not usable,
+     * which is what lets the policy schedule the pair's next re-dial instead of blocking on
+     * the zombie forever.
      */
     private boolean hasUsableConnectionTo(NodeAddress remote) {
         final Instant now = Instant.now();
@@ -485,11 +489,16 @@ class RaftNodeImpl implements RaftNode {
             activeConnections.removeIf(c -> {
                 final boolean dead = includeDead && c.isDead();
                 // The limbo case: bound (a replica, not an unbound B4 wire client) and
-                // not-live. Gated entirely on the policy flag, so a flag-OFF node never
-                // evicts a live-but-silent channel (the documented default is preserved).
+                // ack-stale, OR the stuck-handshake case (A4): a dialer's re-dial that landed
+                // while the peer was half-open — unbound, so the bound gate above would never
+                // reach it, and evicting it is what unblocks hasNodeConnection for the pair's
+                // next re-dial. The B4 wire client stays out of both (it never sends an
+                // Introduction, so isStuckHandshake is false — spec §8.5). Gated entirely on
+                // the policy flag, so a flag-OFF node never evicts a live-but-silent channel
+                // (the documented default is preserved).
                 final boolean notLive = policyOn
-                        && c.getRemoteNodeId() != null
-                        && c.notLive(now);
+                        && ((c.getRemoteNodeId() != null && c.notLive(now))
+                         || c.isStuckHandshake(now));
                 if (dead || notLive) {
                     evicted.add(c);
                 }
@@ -498,7 +507,9 @@ class RaftNodeImpl implements RaftNode {
         }
         for (final NodeConnectionOutbound c : evicted) {
             final String address = c.getRemoteNodeAddress().getAddress();
-            final String reason = c.isDead() ? "it could never deliver" : "ack-stale beyond the not-live period (limbo)";
+            final String reason = c.isDead() ? "it could never deliver"
+                    : c.getRemoteNodeId() == null ? "its handshake stalled (the introduction never completed)"
+                    : "ack-stale beyond the not-live period (limbo)";
             LOGGER.info("{} Evicting unusable connection to {} - {}; the peer must re-dial", id, address, reason);
             if (c instanceof NodeConnectionOutboundImpl impl) {
                 try {
@@ -535,15 +546,19 @@ class RaftNodeImpl implements RaftNode {
      * <p>Runs on the node executor (both call sites do), so {@link #newConnection} is
      * safe here exactly as in {@code connectWithTopology}. Each dial blocks this task for
      * at most the CONNECT budget ({@code SocketChannelMiddleware.CONNECT_TIMEOUT_MS},
-     * 200 ms) plus, only for a peer that accepts but stalls, the 3 s handshake budget —
+     * 100 ms) plus, only for a peer that accepts but stalls, the 3 s handshake budget —
      * the same established bootstrap discipline as {@code NodeMain}'s explicit
      * {@code connectTo}, and the spec's accepted cost ("one handshake per not-live peer
-     * per backoff step, ≤ 3 s budget"). The connect bound is what keeps a tick with
-     * several due-but-down peers from freezing the executor (the OOP S4 8.5 s leader
-     * freeze, and the 2026-12-17 A3 staging, where an UNBOUNDED connect to a
-     * DROP-partitioned peer kernel-retried for minutes and starved heartbeats,
-     * handshakes, and pre-vote replies on a healthy node — spec A4's
-     * "zero steady-state cost" pin in its blocking form).
+     * per backoff step, ≤ 3 s budget"). Two bounds keep the executor from freezing (the
+     * OOP S4 8.5 s leader freeze, and the 2026-12-17 A3 staging, where an UNBOUNDED
+     * connect to a DROP-partitioned peer kernel-retried for minutes and starved
+     * heartbeats, handshakes, and pre-vote replies on a healthy node — spec A4's
+     * "zero steady-state cost" pin in its blocking form): the connect budget is ≪ the
+     * follower election timeout (150–300 ms), so even a failed dial cannot delay a
+     * heartbeat past an election; and the policy's fan-out cap
+     * ({@code ReconnectPolicy.MAX_DIALS_PER_TICK}) dials at most ONE peer per tick, so a
+     * tick never stacks several of those blocks back to back (a tick with several
+     * due-but-down peers dials exactly one, and the rest stay due for the next ticks).
      *
      * @return the connections established by this tick (empty when the flag is OFF or no
      *         re-dial is due)

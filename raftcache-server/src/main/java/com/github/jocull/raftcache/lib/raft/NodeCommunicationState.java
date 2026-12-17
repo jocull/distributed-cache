@@ -114,11 +114,38 @@ public interface NodeCommunicationState {
     }
 
     /**
-     * True when this connection's peer can no longer deliver — either its transport is dead
-     * (see {@link #isDead()}) or it was healthy (it has acknowledged) and then went silent beyond
+     * Rate-limits the "Witness … is not live — excluding from commit quorum" WARN the
+     * leader's commit-quorum projection emits when it excludes this peer: {@code true} on
+     * the FIRST exclusion of an episode (one warn per not-live transition, spec §8.7) and
+     * again after the implementation's re-warn period (the periodic re-warn — a split can
+     * last 28+ minutes and the exclusion must stay visible, not go silent), {@code false}
+     * in between (the exclusion itself is applied regardless — this gates ONLY the log
+     * line, never the quorum decision). The defect-#8 run's 28-minute split produced a
+     * per-tick (~50 ms) WARN flood per excluded witness; this is the spec §8.7
+     * "rate-limited logging, not per-tick" requirement.
+     *
+     * <p>The caller invokes this once per exclusion of this connection per tick, on the
+     * node executor (the leader's commit path), so the stamp it maintains needs no
+     * synchronization beyond the other stamps on the connection.
+     *
+     * <p>Default true: interface stubs in tests (and other implementations without a
+     * transport) keep the pre-rate-limit per-exclusion logging exactly, preserving the
+     * pre-fix behavior (same precedent as {@link #isDead()} and {@link #isCommitWitness(Instant)}).
+     */
+    default boolean shouldWarnWitnessExclusion(Instant now) {
+        return true;
+    }
+
+    /**
+     * True when this connection's peer can no longer deliver — its transport is dead
+     * (see {@link #isDead()}); it was healthy (it has acknowledged) and then went silent beyond
      * a bounded not-live period (the "limbo" shape: kernel retransmit limbo / a healed network
      * split, where writes are accepted by the kernel, never delivered, and no error is ever
-     * surfaced, so {@code isDead()} stays false for the life of the channel).
+     * surfaced, so {@code isDead()} stays false for the life of the channel); or it is a STUCK
+     * handshake (see {@link #isStuckHandshake(Instant)}) — a re-dial that landed while the peer
+     * was half-open, whose Introduction/announce never completed, that the send loop skips
+     * (unbound) and that would otherwise count as "usable" and block the pair's next re-dial
+     * forever.
      *
      * <p>This generalizes {@link #isCommitWitness(Instant)}: the witness window (200 ms) is
      * tuned for the commit-quorum role, while the not-live period (seconds-scale, see
@@ -132,6 +159,27 @@ public interface NodeCommunicationState {
      * {@link #isDead()} and {@link #isCommitWitness(Instant)}).
      */
     default boolean notLive(Instant now) {
+        return false;
+    }
+
+    /**
+     * True when this connection is a STUCK handshake: the dialer sent its Introduction on it
+     * but the pair never bound (the peer was half-open or partitioned — the Introduction or
+     * the announce reply was dropped, so the bind ran on neither side). Such a link can never
+     * deliver raft messages (the send loop skips unbound connections) yet is not dead, so
+     * without this it would sit in the connection list indefinitely, count as "usable" and
+     * block the pair's next re-dial — a partitioned old leader that never hears the new term
+     * (the A4 half-open re-dial shape: re-dial during the seal, heal, split-brain).
+     *
+     * <p>In-flight handshakes are protected: a healthy bind completes in well under the
+     * not-live period (one round trip), so only a handshake stalled BEYOND it is stuck —
+     * the same seconds-scale window as the limbo case. Callers pass {@code now} so the
+     * check stays deterministic and testable.
+     *
+     * <p>Default false: interface stubs in tests (and the unbound B4 wire clients, which
+     * never send an Introduction) are never stuck — same precedent as {@link #notLive(Instant)}.
+     */
+    default boolean isStuckHandshake(Instant now) {
         return false;
     }
 

@@ -314,12 +314,53 @@ Runs: A3 `jepsen/jepsen-data/two-kill-storm/2026-12-17T12:17:01.457428568-05:00`
 defect-#8 RED `jepsen/jepsen-data/two-kill-storm/2026-12-16T16:34:43.377783855-05:00`
 (1 key — key 5 — the more severe split-permanence shape, now closed).
 
-**A4 — boundedness + performance (pending — next phase after A3 close).**
+**A4 — boundedness + performance — LANDED 2026-12-17.**
 Throughput guard on a healthy run (F2-spec A3 analogue): reconnection adds
 zero steady-state cost when the group is healthy (the predicate is checked on
 the existing heartbeat tick; no new threads, no new I/O beyond the existing
 frames). Re-measure if `NOT_LIVE_PERIOD` or the backoff constants are ever
 retuned.
+**Landed (2026-12-17):** (1) **fan-out cap** — `ReconnectPolicy.tick` dials
+at most `MAX_DIALS_PER_TICK = 1` peer per tick: the first due (iteration
+order) wins the slot and advances ≥ the base step, so a multi-peer outage
+round-robins across ticks instead of bursting every peer at once (the
+spec-§6 anti-storm bound, now at the policy level); (2) `CONNECT_TIMEOUT_MS`
+200 → **100 ms** (≫ a healthy dial, ≪ the follower election timeout
+`150 + random(151)` ms, so a failed dial cannot by itself push a healthy
+follower into an election); (3) **§8.7 rate-limited not-live logging** —
+per-connection `lastWitnessExclusionWarn` stamp + `WITNESS_WARN_PERIOD = 30 s`
+(package-visible, test-shrinkable), `NodeCommunicationState.
+shouldWarnWitnessExclusion(Instant)` (default true keeps stub behavior),
+gating only the `RaftNodeBehaviorLeader` witness WARN — a long split is
+~56 lines per excluded witness instead of ~33,000; (4) **no-new-threads
+pin + throughput A/B guard** (`AutoReconnectSteadyStateGuardTest`): a flag-ON
+healthy cluster spawns no reconnection threads across real heartbeat ticks,
+and a partition-heal episode spawns only the `socket-mw-*` connection daemons
+of the re-dialed pair, with writes at ≥ 90 % of flag-OFF throughput.
+**Episode-test discovery (the half-open re-dial):** a re-dial that lands
+while the peer is half-open leaves a *stuck handshake* — unbound (the
+Introduction/announce never completes), skipped by the send loop (no
+`remoteNodeId`), yet counted "usable", so the pair's next re-dial is
+structurally blocked (`hasNodeConnection`) and a partitioned OLD LEADER
+never hears the new term — split-brain after the heal (episode test RED).
+Fix (flag-gated, §8.5 client-safe): a SEND-direction `introductionSentAt`
+stamp in `NodeConnectionOutboundImpl` (set by the sole `sendIntroduction`
+caller — the dialer; an incoming link or a B4 wire client never sets it) +
+`NodeCommunicationState.isStuckHandshake(Instant)` (default false,
+stub-safe): unbound + Introduction sent + `NOT_LIVE_PERIOD` elapsed →
+`notLive`; `evictUnusableConnections` evicts it (the limbo case keeps its
+bound gate, so the unbound client stays out — the send stamp is what
+protects it) and that frees `hasNodeConnection` for the pair's next re-dial —
+with both sides up, the bind completes. In-flight handshakes are protected:
+a healthy bind is one round trip, far inside the window. **Pins:**
+`AutoReconnectEvictionTest` (now 18) — stuck vs in-flight vs client
+predicate pin, flag-ON eviction pin (exactly the stalled handshake, the
+fresh bind and the client stay), and the structural unblock pin (a zombie no
+longer blocks `connectTo` after the tick evicts it). **Gates:** full suite
+**658/658 GREEN** (the 647 A3 baseline + 11 A4 pins); the episode test is
+RED→GREEN — the log shows the intended chain: zombie evicted as "its
+handshake stalled (the introduction never completed)", re-dial binds, the
+old leader steps down, the single leader converges.
 
 ## 7. Tradeoffs (the decision-relevant differences vs F2)
 
