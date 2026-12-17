@@ -70,6 +70,28 @@ public interface NodeCommunicationState {
     }
 
     /**
+     * True when this connection's peer can no longer deliver — either its transport is dead
+     * (see {@link #isDead()}) or it was healthy (it has acknowledged) and then went silent beyond
+     * a bounded not-live period (the "limbo" shape: kernel retransmit limbo / a healed network
+     * split, where writes are accepted by the kernel, never delivered, and no error is ever
+     * surfaced, so {@code isDead()} stays false for the life of the channel).
+     *
+     * <p>This generalizes {@link #isCommitWitness(Instant)}: the witness window (200 ms) is
+     * tuned for the commit-quorum role, while the not-live period (seconds-scale, see
+     * {@code NodeConnectionOutboundImpl}) is tuned for the RECONNECTION role — large enough
+     * that a healthy pair flapping on a GC pause is never flagged, small enough that a healed
+     * split converges in a bounded time. Callers pass {@code now} so the check stays
+     * deterministic and testable.
+     *
+     * <p>Default false: interface stubs in tests (and other implementations without a
+     * transport) always report live, preserving the pre-fix behavior exactly (same precedent as
+     * {@link #isDead()} and {@link #isCommitWitness(Instant)}).
+     */
+    default boolean notLive(Instant now) {
+        return false;
+    }
+
+    /**
      * The furthest (term,index) at which the LEADER has verified this peer actually holds its
      * entries — a position the leader checked against its own log (a success ack reporting a
      * tail the leader contains, or a completed snapshot install up to the boundary). It starts

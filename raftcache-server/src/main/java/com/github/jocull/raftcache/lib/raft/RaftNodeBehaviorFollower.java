@@ -120,6 +120,18 @@ class RaftNodeBehaviorFollower extends RaftNodeBehavior {
         if (isTerminated()) {
             return;
         }
+        // Auto-reconnect (design/AUTO-RECONNECT-SPEC.md §5.1/§5.2, the follower-side
+        // equivalent): the election timeout firing is exactly the follower's signal that it is
+        // NOT receiving from the leader it believes in (a healthy follower's timer is reset by
+        // every 50 ms heartbeat and never fires). When the policy is ON, evict the unusable
+        // links this node holds (bound connections that are dead, or ack-stale beyond the
+        // not-live period) BEFORE the pre-vote fan-out below, so the stale links are gone from
+        // activeConnections — the "already has a connection" guard is unblocked for a re-dial
+        // (A2) and an incoming re-dial from the healed side lands cleanly instead of leaving
+        // this node holding a second, undeliverable link to the same remote. With includeDead
+        // false (the follower's pre-existing behavior is to NOT evict dead links — the leader
+        // owns that) and the policy flag gating the limbo case, a flag-OFF node is unchanged.
+        self.evictUnusableConnections(false);
         // Start (or re-start) a pre-vote round for term + 1. Grants start empty; our own
         // pre-vote is implicit and counted separately. Re-use the same election timer to
         // keep the round alive: if no majority of grants arrives before it fires, retry.

@@ -460,40 +460,19 @@ class RaftNodeBehaviorLeader extends RaftNodeBehavior {
             c.setLastEntriesSent(Instant.now());
         });
 
-        // Evict the connections the skip above found dead: they must leave the list, not just
-        // lose this pass.
-        //   (a) hasNodeConnection is address-based, so a lingering dead entry keeps its node
-        //       "already connected" forever and newConnection throws "Node ... already has a
-        //       connection" the moment the node re-dials (S6: the leader could never re-dial
-        //       9301 once its boot dial went dead); and
-        //   (b) a dead entry's stale (term, index) view poisons a NEW snapshot transfer
-        //       captured while the laggard gate still sees it (S6: transfer B was captured
-        //       with the zombie's index=0 view and advertised a 1332-entry gap to the live
-        //       re-dial that never got a chunk of it).
-        // Removal mirrors disconnectFromInternal: drop under the list monitor, close outside
-        // it, same instanceof guard so channel-less test stubs (isDead() defaults to false,
-        // so they are never selected here) are handled exactly as there.
-        final List<NodeConnectionOutbound> deadConnections = new ArrayList<>();
-        synchronized (self.activeConnections) {
-            self.activeConnections.removeIf(c -> {
-                final boolean dead = c.isDead();
-                if (dead) {
-                    deadConnections.add(c);
-                }
-                return dead;
-            });
-        }
-        for (final NodeConnectionOutbound c : deadConnections) {
-            LOGGER.info("{} Evicting dead connection to {} (it could never deliver; the peer must re-dial)",
-                    self.id, c.getRemoteNodeAddress().getAddress());
-            if (c instanceof NodeConnectionOutboundImpl impl) {
-                try {
-                    impl.close();
-                } catch (Throwable t) {
-                    LOGGER.warn("{} Tearing down the dead channel to {} failed", self.id, c.getRemoteNodeAddress().getAddress(), t);
-                }
-            }
-        }
+        // Evict the connections that can no longer deliver: the DEAD ones (always — this pass,
+        // not just this send: a lingering dead entry keeps the node "already connected" forever
+        // so newConnection throws "Node ... already has a connection" the moment the node
+        // re-dials (S6: the leader could never re-dial 9301 once its boot dial went dead), and
+        // its stale (term, index) view poisons a NEW snapshot transfer captured while the
+        // laggard gate still sees it — S6: transfer B was captured with the zombie's index=0
+        // view and advertised a 1332-entry gap to the live re-dial that never got a chunk), and
+        // — only when the auto-reconnect policy is ON — the LIMBO ones (dead OR ack-stale beyond
+        // the not-live period; the defect-#8 shape, where isDead() is false but the channel
+        // never delivers). The shared node method carries the removal discipline (drop under the
+        // list monitor, close outside it, the instanceof guard for channel-less stubs) and the
+        // flag-OFF zero-behavior-change guarantee (it evicts dead-only here, exactly as before).
+        self.evictUnusableConnections(true);
 
         // A connection with no replica identity (remoteNodeId == null) is NOT a replica:
         // the B4 wire client's first frame is a cache verb — no Introduction — so its

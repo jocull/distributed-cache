@@ -22,6 +22,20 @@ class NodeConnectionOutboundImpl implements NodeConnectionOutbound {
     // peer is excluded within one election-timeout band (150-300 ms).
     private static final Duration COMMIT_WITNESS_WINDOW = Duration.ofMillis(200L);
 
+    // NOT-LIVE PERIOD (design/AUTO-RECONNECT-SPEC.md §5.1): the bounded window after which a
+    // peer that HAS acknowledged and then gone silent is declared not-live (a "limbo" channel —
+    // kernel retransmit limbo / a healed split — or a persistent split). Deliberately a
+    // SEPARATE, LARGER constant than the 200 ms COMMIT_WITNESS_WINDOW above, which is tuned for
+    // the commit-quorum role and is a FLOOR here, not the value: the not-live period must be
+    // >> the 50 ms heartbeat cadence (a healthy follower acks every 50 ms, so staleness is a
+    // split/limbo signal, not an idle-cluster artifact) and >> the worst observed GC pause
+    // (a 2 s STW must not flap a healthy pair — spec §8.3), while staying << any test window
+    // that asserts a split still holds. Five seconds is the candidate order-of-seconds default.
+    // Package-visible (and volatile) so same-package unit tests can shrink it to a few
+    // milliseconds to exercise the eviction deterministically, and restore it in a try/finally
+    // (same precedent as RaftNodeBehaviorLeader's SNAPSHOT_RESEND_PACE_MS / COMPACTION_TRIGGER_ENTRIES).
+    static volatile Duration NOT_LIVE_PERIOD = Duration.ofMillis(5000L);
+
     private String remoteNodeId;
     // True once an Introduction or AnnounceClusterTopology handler has been dispatched on this
     // connection. The bind those handlers perform (setRemoteNodeId) runs ASYNCHRONOUSLY on the
@@ -387,5 +401,22 @@ class NodeConnectionOutboundImpl implements NodeConnectionOutbound {
         // starts at EPOCH, so a bound-but-never-acked connection fails the window too --
         // which is correct, since its tail is still unknown (the probe-first gate's target).
         return !isDead() && lastEntriesAcknowledged.plus(COMMIT_WITNESS_WINDOW).isAfter(now);
+    }
+
+    @Override
+    public boolean notLive(Instant now) {
+        if (isDead()) {
+            return true;
+        }
+        // A connection that has NEVER acknowledged is not a "was-healthy-then-silent" limbo —
+        // it is either still being established (the leader's probe-first handshake, where
+        // lastEntriesSent advances but lastEntriesAcknowledged stays at the epoch until the
+        // first ack lands) or an unbound client that never acks. Evicting either would tear
+        // down a live handshake, so the staleness test applies only to connections that have
+        // acknowledged at least once (the defect-#8 shape: healthy, then silent).
+        if (!lastEntriesAcknowledged.isAfter(Instant.EPOCH)) {
+            return false;
+        }
+        return lastEntriesAcknowledged.plus(NOT_LIVE_PERIOD).isBefore(now);
     }
 }

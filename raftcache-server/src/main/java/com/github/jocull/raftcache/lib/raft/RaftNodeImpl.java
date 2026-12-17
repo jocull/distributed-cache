@@ -14,6 +14,7 @@ import com.github.jocull.raftcache.lib.topology.TopologyDiscovery;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
+import java.time.Instant;
 import java.util.*;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ScheduledExecutorService;
@@ -81,6 +82,15 @@ class RaftNodeImpl implements RaftNode {
     // machine) and read on the node executor during the leader's onCacheRead dispatch,
     // AFTER the read entry committed and applied (reads-via-Raft, JEPSEN.md §6).
     private volatile Function<String, Object> cacheReader = null;
+
+    // Auto-reconnect (transport liveness) policy, design/AUTO-RECONNECT-SPEC.md §5.4.
+    // OPT-IN, DEFAULT OFF: when false the documented "a dead channel stays dead" behavior is
+    // preserved exactly (the leader evicts only dead connections; a limbo channel — isDead()
+    // false but never delivering — is never evicted, the NETWORKING.md §6.1 gap). When true,
+    // bound connections that are not-live (dead, or ack-stale beyond NOT_LIVE_PERIOD) are
+    // evicted by the node so they can be replaced and re-dialed (A1 eviction; A2 re-dial).
+    // volatile: set from outside the node executor (the harness / facade), read on it.
+    private volatile boolean autoReconnect = false;
 
     RaftNodeImpl(String id,
                  NodeAddress nodeAddress,
@@ -314,6 +324,63 @@ class RaftNodeImpl implements RaftNode {
                 LOGGER.warn("{} Tearing down the channel to {} failed", id, remote.getAddress(), t);
             }
         }
+    }
+
+    /**
+     * Evicts the connections this node can no longer use, from {@link #activeConnections}:
+     * <ul>
+     *   <li>When {@code includeDead} is true, DEAD connections ({@code isDead()}) are always
+     *       evicted — the leader's pre-existing behavior (a dead channel can never deliver, and
+     *       lingering it keeps {@link #hasNodeConnection} reporting "already connected" forever
+     *       and its stale tail poisons a new snapshot transfer — S6).</li>
+     *   <li>When the auto-reconnect policy is ON, bound connections that are NOT-LIVE
+     *       (dead, or that have acknowledged and then gone silent beyond
+     *       {@code NodeConnectionOutboundImpl.NOT_LIVE_PERIOD} — the defect-#8 "limbo" shape)
+     *       are evicted too, so the {@link #newConnection} "already has a connection" guard is
+     *       unblocked and the channel can be replaced. Unbound (B4 wire client) connections
+     *       ({@code remoteNodeId == null}) are always excluded — they are not raft peers and
+     *       their liveness is the client's own business (spec §8.5).</li>
+     * </ul>
+     *
+     * <p>When the policy is OFF and {@code includeDead} is false, this is a NO-OP (nothing is
+     * evicted), so a default-OFF node's behavior is unchanged on every call site — the
+     * flag-OFF zero-behavior-change guarantee (spec §5.4). Removal mirrors
+     * {@link #disconnectFromInternal}: drop under the list monitor, close OUTSIDE it, with the
+     * same instanceof guard so channel-less test stubs tear down cleanly. Returns the evicted
+     * connections (already removed and closed).
+     */
+    /* package-private-for-test */ List<NodeConnectionOutbound> evictUnusableConnections(boolean includeDead) {
+        final boolean policyOn = autoReconnect;
+        final Instant now = Instant.now();
+        final List<NodeConnectionOutbound> evicted = new ArrayList<>();
+        synchronized (activeConnections) {
+            activeConnections.removeIf(c -> {
+                final boolean dead = includeDead && c.isDead();
+                // The limbo case: bound (a replica, not an unbound B4 wire client) and
+                // not-live. Gated entirely on the policy flag, so a flag-OFF node never
+                // evicts a live-but-silent channel (the documented default is preserved).
+                final boolean notLive = policyOn
+                        && c.getRemoteNodeId() != null
+                        && c.notLive(now);
+                if (dead || notLive) {
+                    evicted.add(c);
+                }
+                return dead || notLive;
+            });
+        }
+        for (final NodeConnectionOutbound c : evicted) {
+            final String address = c.getRemoteNodeAddress().getAddress();
+            final String reason = c.isDead() ? "it could never deliver" : "ack-stale beyond the not-live period (limbo)";
+            LOGGER.info("{} Evicting unusable connection to {} - {}; the peer must re-dial", id, address, reason);
+            if (c instanceof NodeConnectionOutboundImpl impl) {
+                try {
+                    impl.close();
+                } catch (Throwable t) {
+                    LOGGER.warn("{} Tearing down the evicted channel to {} failed", id, address, t);
+                }
+            }
+        }
+        return evicted;
     }
 
     // endregion
@@ -573,6 +640,16 @@ class RaftNodeImpl implements RaftNode {
     @Override
     public SnapshotStore snapshotStore() {
         return snapshotStore;
+    }
+
+    @Override
+    public void setAutoReconnect(boolean enabled) {
+        this.autoReconnect = enabled;
+    }
+
+    @Override
+    public boolean autoReconnect() {
+        return autoReconnect;
     }
 
     @Override

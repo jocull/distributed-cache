@@ -66,10 +66,11 @@ public interface RaftNode {
      * connections, and the underlying channel is closed — on sockets this ends the peer side
      * of the wire link too, so the peer stops receiving from us as well. Local cleanup
      * semantics only: the node keeps operating with the remaining quorum and does NOT
-     * auto-reconnect; re-establishment is an explicit {@link #connectWithTopology()} or
-     * {@link #connectTo(NodeAddress)} (reconnect policy is a recorded follow-up,
-     * {@code NETWORKING.md} 6.1). Idempotent: disconnecting a connection that is already gone
-     * succeeds as a no-op.
+     * auto-reconnect by default; re-establishment is an explicit {@link #connectWithTopology()}
+     * or {@link #connectTo(NodeAddress)} unless the opt-in {@link #setAutoReconnect(boolean)
+     * auto-reconnect policy} (default OFF, {@code NETWORKING.md} 6.1) is enabled, in which case
+     * a dead/limbo channel is evicted and re-dialed by policy. Idempotent: disconnecting a
+     * connection that is already gone succeeds as a no-op.
      *
      * @param connection the outbound connection to close (as returned by
      *                   {@link #connectWithTopology()}/{@link #connectTo(NodeAddress)}, or a live
@@ -142,6 +143,39 @@ public interface RaftNode {
      */
     default SnapshotStore snapshotStore() {
         return null;
+    }
+
+    /**
+     * Enables the transport LIVENESS (auto-reconnect) policy for this node
+     * ({@code design/AUTO-RECONNECT-SPEC.md}): a peer connection that is dead, or that was
+     * healthy and then went silent beyond a bounded not-live period (the "limbo" shape — a
+     * healed or persistent network split), is evicted so it can be replaced and re-dialed,
+     * instead of staying a dead channel forever (the {@code NETWORKING.md} §6.1 gap and the
+     * defect-#8 root cause).
+     *
+     * <p><b>Default OFF</b> (the {@code snapshotStore} opt-in shape, F2-spec §5.5): the
+     * documented "a dead channel stays dead" behavior is preserved, so the partition ITs
+     * (N4/N5), the stage-D IT 7, and {@code RaftNodeDisconnectTest} keep their assertions
+     * untouched. A harness or suite that wants splits to heal themselves (the Jepsen
+     * {@code two-kill-storm} discriminator) turns this ON; the flag is the system under test.
+     *
+     * <p>The policy only ever SUPPLIES connectivity (eviction + re-dial); it adds no vote
+     * gate, no new wire message, and no persistent refusal state (spec §2).
+     *
+     * <p>Default is a no-op: {@link RaftNode} implementations that carry no transport policy
+     * (test doubles) simply never act on the flag.
+     */
+    default void setAutoReconnect(boolean enabled) {
+        // Intentionally empty: see above.
+    }
+
+    /**
+     * Whether the auto-reconnect (transport liveness) policy is enabled on this node. Default
+     * {@code false} (see {@link #setAutoReconnect(boolean)}): a dead or limbo channel stays
+     * dead — the documented {@code NETWORKING.md} §6.1 behavior.
+     */
+    default boolean autoReconnect() {
+        return false;
     }
 
     /**
