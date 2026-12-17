@@ -132,6 +132,9 @@ class RaftNodeBehaviorFollower extends RaftNodeBehavior {
         // false (the follower's pre-existing behavior is to NOT evict dead links — the leader
         // owns that) and the policy flag gating the limbo case, a flag-OFF node is unchanged.
         self.evictUnusableConnections(false);
+        // A2 (spec §5.3): the re-dial policy tick, on this same election-timeout tick —
+        // the follower's natural "I am isolated" signal. Flag-OFF this is a no-op.
+        self.reconnectPeers();
         // Start (or re-start) a pre-vote round for term + 1. Grants start empty; our own
         // pre-vote is implicit and counted separately. Re-use the same election timer to
         // keep the round alive: if no majority of grants arrives before it fires, retry.

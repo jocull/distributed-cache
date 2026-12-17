@@ -186,6 +186,20 @@ public final class NodeMain {
         // (e.g. the container name node1:9101 on the compose network).
         node = manager.newNode(config.id(), config.address());
 
+        // Auto-reconnect (transport liveness) policy, design/AUTO-RECONNECT-SPEC.md §5.4 —
+        // OPT-IN, default OFF (production behavior unchanged: a dead/limbo channel stays
+        // dead). The Jepsen harness and any suite that needs healed connectivity sets
+        // -Dnode.autoReconnect=true per node JVM (the same -D convention as
+        // -Dnode.awaitPeersBeforeStart above); the flag ON is the system under test for
+        // the defect-#8 RED→GREEN discriminator (two-kill-storm). Set here, before start(),
+        // so the node executor never reads it before it is written.
+        if (Boolean.getBoolean("node.autoReconnect")) {
+            node.setAutoReconnect(true);
+            LOGGER.info("auto-reconnect policy ENABLED (-Dnode.autoReconnect=true): "
+                            + "not-live connections are evicted and peers re-dialed on the "
+                            + "existing heartbeat / election-timeout ticks (design/AUTO-RECONNECT-SPEC.md)");
+        }
+
         // Phase 2 (Main.java:140-149) — peers from the D2 flags; self is already excluded
         // at parse time (skipped with a WARN), and the node is registered on its own
         // middleware so the server-side handshake resolves it.

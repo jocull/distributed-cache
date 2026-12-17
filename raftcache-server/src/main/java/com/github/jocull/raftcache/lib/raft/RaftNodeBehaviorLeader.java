@@ -473,6 +473,9 @@ class RaftNodeBehaviorLeader extends RaftNodeBehavior {
         // list monitor, close outside it, the instanceof guard for channel-less stubs) and the
         // flag-OFF zero-behavior-change guarantee (it evicts dead-only here, exactly as before).
         self.evictUnusableConnections(true);
+        // A2 (spec §5.3): the re-dial policy tick, on this same heartbeat tick — flag-OFF
+        // this is a no-op, so the send pass's behavior is unchanged by default.
+        self.reconnectPeers();
 
         // A connection with no replica identity (remoteNodeId == null) is NOT a replica:
         // the B4 wire client's first frame is a cache verb — no Introduction — so its

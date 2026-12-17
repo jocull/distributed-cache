@@ -92,6 +92,12 @@ class RaftNodeImpl implements RaftNode {
     // volatile: set from outside the node executor (the harness / facade), read on it.
     private volatile boolean autoReconnect = false;
 
+    // A2 re-dial policy state (per-peer backoff slots), design/AUTO-RECONNECT-SPEC.md §5.3.
+    // Touched ONLY on the node executor (reconnectPeers is called from the two existing
+    // executor ticks), so the policy's own state needs no locking. In-memory, per-peer,
+    // never persisted (spec §2: no persistent refusal state).
+    private final ReconnectPolicy reconnectPolicy = new ReconnectPolicy();
+
     RaftNodeImpl(String id,
                  NodeAddress nodeAddress,
                  TopologyDiscovery topologyDiscovery,
@@ -296,11 +302,108 @@ class RaftNodeImpl implements RaftNode {
 
     private NodeConnectionOutbound onNewConnection(ChannelMiddleware.ChannelSide incoming) {
         LOGGER.debug("{} Incoming connection from {}", id, incoming.getAddress());
+        if (autoReconnect) {
+            // A2 (design/AUTO-RECONNECT-SPEC.md §8.1, the double-dial race — pinned): an
+            // incoming re-dial meets this node's EXISTING link to the same remote.
+            // - INCOMING SUPERSEDES A NOT-LIVE OUTBOUND: a limbo existing link (isDead()
+            //   false but ack-stale, never delivering — the defect-#8 shape) is torn down,
+            //   so the new working link is the one and no limbo duplicate lingers (it would
+            //   block this node's own re-dial via hasNodeConnection and double-send).
+            // - THE LIVE ONE WINS THE BIND: if this node already holds a working link to
+            //   the remote, the incoming is a redundant re-dial — close it rather than
+            //   duplicate the wire. The dialer's side then dies (EOF), its own backoff
+            //   re-dials, and the pair converges on the live channel within one not-live
+            //   period + one dial step (bounded — spec §8.1).
+            // Flag OFF: none of this runs — the pre-existing "incoming is simply added"
+            // behavior is preserved exactly (spec §5.4 zero behavior change).
+            final NodeAddress remote = incoming.getAddress();
+            final NodeConnectionOutbound live = liveConnectionTo(remote);
+            if (live != null) {
+                LOGGER.info("{} Re-dial from {} arrived while a live link to it is held - the live one wins the bind; the incoming is closed",
+                        id, remote.getAddress());
+                evictNotLiveConnectionsTo(remote);
+                try {
+                    incoming.close();
+                } catch (Throwable t) {
+                    LOGGER.warn("{} Closing the redundant incoming channel from {} failed", id, remote.getAddress(), t);
+                }
+                return live;
+            }
+            evictNotLiveConnectionsTo(remote);
+        }
         final NodeConnectionOutbound connection = new NodeConnectionOutboundImpl(
                 fnReceiver -> CompletableFuture.runAsync(() -> fnReceiver.accept(behavior), nodeExecutor),
                 incoming);
         activeConnections.add(connection);
         return connection;
+    }
+
+    /**
+     * A link to this address this node can currently USE: not dead and live (not
+     * {@code notLive} — the A1 predicate; channel-less test stubs report live via the
+     * interface default). A never-acked, in-flight handshake link counts (its
+     * {@code lastEntriesAcknowledged} is the epoch and can never be notLive), so a
+     * handshake in progress already suppresses a redundant re-dial of the same peer.
+     */
+    private boolean hasUsableConnectionTo(NodeAddress remote) {
+        final Instant now = Instant.now();
+        synchronized (activeConnections) {
+            for (final NodeConnectionOutbound c : activeConnections) {
+                if (c.getRemoteNodeAddress().equals(remote)
+                        && !c.isDead()
+                        && !c.notLive(now)) {
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+
+    private NodeConnectionOutbound liveConnectionTo(NodeAddress remote) {
+        synchronized (activeConnections) {
+            for (final NodeConnectionOutbound c : activeConnections) {
+                if (c.getRemoteNodeAddress().equals(remote)
+                        && !c.isDead()
+                        && !c.notLive(Instant.now())) {
+                    return c;
+                }
+            }
+        }
+        return null;
+    }
+
+    /**
+     * A2 §8.1: tears down this node's not-live (limbo) links to one remote. Same removal
+     * discipline as {@link #evictUnusableConnections} (drop under the list monitor, close
+     * outside it, instanceof guard for channel-less stubs); the removal log is the
+     * per-transition one, shared with the eviction pass (spec §8.7 rate-limiting).
+     */
+    private void evictNotLiveConnectionsTo(NodeAddress remote) {
+        final Instant now = Instant.now();
+        final List<NodeConnectionOutbound> evicted = new ArrayList<>();
+        synchronized (activeConnections) {
+            activeConnections.removeIf(c -> {
+                final boolean evict = c.getRemoteNodeAddress().equals(remote)
+                        && !c.isDead()
+                        && c.notLive(now);
+                if (evict) {
+                    evicted.add(c);
+                }
+                return evict;
+            });
+        }
+        for (final NodeConnectionOutbound c : evicted) {
+            final String address = c.getRemoteNodeAddress().getAddress();
+            LOGGER.info("{} Evicting unusable connection to {} - ack-stale beyond the not-live period (limbo); the peer must re-dial",
+                    id, address);
+            if (c instanceof NodeConnectionOutboundImpl impl) {
+                try {
+                    impl.close();
+                } catch (Throwable t) {
+                    LOGGER.warn("{} Tearing down the evicted channel to {} failed", id, address, t);
+                }
+            }
+        }
     }
 
     private void disconnectFromInternal(NodeConnectionOutbound connection) {
@@ -381,6 +484,70 @@ class RaftNodeImpl implements RaftNode {
             }
         }
         return evicted;
+    }
+
+    /**
+     * A2 (design/AUTO-RECONNECT-SPEC.md §5.3): one tick of the re-dial policy, called right
+     * after {@link #evictUnusableConnections} from the SAME two existing ticks (the
+     * leader's send pass, the follower's election timeout) — no new timer, no new thread
+     * (spec A4), and the eviction that unblocks the re-dial (A1) runs in the same task, so
+     * the "already has a connection" guard is already clear when we dial.
+     *
+     * <p>Flag OFF (the default): a NO-OP — no policy, no dials; the documented "a dead
+     * channel stays dead" behavior and every existing assertion are unchanged (spec §5.4).
+     *
+     * <p>Flag ON: for every registered peer this node has no USABLE link to (no
+     * non-dead, live connection — an in-flight handshake counts, so a handshake in
+     * progress never gets a redundant dial), the policy's per-peer backoff decides
+     * whether a re-dial is DUE now (100 ms base → 2 s cap, jitter). A dial to a peer that
+     * is genuinely down fails (connection refused, or the 3 s handshake budget) and costs
+     * EXACTLY one dial per backoff step — bounded, and with no "is the peer down?" oracle
+     * (spec §5.3: a killed peer and a split peer are indistinguishable from the ack
+     * signal). A usable link to a peer RESETS its backoff slot: a healed pair is never
+     * re-dialed while its link holds (the stop condition), and a LATER loss of it starts
+     * the ramp at the base again, not the cap.
+     *
+     * <p>Runs on the node executor (both call sites do), so {@link #newConnection} is
+     * safe here exactly as in {@code connectWithTopology}; dialing blocks this task for
+     * at most the handshake budget — the same established bootstrap discipline as
+     * {@code NodeMain}'s explicit {@code connectTo}, and the spec's accepted cost
+     * ("one handshake per not-live peer per backoff step, ≤ 3 s budget").
+     *
+     * @return the connections established by this tick (empty when the flag is OFF or no
+     *         re-dial is due)
+     */
+    /* package-private-for-test */ List<NodeConnectionOutbound> reconnectPeers() {
+        if (!autoReconnect) {
+            return List.of();
+        }
+        final List<NodeAddress> peers = clusterTopology.getTopology().stream()
+                .map(NodeIdentifier::getNodeAddress)
+                .filter(addr -> !addr.equals(nodeAddress))
+                .distinct()
+                .collect(Collectors.toList());
+        final List<NodeConnectionOutbound> dialed = new ArrayList<>();
+        for (final NodeAddress remote : reconnectPolicy.tick(peers, this::hasUsableConnectionTo)) {
+            try {
+                dialed.add(newConnection(remote));
+                LOGGER.info("{} Re-dialed {} (auto-reconnect policy)", id, remote.getAddress());
+            } catch (final IllegalStateException e) {
+                // A non-dead connection to this peer appeared between the tick and the dial
+                // (a raced accept): the live one wins the bind (spec §8.1) and the slot the
+                // tick already scheduled is exactly the next attempt.
+                LOGGER.debug("{} Re-dial of {} skipped - the existing link wins the bind: {}",
+                        id, remote.getAddress(), e.getMessage());
+            } catch (final Throwable t) {
+                // A dial to a genuinely DOWN peer fails (connection refused, or the 3 s
+                // handshake budget elapses). That is exactly the cost the policy budgets —
+                // "one dial per backoff step" (spec §5.3): no oracle, no retry storm. The
+                // slot the tick already scheduled gates the next attempt. It must NOT
+                // propagate: this tick runs inside the leader's heartbeat / the follower's
+                // election-timeout task, and an escape would kill the rescheduling loop.
+                LOGGER.warn("{} Re-dial of {} failed (the peer is down or unreachable; the backoff schedules the next attempt): {}",
+                        id, remote.getAddress(), t.toString());
+            }
+        }
+        return dialed;
     }
 
     // endregion
