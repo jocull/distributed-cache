@@ -448,7 +448,11 @@ all fixed in the product (#4 closeout-GREEN; #5 and #6's closeout is the post-#6
 **Status (2026-12-15/16): the top of the stress ladder — `endurance-storm` — is
 RED (defect #7), a KNOWN LIMITATION — DEFERRED 2026-12-16 (accepted as an
 in-memory-log-model limitation; the fix, Follow-up #2, is on hold pending
-go-ahead). Its first fix attempt was rejected by the decisive re-run.**
+go-ahead). Its first fix attempt was rejected by the decisive re-run.
+2026-12-16: the 2-kill boundary test `two-kill-storm` RED'd as a NEW defect —
+**defect #8** (stale leader via split quorum-wipe; root cause chain: leaked
+marathon partition + no-auto-reconnect gap + F2 quorum-wipe). The live cluster
+is in a post-RED election storm and needs a full reset before further runs.**
 The campaign suite landed (`50a95c9`): `storm-smoke` GREEN (163.9 ops/s at a
 240 target, incl. the new `:compound-kill` phase), then the full
 `endurance-storm` (200 keys / 240 target / 45 restart rotations / 75 min,
@@ -475,7 +479,10 @@ pre-write** value (write 708 → read 248).
   (recently-restarted) nodes, one of them a behind candidate** (a behind
   candidate's votes come only from low-state voters; 3 votes need 3 of them).
   The 2-kill (non-majority) shape bounds low-state to ≤2 and is PROVABLY SAFE
-  (postmortem §10.3); the empirical boundary test is `two-kill-storm` (§10.4).
+  within one connected group (postmortem §10.3); the empirical boundary test
+  is `two-kill-storm` (§10.4) — which RED'd 2026-12-16 as **defect #8**
+  (below): the proof's single-connected-group premise was violated by the
+  no-auto-reconnect gap + a leaked partition.
   **Fix ATTEMPTED (durable committed-frontier watermark, opt-in
   `node.dataDir`): REJECTED.** It was discriminator- and gate-green
   (`raftcache-server` 620/620, core 25/25, reactor 6/6, `negctl` PASS) and
@@ -507,3 +514,48 @@ pre-write** value (write 708 → read 248).
   `jepsen/jepsen-data/endurance-storm/2026-12-15T16:03:57.628251685-05:00`
   [RED] and `.../2026-12-15T23:09:51.00046924-05:00` [re-run]); campaign
   state: `design/HIGHER-STRESS-STORM-SPEC.md` §5–6.
+- **#8 (STALE-LEADER VIA SPLIT QUORUM-WIPE, 2026-12-16)** — NEW, from the
+  2-kill boundary test. `two-kill-storm` (the shape §10.3.3 proved safe) RED'd:
+  run `jepsen/jepsen-data/two-kill-storm/2026-12-16T16:34:43.377783855-05:00`
+  (1799.98 s, 120404 data completions, zero `:fail`, no OOM) →
+  `:linearizability {:valid? false}`, `:failures [5]`: key 5 read **352 @
+  t=71.068 s** (a second stale serve @71.629 s; overwritten by write 457 @
+  t=72.093 s; clean thereafter). 352 is **marathon-era committed data** (the
+  aborted prior run's last key-5 write, 16:08:25.988 CDT) — i.e. a value this
+  run's own **ACKed FLUSHALL** (`client/setup!`, committed on quorum {3,4,5})
+  had erased 70 s earlier: a stale read of a committed reset, presented in
+  the Jepsen model (setup ops out of history) as "value from the future".
+  **Root cause (seven-link chain, every link log-verified; postmortem §10.4):**
+  (1) marathon was aborted on its last nemesis op —
+  `:partition [:node1 :node2]`, never healed; (2) the leader (node-3, term 3)
+  lost the pair at the partition instant (last acks 21:08:55.223 Z /
+  21:08:55.422 Z) and kept dropping AppendEntries to them (queues full, 128
+  frames, by 21:24:34); (3) the run's `nemesis/setup!` heal cleared iptables
+  but the transport has **no auto-reconnect** (documented:
+  `SocketChannelMiddleware` javadoc + `NETWORKING.md` 6.1) — the half-open
+  channels stayed dead, so node-1/node-2's tails stayed `(2,2008)` (marathon
+  state: 5 keys, key 5 = 352, 980 tokens) and they got ZERO appends for the
+  whole run; (4) the FLUSHALL committed on {3,4,5} (node-3 commit `(3,2025)`
+  covers it) and was ACKed; (5) the 2-kill (t≈1.1/1.4 s) WIPED the other two
+  copies — F2 (in-memory log, deferred) — and node-4/5 restarted term 0 /
+  empty log at t≈64 s; (6) node-2 (tail `(2,2008)`) won term 4 at 21:35:48.657
+  on node-1 (equal tails → granted) + fresh node-4 (rubber-stamp) = 3/5,
+  **while node-3 — the sole holder of the committed FLUSHALL, strictly newer
+  `(3,≥2025)` — never received the request** (split); it then installed its
+  marathon-era snapshot `(2,2008, entries=5, appliedTokens=980)` onto fresh
+  node-4/5, locking the majority to pre-FLUSHALL state; (7) node-2 served
+  key 5 → 352 @ t=71.068 s. **Distinct from defect #7:** #7 = ≥3 low-state
+  nodes rubber-stamping a behind candidate *inside one connected group*; #8 =
+  a behind candidate **unopposed inside a split component** (the proof's
+  single-connected-group premise, not its logic, is what failed — inside the
+  component `{1,2,4,5}` the vote rule behaved exactly as specified).
+  **Fixes: either one closes it** — F2 (restarted node-4/5 reload the
+  FLUSHALL, tail `(3,≥2025)`, REFUSE node-2 on the tail clause → 2 < 3 votes)
+  or the NETWORKING 6.1 auto-reconnect (pair resyncs after the heal; node-3's
+  newer term dethrones the stale leader on first contact). **Deferral impact:**
+  the §10.3.4 safety case ("non-majority shapes already safe, F2 not needed
+  for them") holds **only within one connected group** — the split shape needs
+  F2 or auto-reconnect. The F2 deferral (Follow-up #2) therefore covers
+  **both** the 3+-restart shape (#7) and the split 2-kill shape (#8).
+  **Reproduction recipe + post-RED cluster state (election storm, terms 5→133+,
+  needs full `docker compose down/up` reset):** postmortem §10.4.

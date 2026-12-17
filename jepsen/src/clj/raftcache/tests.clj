@@ -796,13 +796,22 @@
           (range cycles)))))          ;; window before the next cycle opens one
 
 (def two-kill-storm
-  "The NON-MAJORITY 2-kill boundary test for defect #7 (see
-   ENDURANCE-STORM-POSTMORTEM §10.3/§10.4): the exact shape that is PROVABLY
-   SAFE -- two concurrent kills (a non-majority) with the 3-node quorum staying
-   up and up-to-date the whole run, so at NO instant are more than two nodes
-   low-state. A behind candidate can then collect at most 2 < 3 votes and can
-   never win an election, so no stale read is possible. Expected GREEN; a RED
-   would mean the 2-kill safety proof has a hole and must be escalated.
+  "The NON-MAJORITY 2-kill boundary test (see ENDURANCE-STORM-POSTMORTEM
+   §10.3/§10.4): two concurrent kills (a non-majority) with the 3-node quorum
+   staying up the whole run, so at NO instant are more than two nodes
+   low-state. PROVABLY SAFE within one connected Raft group (a behind
+   candidate collects at most 2 < 3 votes).
+
+   EXPECTED GREEN -- but RED'd (2026-12-16, defect #8, STALE-LEADER VIA SPLIT
+   QUORUM-WIPE): the proof's single-connected-group premise was violated by
+   the documented no-auto-reconnect gap (NETWORKING.md 6.1) acting on a
+   leaked marathon-era partition -- node1/node2 stayed split from the
+   committing leader for the whole run, the 2-kill wiped the other copies of
+   the ACKed FLUSHALL (F2, deferred), and the stale pair + fresh pair elected
+   a pre-commit leader that served a pre-FLUSHALL value (key 5 read 352 @
+   t=71.068s, ~70 s after the client's ACKed FLUSHALL). Distinct trigger from
+   defect #7 (same anomaly class: stale read). Retained as the empirical
+   boundary test for the F2 / auto-reconnect fixes.
 
    12 rotations of [kill node4+node5 -> hold 60 s -> start both -> 15 s
    catch-up] under a 30-min time-limit, 120 ops/s across 50 keys (a solid,

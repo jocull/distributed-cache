@@ -10,7 +10,11 @@ walkthrough: `design/ENDURANCE-STORM-POSTMORTEM-2026-12-15.md` §10), and the
 first fix attempt (the durable committed-frontier watermark) was **REJECTED**
 by the decisive re-run and reverted. The durable Raft log remains the only
 candidate that closes #7 by construction without re-attempting the watermark
-shape the 2026-12-14 postmortem forbids.
+shape the 2026-12-14 postmortem forbids. **2026-12-16:** the 2-kill boundary
+test `two-kill-storm` also RED'd as **defect #8** (stale leader via split
+quorum-wipe) — closed by F2 by the same argument (§5.7 addendum), so the
+deferral now covers both the 3+-restart shape (#7) and the split 2-kill shape
+(#8).
 
 **Context documents (read in order):**
 - `design/ENDURANCE-STORM-POSTMORTEM-2026-12-15.md` — the RED, the root
@@ -259,6 +263,16 @@ ack'ing, so E is durable in ≥ 3 WALs). Nemesis kills n3/n5/n4; they restart.
   commit-quorum overlap node holds the entry at vote time, and the up-to-date
   clause lifts it into the winner — the canonical leader-completeness proof,
   restored by the premise, not by a new gate.
+
+**Defect #8 (2026-12-16, `two-kill-storm` RED) is closed by the same
+argument.** In that RED the committed FLUSHALL survived only on the split-off
+node-3 — its other two copies (node-4/node-5, quorum {3,4,5}) were wiped by
+the kill, which is exactly the "forgets an entry it acked" that clause (ii)
+forbids. Under F2 the restarted node-4/node-5 reload the FLUSHALL (tail
+`(3,≥2025)`), **refuse** the behind node-2 (`(2,2008)`) on the tail clause, and
+node-2 reaches at most {1,2} = 2 < 3 votes — no stale leader. (The alternate
+fix, the `NETWORKING.md` 6.1 auto-reconnect, closes #8 as well by keeping the
+group connected.) See postmortem §10.4 and `JEPSEN.md` §7, #8.
 
 ### 5.8 Unchanged (scope discipline)
 

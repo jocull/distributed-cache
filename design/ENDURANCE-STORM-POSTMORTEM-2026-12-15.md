@@ -480,6 +480,16 @@ The boundary is exactly **three low-state nodes**: **2-kill = safe; 3-restart
 quorum — the frontier's own commit quorum guarantees an up-to-date blocker
 exists, and two low-state nodes cannot outvote it.
 
+> **Proof scope (added 2026-12-16 after the §10.4 RED).** The proof assumes a
+> **single connected Raft group** — that every up node hears the vote request
+> and gets a chance to refuse. Under the documented no-auto-reconnect gap
+> (`NETWORKING.md` 6.1; `SocketChannelMiddleware` javadoc: "auto-reconnect
+> policy is a recorded follow-up"), a *healed* network can still leave the
+> group split, and the proof then applies only **within each connected
+> component**. The `two-kill-storm` RED (§10.4, defect #8) is exactly this:
+> the frontier's up-to-date holder was split off from the election component,
+> and the kill wiped the other copies of the frontier's log.
+
 #### 10.3.4 F2 reconciliation
 
 F2 (durable Raft log) makes a restarted node **retain** its log (not regress
@@ -494,6 +504,12 @@ relevant only to the **3+-restart shape**. The deferral (no disk writes this
 phase) is therefore consistent: the non-majority / single-node / partition
 shapes remain safe, and the 3+-restart shape is the accepted known limitation
 until F2 is resumed on the user's go-ahead.
+
+> **Correction (2026-12-16, §10.4 RED / defect #8):** the "already safe" claim
+> holds **only within a single connected group**. In a split group (no-reconnect
+> gap) + 2-kill (F2 quorum-wipe), the non-majority shape RED'd: a stale leader
+> was elected and served pre-FLUSHALL data. **F2 (or the NETWORKING 6.1
+> auto-reconnect) closes this shape too** — see §10.4.
 
 ### 10.4 The 2-kill (non-majority) stress test — `two-kill-storm`
 
@@ -512,5 +528,122 @@ caught).
 behind leader, no stale read. A **RED would mean the §10.3.3 safety proof has
 a hole** and must be escalated immediately.
 
-**Result.** _[PENDING — `two-kill-storm` run in progress; the checker verdict,
-run dir, and ops count will be recorded here on completion.]_
+**Result (2026-12-16): RED — defect #8 (STALE-LEADER VIA SPLIT QUORUM-WIPE).**
+Run dir `jepsen/jepsen-data/two-kill-storm/2026-12-16T16:34:43.377783855-05:00`
+(start 21:34:43 UTC), 1799.98 s, 120404 data completions (read 59745 ok /
+write 60424 ok, zero `:fail`, no OOM), 66.9 ops/s. WGL:
+`:linearizability {:valid? false}`, `:failures [5]` — exactly one key, one
+shape:
+
+| t (run-relative) | op (process) | value |
+|---|---|---|
+| 0.5 s (setup) | FLUSHALL via `client/setup!` — **committed, client-ACKed** (quorum {3,4,5}; the two `:ok` writes at t=0.711 s prove committing was live) | all 50 keys cleared |
+| **71.068 s (p19)** | **read key 5 → 352 — RED** (WGL `:final-paths ([read nil → model nil] [read 352 → "nil≠352"])`; 352's first appearance in the run's history is this read — the run's first write of 352 to key 5 is at t=1197.77 s, a coincidental reuse) | **352** |
+| 71.629 s (p12) | read key 5 → 352 (second stale serve) | 352 |
+| 72.093 s (p28) | write [5 457] — overwrites the phantom; all later reads clean | 457 |
+
+**The source of 352 (confirmed, not inferred).** The prior aborted run
+(`marathon`, started 16:08:17 CDT / 21:08:17 UTC) committed `:ok :write [5 352]`
+at 16:08:25.988 — key 5 = 352 was **marathon-era committed data**. So the
+phantom read returned a value that this run's own **ACKed FLUSHALL had
+erased** 70 s earlier: from the client's causal view it is a stale read of a
+committed reset (in the Jepsen model, where setup ops are not in history, it
+presents as "value from the future" — same anomaly class as defect #7,
+different trigger, see below).
+
+**Root cause — a seven-link chain, every link log-verified:**
+
+1. **Leaked partition (harness state).** Marathon's *last* nemesis op was
+   `:partition [:node1 :node2]` (16:08:55 CDT); the runner was aborted before
+   `heal-partition` ran, so two-kill-storm started with an iptables OUTPUT
+   DROP isolating {node1,node2} from {node3,node4,node5} still active (all
+   five nodes up — marathon's final ops were `:start :node5`/`:start :node4`).
+2. **The leader's replication to the pair died at the partition instant.**
+   Node-3 (term-3 leader, "Became leader of term 3 with 3/5 votes" at
+   21:08:41) logged its last acks from the pair at **21:08:55.223 Z /
+   21:08:55.422 Z** — the partition's application instant ("Witness node-1 is
+   not live (last ack 2026-12-16T21:08:55.223699480Z, dead=false) — excluding
+   from commit quorum"). By 21:24:34 its outbound queues to both were full:
+   "Outbound queue to node1:9101 full (128 frames) — dropping AppendEntries
+   (peer is not draining)".
+3. **The heal fixed the network, not the transport.** two-kill-storm's
+   `nemesis/setup!` ran `iptables -F` before the first gen op (node-4 reaches
+   node-2 at t≈64 s, so the rules were gone by then). But the pair's TCP
+   channels had gone half-open then dead during the 28-minute partition
+   (kernel retransmit timeout ≈15 min; the RSTs lost against still-active
+   DROP rules), and the transport has **no auto-reconnect** — documented at
+   the seam: `SocketChannelMiddleware` ("re-establishment is the node's own
+   `connectWithTopology`/`connectTo` paths (auto-reconnect policy is a
+   recorded follow-up, `NETWORKING.md` 6.1)") and `RaftNode` ("no
+   auto-reconnect; re-establishment is an explicit …"). Consequence, verified:
+   node-1/node-2's log tail stayed **`(2,2008)`** (marathon era: 5 keys incl.
+   key 5 = 352, 980 write tokens) for the entire 65-s window, and they
+   received **zero** AppendEntries from node-3 during the run.
+4. **The FLUSHALL committed without the stale pair.** Routed to leader
+   node-3, it committed on quorum {3,4,5} — the only quorum that excludes the
+   frozen pair. Node-3's commit point is `(3,2025)`, covering the FLUSHALL
+   (≈ index 2009, first entry after the marathon tail 2008). The client was
+   ACKed. Node-1/node-2 never received the entry.
+5. **The 2-kill wiped the other two copies (F2, deferred).** The nemesis
+   killed node-4/node-5 at t≈1.1 s/1.4 s; with the in-memory-only Raft log
+   their copies of the committed FLUSHALL were destroyed, and at t≈64 s they
+   returned as **term 0, empty log**. The sole surviving copy of the
+   committed FLUSHALL now sits on node-3 — the split-off minority.
+6. **Stale pair + fresh pair form the quorum; a pre-commit leader wins.**
+   At 21:35:48.626 node-2 (own log `(2,2008)`) ran its pre-vote round; grants:
+   node-1 (own log `(2,2008)` — equal tails, granted) and fresh node-4
+   (rubber-stamp) = 3/5 → **"Became leader of term 4 with 3/5 votes"** at
+   21:35:48.657. Node-3 — the only holder of the committed FLUSHALL, strictly
+   newer `(3, ≥2025)` — **never received the request** (split). At 21:35:49
+   node-2 installed its marathon-era snapshot `(term=2, index=2008,
+   entries=5, appliedTokens=980, 115122 bytes)` to fresh node-4/node-5 —
+   locking the 4-node majority to pre-FLUSHALL state.
+7. **The phantom read.** At t=71.068 s the client's read of key 5 was served
+   by leader node-2's state machine: **352** — a value the client's own ACKed
+   FLUSHALL had erased.
+
+**The proof hole is a premise, not the logic.** §10.3.3 assumes a single
+connected Raft group. Inside the connected component `{1,2,4,5}` the vote
+rule worked exactly as specified — the two stale nodes had *equal* tails
+(each grants the other; the tail clause passes on equality) and the fresh node
+rubber-stamped, so 3/5 was the *correct* outcome of the rule applied to the
+component. The anomaly is that the component was not the cluster: the
+frontier's up-to-date holder was split off (link 3) and the kill wiped the
+frontier's other copies (link 5). Trigger shape: **committed-frontier holder
+split off + quorum-wipe of its copies** — distinct from defect #7's
+"≥3 low-state nodes overlapping in one group".
+
+**Relation to defect #7 and F2.** Same anomaly class (stale read: a post-ACK
+read serving a pre-commit value), distinct trigger. Defect #7: three
+overlapping restarts rubber-stamping a behind candidate *inside one connected
+group*. Defect #8: a split (no-reconnect gap) plus a 2-kill (F2) leaving a
+behind candidate *unopposed inside its component*. **Either fix alone closes
+this RED:** **F2** (durable log) — restarted node-4/node-5 would reload the
+FLUSHALL (tail `(3,≥2025)`), *refuse* node-2 on the tail clause, leaving
+node-2 at {1,2} = 2 < 3 votes; **auto-reconnect** (NETWORKING 6.1) — the pair
+would resync after the heal, and node-3's newer term would dethrone any
+stale leader on first contact. The §10.3.4 deferral safety case therefore
+holds **within one connected group** and does not cover the split shape.
+
+**Reproduction recipe (not re-run — the chain above is a closed log chain;
+the live cluster must be reset first).** (1) Full cluster reset (see cluster
+state below). (2) Establish a healthy 5-node group with the leader on the
+{3,4,5} side (kill node-1/node-2, let {3,4,5} elect, start node-1/node-2,
+wait for convergence). (3) Kill the channels between the sides *while still
+isolated* — marathon-shape partition `[:node1 :node2]` via REJECT/tcp-reset
+(immediate RSTs), or DROP held ≥15–20 min (kernel retransmit timeout) — so
+the pair's channels are dead, not merely blocked. (4) Run `two-kill-storm`:
+setup heal clears the iptables but the dead channels remain (no auto-reconnect);
+FLUSHALL commits on {3,4,5}; the kills wipe the node-4/5 copies; stale {1,2}
++ fresh {4,5} elect the pre-commit leader and serve pre-FLUSHALL values.
+Expected: the same single-key RED (stale value = the pre-partition key-5
+value).
+
+**Cluster state at handoff (2026-12-16 ~00:05 UTC).** The live cluster is
+unusable for further suites: since the RED run ended (22:04:43 UTC) the four
+group nodes have cycled elections without a stable leader (terms 5 → 133+ by
+00:02 UTC; each new leader fails to commit and steps down — e.g. node-2
+"Became leader of term 14/24/33/…/127" between 22:04:14 and 22:04:37), and
+node-3 remains split, storming pre-votes at `(3,2247)`. A full
+`docker compose down`/`up` is required before any further run. Push of the 5
+unpushed commits is pending the user's unlocked ssh key.
