@@ -453,6 +453,13 @@ go-ahead). Its first fix attempt was rejected by the decisive re-run.
 **defect #8** (stale leader via split quorum-wipe; root cause chain: leaked
 marathon partition + no-auto-reconnect gap + F2 quorum-wipe). The live cluster
 is in a post-RED election storm and needs a full reset before further runs.
+2026-12-17: **auto-reconnect (A1+A2+A3, opt-in) landed and CLOSED the defect-#8
+shape** (split-permanence, stale leader via split quorum-wipe) — the split now
+heals and the stale leader is dethroned. `two-kill-storm` (flag ON) is still RED
+in a narrower, transient shape (25 stale reads in the post-heal storm window,
+no lost writes, converging) — the residual is the in-memory-log catch-up limit
+(defect #7 class), full closure pending the F2 durable log (deferred). See the
+#8 ledger entry below and `design/AUTO-RECONNECT-SPEC.md`.
 **Standing harness rule (postmortem §10.4): the "provably safe" shapes hold
 only on a VERIFIED-healthy cluster (every node holds the frontier AND is
 reachable); "all 5 containers up" is not verification — after any aborted run
@@ -561,7 +568,27 @@ pre-write** value (write 708 → read 248).
   specified and deferred: `design/FOLLOWUP-2-DURABLE-RAFT-LOG-SPEC.md` (F2;
   closes #7 AND #8) and `design/AUTO-RECONNECT-SPEC.md` (reconnect; closes
   #8, opt-in default-OFF, §7 tradeoff table vs F2 — no disk I/O, restores
-  the connectivity premise).** **Deferral impact:**
+  the connectivity premise).**
+  **Auto-reconnect LANDED 2026-12-17 (A1+A2+A3, opt-in `-Dnode.autoReconnect=true`,
+  default OFF — `design/AUTO-RECONNECT-SPEC.md`): the defect-#8 shape
+  (split-permanence, stale leader via split quorum-wipe) is CLOSED — the split
+  now heals and the stale leader is dethroned.** The gate suite `two-kill-storm`
+  (flag ON) is still RED in a **narrower, transient shape**: run
+  `jepsen/jepsen-data/two-kill-storm/2026-12-17T12:17:01.457428568-05:00`
+  → **25 failing keys** (vs **31** in the A1+A2 baseline
+  `.../2026-12-17T00:59:48.245031955-05:00`; this original RED failed **1 key
+  — key 5** — in the more severe split-permanence shape, now closed),
+  **all transient stale reads in the post-heal election-storm window
+  (17:23–17:40 UTC), no lost writes (every key converges to its final value),
+  and the cluster converges by 17:40** (no failures after). Residual root cause:
+  the in-memory-log catch-up limit (defect #7 class) — `SNAPSHOT_TRIGGER_ENTRIES=5`
+  forces a full 6.35 MB state snapshot for any gap ≥5 entries, and the transfer
+  restarts on every leadership rotation, self-sustaining the storm. **Full closure
+  of both #7 and #8 is the F2 durable log**
+  (`design/FOLLOWUP-2-DURABLE-RAFT-LOG-SPEC.md`, deferred 2026-12-16).
+  **Close approved 2026-12-17 (user): A3 committed with the residual documented**
+  (rather than holding A3 for F2 or chasing a churn-only fix).
+  **Deferral impact (updated 2026-12-17):**
   the §10.3.4 safety case ("non-majority shapes already safe, F2 not needed
   for them") holds **only within one connected group** — the split shape needs
   F2 or auto-reconnect. The F2 deferral (Follow-up #2) therefore covers

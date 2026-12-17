@@ -365,6 +365,12 @@ class RaftNodeBehaviorLeader extends RaftNodeBehavior {
                                     boundaryIndex,
                                     boundaryTerm);
                             snapshotsInFlight.put(nodeId, transfer);
+                            // CATCH-UP STAMP (2026-12-17): the install is starting — from this
+                            // moment the peer is, by construction, the one we are actively
+                            // streaming bytes to. The stamp keeps it in the commit quorum
+                            // through the reply gaps (isCatchingUp) until completion stamps it
+                            // one last time.
+                            c.noteSnapshotInstallActivity(Instant.now());
                             LOGGER.info("{} Follower {} is {} below committed {} (start point {}) - transferring {} bytes of snapshot in {}-byte chunks (boundary ({}, {}))",
                                     self.id, nodeId,
                                     committedTermIndex.getIndex() - followerIndex, committedTermIndex, startPoint,
@@ -587,7 +593,11 @@ class RaftNodeBehaviorLeader extends RaftNodeBehavior {
             // entries are lost from the new leader: non-linearizable. Exclude any
             // connection that is not a live commit witness (see
             // NodeCommunicationState#isCommitWitness); test stubs inherit the default
-            // (always live) and are unaffected.
+            // (always live) and are unaffected. ONE CARVE-OUT (enforced at the filter
+            // below, see CATCH-UP EXEMPTION): a peer mid snapshot-install is provably
+            // alive and is not excluded even when its ack stamp is outside the window —
+            // the 2026-12-17 two-kill-storm RED is the gate misreading "slow because
+            // catching up" as "slow because dead".
             //
             // VERIFIED MATCH INDEX PROJECTION (endurance-hot WGL, 2026-12-13): project each
             // witness onto its VERIFIED match index (NodeCommunicationState#getVerifiedMatchIndex)
@@ -618,7 +628,19 @@ class RaftNodeBehaviorLeader extends RaftNodeBehavior {
                         if (witnessId == null) {
                             return true;
                         }
-                        if (!c.isCommitWitness(witnessNow)) {
+                        // CATCH-UP EXEMPTION (2026-12-17, two-kill-storm A3 staging): a peer the
+                        // leader is actively streaming a snapshot to is, by construction, alive —
+                        // the 200 ms ack-recency test above misreads its chunk-cadence acks as
+                        // death in the reply gaps and would drop a live, progressing peer from
+                        // the quorum (commit stall → election storm). isCatchingUp stamps
+                        // decaying install activity (NodeConnectionOutboundImpl#CATCH_UP_WINDOW,
+                        // same five-second horizon as the not-live eviction), so a WEDGED peer
+                        // that stops replying is excluded exactly as before — bug #2's
+                        // protection is intact for peers that are NOT advancing. The peer still
+                        // counts only at its VERIFIED position (below, the WGL projection):
+                        // a mid-install peer at the epoch merely caps the commit (correct —
+                        // the live quorum genuinely doesn't hold past it), never a tail.
+                        if (!c.isCommitWitness(witnessNow) && !c.isCatchingUp(witnessNow)) {
                             LOGGER.warn("{} Witness {} is not live (last ack {}, dead={}) - excluding from commit quorum",
                                     self.getId(), witnessId, c.getLastEntriesAcknowledged(), c.isDead());
                             return false;
@@ -1120,9 +1142,13 @@ class RaftNodeBehaviorLeader extends RaftNodeBehavior {
             // the CONTINUATION append path deliver any entries that sit behind the boundary
             // (Raft §7 recovery). Marking the ack time clears the shouldSendNextEntries gate
             // so the continuation actually sends on this same tick (the same ordering the
-            // AcknowledgeEntries path uses).
+            // AcknowledgeEntries path uses). The catch-up stamp carries over one last time:
+            // the peer is now at the boundary and re-entering the 50 ms append cadence, and
+            // the stamp bridges any slow first continuation ack.
             updateCommittedIndex();
-            sender.setLastEntriesAcknowledged(Instant.now());
+            final Instant completionNow = Instant.now();
+            sender.setLastEntriesAcknowledged(completionNow);
+            sender.noteSnapshotInstallActivity(completionNow);
             appendEntries(AppendEntriesTrigger.CONTINUATION);
             return;
         }
@@ -1140,8 +1166,14 @@ class RaftNodeBehaviorLeader extends RaftNodeBehavior {
         transfer.lastChunkSentAt = null;
 
         // A reply is proof the follower is live and responsive: open the pacing gate
-        // so the next chunk (re)send need not wait out the heartbeat window.
-        sender.setLastEntriesAcknowledged(Instant.now());
+        // so the next chunk (re)send need not wait out the heartbeat window. It is also
+        // the CATCH-UP STAMP (2026-12-17): the peer is actively exchanging install bytes,
+        // so the commit-quorum witness gate must not misread its chunk-cadence acks as
+        // death in the gap between replies (the two-kill-storm RED: a peer excluded 213 ms
+        // after a fresh ack, directly after its install completed).
+        final Instant replyNow = Instant.now();
+        sender.setLastEntriesAcknowledged(replyNow);
+        sender.noteSnapshotInstallActivity(replyNow);
         // Pipeline: send the next chunk now rather than waiting for the next tick.
         appendEntries(AppendEntriesTrigger.CONTINUATION);
     }

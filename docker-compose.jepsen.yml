@@ -42,7 +42,11 @@ services:
       # Heap capped for the memory budget above; metaspace default (~1/4 of the
       # 4 GiB JVM max is far larger than needed — cap it so the RSS ceiling is
       # real on this small host).
-      JAVA_TOOL_OPTIONS: "-Xmx320m -Xms128m -XX:MaxMetaspaceSize=96m -Dnode.awaitPeersBeforeStart=true"
+      # -Dnode.autoReconnect=true (design/AUTO-RECONNECT-SPEC.md §5.4): the Jepsen
+      # harness opts the transport-liveness policy ON — the defect-#8 RED→GREEN
+      # discriminator (two-kill-storm) is run with the flag ON; default-OFF
+      # production behavior is unchanged, this is the harness's explicit choice.
+      JAVA_TOOL_OPTIONS: "-Xmx320m -Xms128m -XX:MaxMetaspaceSize=96m -Dnode.awaitPeersBeforeStart=true -Dnode.autoReconnect=true"
     ports:
       - "9101:9101"
     networks: [raftcache-jepsen]
@@ -54,7 +58,11 @@ services:
               "--peers", "node1:9101,node3:9103,node4:9104,node5:9105",
               "--id", "node-2"]
     environment:
-      JAVA_TOOL_OPTIONS: "-Xmx320m -Xms128m -XX:MaxMetaspaceSize=96m -Dnode.awaitPeersBeforeStart=true"
+      # -Dnode.autoReconnect=true (design/AUTO-RECONNECT-SPEC.md §5.4): the Jepsen
+      # harness opts the transport-liveness policy ON — the defect-#8 RED→GREEN
+      # discriminator (two-kill-storm) is run with the flag ON; default-OFF
+      # production behavior is unchanged, this is the harness's explicit choice.
+      JAVA_TOOL_OPTIONS: "-Xmx320m -Xms128m -XX:MaxMetaspaceSize=96m -Dnode.awaitPeersBeforeStart=true -Dnode.autoReconnect=true"
     ports:
       - "9102:9102"
     networks: [raftcache-jepsen]
@@ -66,7 +74,11 @@ services:
               "--peers", "node1:9101,node2:9102,node4:9104,node5:9105",
               "--id", "node-3"]
     environment:
-      JAVA_TOOL_OPTIONS: "-Xmx320m -Xms128m -XX:MaxMetaspaceSize=96m -Dnode.awaitPeersBeforeStart=true"
+      # -Dnode.autoReconnect=true (design/AUTO-RECONNECT-SPEC.md §5.4): the Jepsen
+      # harness opts the transport-liveness policy ON — the defect-#8 RED→GREEN
+      # discriminator (two-kill-storm) is run with the flag ON; default-OFF
+      # production behavior is unchanged, this is the harness's explicit choice.
+      JAVA_TOOL_OPTIONS: "-Xmx320m -Xms128m -XX:MaxMetaspaceSize=96m -Dnode.awaitPeersBeforeStart=true -Dnode.autoReconnect=true"
     ports:
       - "9103:9103"
     networks: [raftcache-jepsen]
@@ -78,7 +90,11 @@ services:
               "--peers", "node1:9101,node2:9102,node3:9103,node5:9105",
               "--id", "node-4"]
     environment:
-      JAVA_TOOL_OPTIONS: "-Xmx320m -Xms128m -XX:MaxMetaspaceSize=96m -Dnode.awaitPeersBeforeStart=true"
+      # -Dnode.autoReconnect=true (design/AUTO-RECONNECT-SPEC.md §5.4): the Jepsen
+      # harness opts the transport-liveness policy ON — the defect-#8 RED→GREEN
+      # discriminator (two-kill-storm) is run with the flag ON; default-OFF
+      # production behavior is unchanged, this is the harness's explicit choice.
+      JAVA_TOOL_OPTIONS: "-Xmx320m -Xms128m -XX:MaxMetaspaceSize=96m -Dnode.awaitPeersBeforeStart=true -Dnode.autoReconnect=true"
     ports:
       - "9104:9104"
     networks: [raftcache-jepsen]
@@ -90,7 +106,11 @@ services:
               "--peers", "node1:9101,node2:9102,node3:9103,node4:9104",
               "--id", "node-5"]
     environment:
-      JAVA_TOOL_OPTIONS: "-Xmx320m -Xms128m -XX:MaxMetaspaceSize=96m -Dnode.awaitPeersBeforeStart=true"
+      # -Dnode.autoReconnect=true (design/AUTO-RECONNECT-SPEC.md §5.4): the Jepsen
+      # harness opts the transport-liveness policy ON — the defect-#8 RED→GREEN
+      # discriminator (two-kill-storm) is run with the flag ON; default-OFF
+      # production behavior is unchanged, this is the harness's explicit choice.
+      JAVA_TOOL_OPTIONS: "-Xmx320m -Xms128m -XX:MaxMetaspaceSize=96m -Dnode.awaitPeersBeforeStart=true -Dnode.autoReconnect=true"
     ports:
       - "9105:9105"
     networks: [raftcache-jepsen]

@@ -36,6 +36,18 @@ class NodeConnectionOutboundImpl implements NodeConnectionOutbound {
     // (same precedent as RaftNodeBehaviorLeader's SNAPSHOT_RESEND_PACE_MS / COMPACTION_TRIGGER_ENTRIES).
     static volatile Duration NOT_LIVE_PERIOD = Duration.ofMillis(5000L);
 
+    // CATCH-UP WITNESS WINDOW (2026-12-17, two-kill-storm A3 staging): how long a peer's last
+    // snapshot-install activity (leader side: a chunk reply, or the install starting) keeps it
+    // a valid COMMIT WITNESS even while its ack stamp is outside the 200 ms COMMIT_WITNESS_WINDOW
+    // — see NodeCommunicationState#isCatchingUp for why the gate must not misread a catching-up
+    // follower's chunk-cadence acks as death. Deliberately the SAME ORDER as NOT_LIVE_PERIOD
+    // (five seconds) so the two clocks align: a WEDGED peer (no replies) is excluded from the
+    // quorum and evicted/re-dialed on the same five-second horizon — the exemption can never
+    // outlive the connection's own eviction discipline, so it can never pin a stale commit cap
+    // in place. A healthy install replies every chunk (paced at ~500 ms), so its stamp is
+    // continuously fresh and the exemption holds for the whole catch-up.
+    static volatile Duration CATCH_UP_WINDOW = Duration.ofMillis(5000L);
+
     private String remoteNodeId;
     // True once an Introduction or AnnounceClusterTopology handler has been dispatched on this
     // connection. The bind those handlers perform (setRemoteNodeId) runs ASYNCHRONOUSLY on the
@@ -58,6 +70,13 @@ class NodeConnectionOutboundImpl implements NodeConnectionOutbound {
     private TermIndex verifiedMatchIndex = TermIndex.EPOCH;
     private Instant lastEntriesSent = Instant.EPOCH;
     private Instant lastEntriesAcknowledged = Instant.EPOCH;
+    // CATCH-UP STAMP (see isCatchingUp / the CATCH_UP_WINDOW above): the instant the leader
+    // last observed this peer actively exchanging snapshot-install bytes (transfer start or a
+    // chunk reply). Written by the leader's install path, read by the commit-quorum filter —
+    // both on the node executor, like the other stamps on this object. Starts at the epoch:
+    // a connection that never had an install in flight is never "catching up" (fail-closed,
+    // exactly like lastEntriesAcknowledged).
+    private Instant lastSnapshotInstallActivity = Instant.EPOCH;
 
     private final NodeCommunicationReceiverProvider receiverProvider;
     private final ChannelMiddleware.ChannelSide channel;
@@ -418,5 +437,33 @@ class NodeConnectionOutboundImpl implements NodeConnectionOutbound {
             return false;
         }
         return lastEntriesAcknowledged.plus(NOT_LIVE_PERIOD).isBefore(now);
+    }
+
+    @Override
+    public void noteSnapshotInstallActivity(Instant now) {
+        // Monotonic on the node executor (the leader's install path is the only writer, and
+        // it always stamps Instant.now()); a lower value would be a stale activity report,
+        // which by construction cannot occur — simple assignment, like the other stamps.
+        this.lastSnapshotInstallActivity = now;
+    }
+
+    @Override
+    public boolean isCatchingUp(Instant now) {
+        // A dead transport never witnesses, catching up or not: if the channel is dead the
+        // install bytes are no longer reaching the peer, and its retained position is as
+        // unbacked as any other dead peer's (the bug #2 premise applies in full).
+        if (isDead()) {
+            return false;
+        }
+        // Never stamped (the default) is not catching up: the fail-closed shape, exactly
+        // like the never-ack'd guard in notLive() above — the predicate only ever relaxes
+        // for a peer the leader actively observed installing.
+        if (!lastSnapshotInstallActivity.isAfter(Instant.EPOCH)) {
+            return false;
+        }
+        // The stamp decays on the CATCH_UP_WINDOW: a wedged peer stops replying, goes stale,
+        // and is excluded (and, on the same five-second horizon, evicted/re-dialed by the
+        // not-live discipline) — the exemption never outlives the connection's own liveness.
+        return lastSnapshotInstallActivity.plus(CATCH_UP_WINDOW).isAfter(now);
     }
 }

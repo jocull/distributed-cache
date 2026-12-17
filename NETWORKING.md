@@ -267,16 +267,25 @@ Existing bar: **242 green / 0 fail / 1 skip** (the only skip is the pre-existing
 
 ## 6. Recorded, not blocking
 
-1. **Auto-reconnect.** A dead channel stays dead; re-establishment is via `connectWithTopology`.
-   Policy (backoff, who-dials-whom) remains a follow-up — `disconnectFrom` (Decision #3) has
-   landed (2026-11-24, infra-debt item 4), and its javadoc explicitly notes that reconnection is
-   *not* automatic. **SPECIFIED 2026-12-16 (deferred, on hold): `design/AUTO-RECONNECT-SPEC.md`.**
-   The spec records that defect #8 (postmortem §10.4) *demonstrated* this gap, and that the gap
-   is wider than "no reconnect": a **limbo** channel (kernel retransmit limbo — writes accepted,
-   never delivered, `isDead()==false`) is never evicted and **structurally blocks re-dial**
-   (`RaftNodeImpl.newConnection` throws "already has a connection"), so the spec's policy covers
-   both the dead and the alive-stuck cases, is opt-in (this documented behavior stays the
-   default), and carries the tradeoff comparison vs the F2 durable log.
+1. **Auto-reconnect.** A dead channel stays dead **by default** (this documented behavior is
+   unchanged); re-establishment is via `connectWithTopology`. **IMPLEMENTED 2026-12-17
+   (A1+A2+A3, `design/AUTO-RECONNECT-SPEC.md`) — opt-in `-Dnode.autoReconnect=true`.** A
+   not-live peer (dead, or alive-stuck/limbo — kernel retransmit limbo, writes accepted, never
+   delivered, `isDead()==false`) is now evicted and re-dialed with exponential backoff (100 ms →
+   2 s cap, jittered); the §8.1 double-dial race is resolved (a re-dial replaces a not-live
+   connection, the live one wins the bind); and an actively-catching-up follower (in-flight
+   snapshot install) is exempt from the 200 ms commit-witness window. Default-OFF behavior is
+   unchanged and the partition ITs (N4/N5) + stage-D IT 7 are untouched. The spec records that
+   defect #8 (postmortem §10.4) *demonstrated* this gap — wider than "no reconnect", because a
+   **limbo** channel was never evicted and **structurally blocked re-dial** (`RaftNodeImpl
+   .newConnection` threw "already has a connection") — and carries the tradeoff comparison vs
+   the F2 durable log. **Outcome (2026-12-17):** the defect-#8 split-permanence shape (stale
+   leader via split quorum-wipe) is **closed** — the split heals and the stale leader is
+   dethroned. The gate suite `two-kill-storm` (flag ON) is still RED in a **narrower, transient
+   shape** (25 stale reads in the post-heal storm window, no lost writes, converging by 17:40) —
+   the residual is the in-memory-log catch-up limit (defect #7 class: a small log gap is forced
+   into a full state snapshot that restarts on every leadership rotation), full closure pending
+   the F2 durable log (deferred).
 2. **Cross-JVM / multi-host.** The per-node-server design already dials real host:port strings, so a
    node in another JVM is addressable; not exercised here (single-JVM IT). With the 2026-11-25
    protobuf codec, cross-*version* compatibility is now the codec's own field-number story

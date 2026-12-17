@@ -1,11 +1,39 @@
 # Auto-Reconnect (spec)
 
-**Status:** SPEC — **DEFERRED / ON HOLD** (2026-12-16). Not started; to be
-resumed only on the user's go-ahead. This is the **`NETWORKING.md` §6.1
-recorded follow-up** ("Auto-reconnect … Policy (backoff, who-dials-whom)
-remains a follow-up"), promoted from a recorded note to a full spec on
-2026-12-16 because **defect #8 demonstrated the gap**: the `two-kill-storm`
-RED (`jepsen/jepsen-data/two-kill-storm/2026-12-16T16:34:43.377783855-05:00`)
+**Status:** **IMPLEMENTED — A1+A2+A3 landed (2026-12-17).** A1 `7e86b15`
+(not-live predicate + limbo eviction), A2 `336718f` (re-dial policy +
+§8.1 double-dial breaker), A3 (bounded connect + §8.1 ping-pong replacement
++ catch-up witness exemption; 5 new pins; full suite **647/647 GREEN**;
+`negctl` **PASS**). **Opt-in: `-Dnode.autoReconnect=true`; default OFF —
+production behavior unchanged at default.**
+**A3 gate outcome (2026-12-17):** the defect-#8 *mechanism* — a healed
+split that never heals, a stale leader holding a wiped quorum — is **closed**
+(the split now heals and the stale leader is dethroned). The `two-kill-storm`
+gate, however, is still RED in a **different, narrower shape**: 25 failing
+keys (vs **31** in the A1+A2 baseline run `2026-12-17T00:59:48`; the original
+defect-#8 run `2026-12-16T16:34:43` failed **1 key — key 5** — in the *more
+severe* split-permanence shape, now closed) — all **transient stale reads
+in the post-heal election-storm window** (17:23–17:40 UTC), **no lost
+writes** (every key converges to its final value), and the cluster **does
+converge** (no failures after 17:40). Note the shape change is the point: the
+severe defect-#8 failure (a stale leader resurrecting a value that a committed
+FLUSHALL had erased, on a wiped quorum) is gone; auto-reconnect turned it into
+a bounded, self-healing
+election storm (A1+A2: 31 keys) that A3 trims to 25. Residual root cause: the
+in-memory-log catch-up limit (defect #7 class) — `SNAPSHOT_TRIGGER_ENTRIES=5`
+forces a full 6.35 MB state snapshot for any gap ≥5 entries, and the
+transfer restarts on every leadership rotation, so the storm self-sustains.
+Full closure requires the F2 durable log (deferred 2026-12-16) — the same
+treatment defect #7 received.
+**Close approved 2026-12-17 (user):** commit A3 with the residual
+documented, rather than holding A3 for F2 or chasing a churn-only fix.
+---
+**Original spec status (2026-12-16):** SPEC — DEFERRED / ON HOLD. This is the
+**`NETWORKING.md` §6.1 recorded follow-up** ("Auto-reconnect … Policy
+(backoff, who-dials-whom) remains a follow-up"), promoted from a recorded
+note to a full spec on 2026-12-16 because **defect #8 demonstrated the gap**:
+the `two-kill-storm` RED
+(`jepsen/jepsen-data/two-kill-storm/2026-12-16T16:34:43.377783855-05:00`)
 is a stale-read-after-ACKed-FLUSHALL caused by a healed network that left the
 group split — no auto-reconnect + a 2-kill wiping the other copies of the
 committed FLUSHALL. Postmortem §10.4: "Either fix alone closes it: F2 … or
@@ -222,7 +250,21 @@ the Raft-level liveness signal the node already maintains. A fix that only
   term would dethrone any stale leader on first contact").
 - No wire, checker, nemesis, or gate changes; the frozen oneof untouched.
 
-## 6. GOALS — implementation (deferred; phases, each with a green gate)
+## 6. GOALS — implementation (phases, each with a green gate)
+
+> **Outcome (2026-12-17):** A1, A2, and A3 all landed. A1 and A2 hit their
+> green gates as written. A3's defect-#8 *shape* (split-permanence) is closed
+> and the defect-#8 mechanism is no longer reachable — but the gate suite
+> `two-kill-storm` (flag ON) is still RED in a **narrower, transient shape**:
+> 25 failing keys (vs **31** in the A1+A2 baseline `2026-12-17T00:59:48`; the
+> original defect-#8 RED `2026-12-16T16:34:43` failed **1 key — key 5** — in the
+> more severe split-permanence shape, now closed), **all transient stale
+> reads in the post-heal election-storm window (17:23–17:40 UTC), no lost
+> writes (every key converges), and the cluster converges by 17:40**. The
+> residual is the in-memory-log catch-up limit (defect #7 class), not the
+> reconnect policy; full closure requires the F2 durable log (deferred).
+> **Close approved 2026-12-17 (user): A3 committed with the residual
+> documented.** See the Status block at the top for the full record.
 
 **A1 — the predicate + limbo eviction.** `notLive(now)` on
 `NodeConnectionOutbound` (generalizing `isCommitWitness`); the leader's
@@ -240,21 +282,44 @@ backoff cap rate (bounded dial count in a fixed window — the anti-storm
 pin); dialing a genuinely down peer wastes exactly one dial per step;
 existing suite GREEN (flag OFF).
 
-**A3 — the defect-#8 scenario end-to-end (the discriminator).** Set the
-flag ON; stage the postmortem §10.4 recipe (leaked marathon-shape partition,
-or REJECT/tcp-reset split held until channels die, heal, `two-kill-storm`).
-**Expected: GREEN** — the pair resyncs after the heal; the stale pair can no
-longer form a quorum without the frontier holder (or is dethroned on first
-contact). This is the **RED→GREEN discriminator for defect #8** — and note
-it is satisfied by *either* fix (F2 or this), per postmortem §10.4: the
-discriminator adjudicates the shape, not the mechanism. Full suite GREEN,
-`negctl` PASS, G8 pins + BUG-2 P1–P6 + the 6 vote-rule pins unchanged.
+**A3 — the defect-#8 scenario end-to-end (the discriminator) — LANDED 2026-12-17.**
+Set the flag ON; stage the postmortem §10.4 recipe (leaked marathon-shape
+partition, or REJECT/tcp-reset split held until channels die, heal,
+`two-kill-storm`). **Expected: GREEN** — the pair resyncs after the heal; the
+stale pair can no longer form a quorum without the frontier holder (or is
+dethroned on first contact). This is the **RED→GREEN discriminator for
+defect #8** — and note it is satisfied by *either* fix (F2 or this), per
+postmortem §10.4: the discriminator adjudicates the shape, not the mechanism.
+Full suite GREEN, `negctl` PASS, G8 pins + BUG-2 P1–P6 + the 6 vote-rule pins
+unchanged.
+**Landed (2026-12-17):** bounded connect (`CONNECT_TIMEOUT_MS = 200` in
+`SocketChannelMiddleware.openChannel`); §8.1 ping-pong breaker (a re-dial
+replaces a not-live connection instead of throwing, the live one wins the
+bind); and the catch-up witness exemption (an actively-catching-up follower —
+in-flight snapshot install — is exempt from the 200 ms "acked recently"
+commit-witness test, so it is not wrongly excluded from the commit quorum
+while it advances). 5 new pins: 3 predicate pins in
+`AutoReconnectEvictionTest` (now 12) + 2 leader-level pins in
+`RaftNodeBehaviorLeaderInstallSnapshotTest` (now 40) — the 12-17 shape
+(commit (1,5) via leader+catching-up, not (1,3)/(6)) and the wedge-lapse
+(bug #2 intact). Gates: full suite **647/647 GREEN**, `negctl` **PASS**,
+G8 + BUG-2 P1–P6 + the 6 vote-rule pins unchanged. **The defect-#8 shape is
+closed**; the gate suite's residual (25 transient stale reads in the
+post-heal storm window, no lost writes, converging) is the in-memory-log
+catch-up limit (defect #7 class) — full closure pending the F2 durable log.
+Runs: A3 `jepsen/jepsen-data/two-kill-storm/2026-12-17T12:17:01.457428568-05:00`
+(1828 s, 25 failing keys, ~80.4 ops/s, 73645 read / 73301 write ok, zero
+`:fail`, 48 nemesis ops); A1+A2 baseline
+`.../2026-12-17T00:59:48.245031955-05:00` (31 failing keys); original
+defect-#8 RED `jepsen/jepsen-data/two-kill-storm/2026-12-16T16:34:43.377783855-05:00`
+(1 key — key 5 — the more severe split-permanence shape, now closed).
 
-**A4 — boundedness + performance.** Throughput guard on a healthy run
-(F2-spec A3 analogue): reconnection adds zero steady-state cost when the
-group is healthy (the predicate is checked on the existing heartbeat tick;
-no new threads, no new I/O beyond the existing frames). Re-measure if
-`NOT_LIVE_PERIOD` or the backoff constants are ever retuned.
+**A4 — boundedness + performance (pending — next phase after A3 close).**
+Throughput guard on a healthy run (F2-spec A3 analogue): reconnection adds
+zero steady-state cost when the group is healthy (the predicate is checked on
+the existing heartbeat tick; no new threads, no new I/O beyond the existing
+frames). Re-measure if `NOT_LIVE_PERIOD` or the backoff constants are ever
+retuned.
 
 ## 7. Tradeoffs (the decision-relevant differences vs F2)
 

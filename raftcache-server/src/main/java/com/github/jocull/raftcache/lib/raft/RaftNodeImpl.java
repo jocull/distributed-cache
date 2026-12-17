@@ -309,11 +309,15 @@ class RaftNodeImpl implements RaftNode {
             //   false but ack-stale, never delivering — the defect-#8 shape) is torn down,
             //   so the new working link is the one and no limbo duplicate lingers (it would
             //   block this node's own re-dial via hasNodeConnection and double-send).
-            // - THE LIVE ONE WINS THE BIND: if this node already holds a working link to
-            //   the remote, the incoming is a redundant re-dial — close it rather than
-            //   duplicate the wire. The dialer's side then dies (EOF), its own backoff
-            //   re-dials, and the pair converges on the live channel within one not-live
-            //   period + one dial step (bounded — spec §8.1).
+            // - THE LIVE ONE WINS THE BIND: if this node already holds a WORKING link to
+            //   the remote (handshake complete — see liveConnectionTo), the incoming is a
+            //   redundant re-dial — close it rather than duplicate the wire. The dialer's
+            //   side then dies (EOF), its own backoff re-dials, and the pair converges on
+            //   the live channel within one not-live period + one dial step (bounded —
+            //   spec §8.1). An IN-FLIGHT (never-acked, still-handshaking) outbound does NOT
+            //   count as live: closing the peer's fresh dial in its favor is the
+            //   double-dial ping-pong that looped the 2026-12-17 staging — the incoming is
+            //   accepted instead, and the pair converges the same bounded way.
             // Flag OFF: none of this runs — the pre-existing "incoming is simply added"
             // behavior is preserved exactly (spec §5.4 zero behavior change).
             final NodeAddress remote = incoming.getAddress();
@@ -359,12 +363,33 @@ class RaftNodeImpl implements RaftNode {
         return false;
     }
 
+    /**
+     * A link to this address that counts as LIVE for the §8.1 bind decision: a completed
+     * handshake (BOUND — {@code remoteNodeId != null}), not dead, and not notLive.
+     *
+     * <p>The bound requirement is the double-dial ping-pong breaker (observed 2026-12-17,
+     * A3 staging): when BOTH sides of a pair re-dial, each side holds its own
+     * never-acknowledged, still-handshaking outbound while the peer's fresh dial arrives as
+     * the incoming. If an in-flight handshake counted as "live", each side closed the
+     * peer's fresh link ("the live one wins the bind") — both links died, both sides
+     * re-dialed, and the pair looped forever without ever completing a handshake. A
+     * never-acked link is not a working link; the incoming — which proves a path the peer
+     * just dialed — is at least as good and is therefore accepted. The in-flight outbound
+     * is left alone (the A1 predicate still protects it from limbo eviction) and either
+     * binds or dies on its own; any duplicate a racing handshake leaves behind is cleaned
+     * by the existing dead/limbo discipline, so the pair converges within one not-live
+     * period + one dial step (bounded, spec §8.1). Note {@link #hasUsableConnectionTo} is
+     * UNCHANGED: an in-flight handshake still counts as usable THERE, suppressing a
+     * redundant re-dial of the same peer mid-handshake.
+     */
     private NodeConnectionOutbound liveConnectionTo(NodeAddress remote) {
+        final Instant now = Instant.now();
         synchronized (activeConnections) {
             for (final NodeConnectionOutbound c : activeConnections) {
                 if (c.getRemoteNodeAddress().equals(remote)
+                        && c.getRemoteNodeId() != null
                         && !c.isDead()
-                        && !c.notLive(Instant.now())) {
+                        && !c.notLive(now)) {
                     return c;
                 }
             }
@@ -508,10 +533,17 @@ class RaftNodeImpl implements RaftNode {
      * the ramp at the base again, not the cap.
      *
      * <p>Runs on the node executor (both call sites do), so {@link #newConnection} is
-     * safe here exactly as in {@code connectWithTopology}; dialing blocks this task for
-     * at most the handshake budget — the same established bootstrap discipline as
-     * {@code NodeMain}'s explicit {@code connectTo}, and the spec's accepted cost
-     * ("one handshake per not-live peer per backoff step, ≤ 3 s budget").
+     * safe here exactly as in {@code connectWithTopology}. Each dial blocks this task for
+     * at most the CONNECT budget ({@code SocketChannelMiddleware.CONNECT_TIMEOUT_MS},
+     * 200 ms) plus, only for a peer that accepts but stalls, the 3 s handshake budget —
+     * the same established bootstrap discipline as {@code NodeMain}'s explicit
+     * {@code connectTo}, and the spec's accepted cost ("one handshake per not-live peer
+     * per backoff step, ≤ 3 s budget"). The connect bound is what keeps a tick with
+     * several due-but-down peers from freezing the executor (the OOP S4 8.5 s leader
+     * freeze, and the 2026-12-17 A3 staging, where an UNBOUNDED connect to a
+     * DROP-partitioned peer kernel-retried for minutes and starved heartbeats,
+     * handshakes, and pre-vote replies on a healthy node — spec A4's
+     * "zero steady-state cost" pin in its blocking form).
      *
      * @return the connections established by this tick (empty when the flag is OFF or no
      *         re-dial is due)

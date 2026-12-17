@@ -304,7 +304,9 @@ class AutoReconnectRedialTest {
     }
 
     // ---- §8.1: the double-dial race — "incoming supersedes a not-live outbound;
-    //         the live one wins the bind" (pinned in both directions) ----
+    //         the live one wins the bind" (pinned in both directions; "live" = a
+    //         COMPLETED handshake — an in-flight one never wins the bind, the
+    //         ping-pong breaker) ----
 
     @Test
     void flagOn_anIncomingRedial_supersedesTheNotLiveOutbound() {
@@ -384,6 +386,48 @@ class AutoReconnectRedialTest {
             assertFalse(liveSide.closed, "…untouched (the redundant incoming was the one closed)");
             assertNull(dial.getRemoteNodeId(),
                     "the redundant re-dial was never bound — B never introduced it (the live one won)");
+        }
+    }
+
+    @Test
+    void flagOn_anIncomingRedial_isAccepted_overAnInFlightOutbound_thePingPongBreaker() {
+        try (final PassThruMiddleware middleware = new PassThruMiddleware();
+             final RaftManager raftManager = new RaftManager(new InMemoryTopologyDiscovery(), middleware)) {
+            final RaftNodeImpl nodeA = (RaftNodeImpl) raftManager.newNode("A", new NodeAddress("A-addr"));
+            final RaftNodeImpl nodeB = (RaftNodeImpl) raftManager.newNode("B", new NodeAddress("B-addr"));
+            middleware.addNode(nodeA).addNode(nodeB);
+            nodeB.start().join();
+
+            // B holds its half of a SIMULTANEOUS double dial: an IN-FLIGHT handshake —
+            // not bound yet (remoteNodeId null), never acknowledged — while A's re-dial
+            // arrives as the incoming. This is the 2026-12-17 staging ping-pong: if the
+            // in-flight link counted as "live", B closed A's fresh dial ("the live one
+            // wins"), A symmetrically closed B's, both links died, and the pair re-dialed
+            // forever without ever completing a handshake.
+            final FakeChannelSide inFlightSide = new FakeChannelSide(new NodeAddress("A-addr"));
+            final NodeConnectionOutboundImpl inFlight = newConnection(inFlightSide, null, Instant.EPOCH);
+            nodeB.activeConnections.add(inFlight);
+            nodeB.setAutoReconnect(true);
+
+            final NodeConnectionOutbound dial = nodeA.connectTo(new NodeAddress("B-addr")).join();
+
+            assertEquals(2, connectionsTo(nodeB, "A-addr"),
+                    "the incoming is ACCEPTED, not closed — an in-flight handshake is not a live link");
+            assertTrue(nodeB.getActiveConnections().contains(inFlight),
+                    "the in-flight outbound is left alone (the A1 predicate protects it from limbo eviction)");
+            assertFalse(inFlightSide.closed, "…and its channel is not torn down");
+            // The pair CONVERGES: the accepted incoming completes its handshake (this is
+            // the link that works), instead of dying like the ping-pong generations did.
+            assertBoundWithin(dial, "B", 2_000L);
+            final List<NodeConnectionOutbound> bSide = nodeB.getActiveConnections().stream()
+                    .filter(c -> c.getRemoteNodeAddress().equals(new NodeAddress("A-addr")))
+                    .toList();
+            final NodeConnectionOutbound incoming = bSide.stream().filter(c -> c != inFlight).findFirst()
+                    .orElseThrow(() -> new AssertionError("the incoming link is missing from B's list"));
+            assertBoundWithin(incoming, "A", 2_000L);
+            assertNull(inFlight.getRemoteNodeId(),
+                    "the in-flight half (a dead test channel) never binds — it lingers as the "
+                            + "documented pre-A2 two-link shape until the dead/limbo discipline collects it");
         }
     }
 }

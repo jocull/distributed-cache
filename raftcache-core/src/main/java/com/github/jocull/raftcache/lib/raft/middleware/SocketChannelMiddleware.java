@@ -100,6 +100,23 @@ public class SocketChannelMiddleware implements ChannelMiddleware, AutoCloseable
     static final int HANDSHAKE_TIMEOUT_MS = 3_000;
 
     /**
+     * How long the TCP connect of {@link #openChannel} may block before the dial is failed.
+     * A peer behind a DROP partition (or a host whose route black-holes SYNs) makes the
+     * KERNEL retry the SYN for 60–127 s (tcp_syn_retries) — and {@code openChannel} runs on
+     * the node's single executor in the auto-reconnect re-dial
+     * ({@code RaftNodeImpl#reconnectPeers}), so an unbounded connect freezes the WHOLE node:
+     * heartbeats stop, peer handshakes stall ("introduction still in flight"), pre-vote
+     * replies go late and are dropped — the 2026-12-17 A3 staging, where one staged 2v3
+     * partition held the majority side leaderless for 30+ minutes. 200 ms is ≫ a healthy
+     * in-cluster dial (single-digit milliseconds on the docker bridge) and ≪ the 2 s
+     * backoff cap, so a failed dial stays a cheap "one dial per step" (spec §5.3,
+     * {@code design/AUTO-RECONNECT-SPEC.md}); a {@code SocketTimeoutException} is an
+     * {@code IOException}, so it takes the same failure path as any other connect fault.
+     * Re-tune per spec §8.6 for a real WAN before any multi-host claim.
+     */
+    static final int CONNECT_TIMEOUT_MS = 200;
+
+    /**
      * How many encoded frames may wait in a connection's outbound queue. It bounds memory
      * for a channel whose peer cannot drain (a stopped process parks the writer on the
      * first unsendable frame and the queue absorbs the rest); once full, {@code send()}
@@ -308,9 +325,14 @@ public class SocketChannelMiddleware implements ChannelMiddleware, AutoCloseable
             throw new IllegalArgumentException("Expected host:port node address, got " + targetAddress);
         }
 
-        final Socket socket;
+        final Socket socket = new Socket();
         try {
-            socket = new Socket(host, port);
+            // BOUND the connect itself ({@link #CONNECT_TIMEOUT_MS}): the blocking
+            // {@code new Socket(host, port)} constructor has no timeout, and a DROP-partitioned
+            // peer makes it kernel-retry for minutes — fatal when this runs on the node
+            // executor (see the constant's javadoc). A healthy peer connects in single-digit
+            // milliseconds, so the bound is pure headroom against the down/unreachable case.
+            socket.connect(new InetSocketAddress(host, port), CONNECT_TIMEOUT_MS);
             socket.setTcpNoDelay(true);
             // BOUND the handshake below: a peer whose accept loop is frozen (SIGSTOPped process)
             // still kernel-completes the TCP connect but never ACKs — without a SoTimeout the
@@ -318,6 +340,11 @@ public class SocketChannelMiddleware implements ChannelMiddleware, AutoCloseable
             // IOException, so it takes the same failure path as any other handshake fault.
             socket.setSoTimeout(HANDSHAKE_TIMEOUT_MS);
         } catch (IOException e) {
+            try {
+                socket.close();
+            } catch (IOException ignored) {
+                // best effort: the failure below is what matters
+            }
             throw new IllegalStateException("Could not connect to " + targetAddress, e);
         }
 

@@ -151,6 +151,74 @@ class AutoReconnectEvictionTest {
                 "the interface default must report live for channel-less stubs");
     }
 
+    // ---- the catch-up predicate (2026-12-17, two-kill-storm A3 staging fix) ----
+    // The 200 ms witness window misread a catching-up follower's chunk-cadence acks as
+    // death; isCatchingUp exempts a peer the leader is actively installing a snapshot to.
+
+    @Test
+    void isCatchingUp_pins_freshStamp_neverStamped_and_deadChannel() {
+        final NodeAddress remote = new NodeAddress("remote");
+        final Instant now = Instant.now();
+
+        // The 12-17 RED shape: ack far outside the 200 ms witness window, but the leader is
+        // actively streaming a snapshot to this peer (fresh install activity). The witness
+        // window alone still fails; the catch-up predicate is what keeps it in the quorum.
+        final NodeConnectionOutboundImpl installing = newConnection(new FakeChannelSide(remote), "peer", ACKED_ONCE);
+        installing.noteSnapshotInstallActivity(now);
+        assertFalse(installing.isCommitWitness(now), "a stale ack still fails the 200 ms witness window");
+        assertTrue(installing.isCatchingUp(now), "fresh install activity is catching up — the peer is provably alive");
+        // notLive is deliberately INSENSITIVE to the install stamp (the design keeps the
+        // two disciplines separate: the quorum exemption is about counting, the not-live
+        // eviction is about the ack horizon). An epoch-era ack is outside the five-second
+        // horizon with or without install activity. In production this synthetic shape
+        // cannot persist: the install path refreshes the ack stamp on every reply
+        // (RaftNodeBehaviorLeader), so a truly advancing peer is always inside it.
+        assertTrue(installing.notLive(now),
+                "notLive looks only at the ack horizon: the install stamp does not extend it");
+
+        // Never stamped is never catching up (the fail-closed default, like never-ack'd in notLive).
+        assertFalse(newConnection(new FakeChannelSide(remote), "peer", now).isCatchingUp(now),
+                "no install activity — not catching up (fail-closed)");
+
+        // A dead transport never witnesses, catching up or not: the bug #2 premise applies
+        // in full — the retained position is unbacked, whatever the stamps.
+        final NodeConnectionOutboundImpl deadPeer = newConnection(dead(remote), "peer", ACKED_ONCE);
+        deadPeer.noteSnapshotInstallActivity(now);
+        assertFalse(deadPeer.isCatchingUp(now), "a dead channel is never catching up, whatever the stamps");
+        assertFalse(deadPeer.isCommitWitness(now), "and it still fails the witness window (dead never witnesses)");
+    }
+
+    @Test
+    void isCatchingUp_decaysWithTheWindow_soAWedgedPeerIsExcludedAgain() {
+        // The SIGSTOP wedge (2026-12-02): install activity once, then silence. The exemption
+        // must LAPSE once the activity is outside the window — a wedged peer is excluded
+        // exactly as before the fix (bug #2's protection for peers that are NOT advancing).
+        // Shrinking the window to zero models "activity outside the window" deterministically
+        // (same precedent as the NOT_LIVE_PERIOD boundary pins above).
+        final Duration saved = NodeConnectionOutboundImpl.CATCH_UP_WINDOW;
+        NodeConnectionOutboundImpl.CATCH_UP_WINDOW = Duration.ZERO;
+        try {
+            final NodeAddress remote = new NodeAddress("remote");
+            final NodeConnectionOutboundImpl wedged = newConnection(new FakeChannelSide(remote), "peer", ACKED_ONCE);
+            wedged.noteSnapshotInstallActivity(Instant.now());
+            assertFalse(wedged.isCatchingUp(Instant.now()),
+                    "activity outside the window is no longer catching up — the wedge is excluded");
+            assertTrue(wedged.notLive(Instant.now()),
+                    "and the not-live eviction discipline is untouched: a stale-ack peer is still evictable");
+        } finally {
+            NodeConnectionOutboundImpl.CATCH_UP_WINDOW = saved;
+        }
+    }
+
+    @Test
+    void isCatchingUp_interface_default_is_false_for_channelless_stubs() {
+        // Stub-safety (NodeCommunicationState#isCatchingUp): channel-less test doubles never
+        // report catching up, preserving the pre-fix behavior exactly (same precedent as
+        // isDead() / isCommitWitness() / notLive()).
+        assertFalse(StubConnection.INSTANCE.isCatchingUp(Instant.now()),
+                "the interface default must report not-catching-up for channel-less stubs");
+    }
+
     // ---- node-level eviction: the flag-OFF / flag-ON split ----
 
     @Test

@@ -70,6 +70,50 @@ public interface NodeCommunicationState {
     }
 
     /**
+     * Records that the LEADER is actively streaming a snapshot install to this peer as of
+     * {@code now} (see {@link #isCatchingUp(Instant)}). The leader calls it when a transfer
+     * starts and on every in-flight chunk reply — a reply is proof the follower is alive and
+     * responsive (the follower side of the same exchange).
+     * Default is a no-op: interface stubs in tests (and other implementations) simply never
+     * catch up, preserving the pre-fix behavior exactly (same precedent as {@link #isDead()}
+     * and {@link #isCommitWitness(Instant)}).
+     */
+    default void noteSnapshotInstallActivity(Instant now) {
+    }
+
+    /**
+     * True while this peer is actively CATCHING UP through a snapshot install as of
+     * {@code now}: the leader stamped install activity (see {@link #noteSnapshotInstallActivity(Instant)})
+     * within the catch-up window, and the transport is not dead.
+     *
+     * <p>Why the witness gate must not misread this as dead: a follower that just reconnected
+     * (or reattached after a split) is BEHIND — it is installing a snapshot and replaying,
+     * acking on a chunk-reply cadence (seconds-scale pacing), not the 50 ms heartbeat cadence
+     * {@link #isCommitWitness(Instant)}'s window is tuned for. The one "acked recently"
+     * signal reads that slowness as "not alive" and kicks a live, progressing peer out of the
+     * commit quorum — with the peer's verified position excluded, the leader can no longer
+     * reach its majority and the cluster tears itself apart in elections (the 2026-12-17
+     * two-kill-storm RED: "Witness node-3 is not live (last ack 213 ms ago) - excluding"
+     * directly after "Follower node-3 installed to 16545 - resuming appends"). A peer the
+     * leader is literally exchanging bytes with is, by construction, alive: counting it is
+     * safe because the commit quorum counts its VERIFIED position (a real position of the
+     * leader's own log, or the epoch, which merely caps the commit), never its self-reported
+     * tail.
+     *
+     * <p>The stamp decays: a WEDGED peer (half-open TCP, frozen process) stops replying, its
+     * last activity goes stale, and it is excluded exactly as before once the window lapses —
+     * bug #2's dead/wedged-peer protection is preserved for peers that are NOT advancing.
+     * Callers pass {@code now} so the check stays deterministic and testable.
+     *
+     * <p>Default false: interface stubs in tests always report "not catching up", preserving
+     * the pre-fix behavior exactly (same precedent as {@link #isDead()} and
+     * {@link #isCommitWitness(Instant)}).
+     */
+    default boolean isCatchingUp(Instant now) {
+        return false;
+    }
+
+    /**
      * True when this connection's peer can no longer deliver — either its transport is dead
      * (see {@link #isDead()}) or it was healthy (it has acknowledged) and then went silent beyond
      * a bounded not-live period (the "limbo" shape: kernel retransmit limbo / a healed network

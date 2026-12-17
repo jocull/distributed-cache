@@ -35,6 +35,7 @@ import java.io.ByteArrayOutputStream;
 import java.io.IOException;
 import java.io.NotSerializableException;
 import java.io.ObjectOutputStream;
+import java.time.Duration;
 import java.time.Instant;
 import java.util.ArrayList;
 import java.util.Arrays;
@@ -1617,6 +1618,96 @@ class RaftNodeBehaviorLeaderInstallSnapshotTest {
         }
     }
 
+    // ---- CATCH-UP EXEMPTION (two-kill-storm A3 staging, 2026-12-17): the witness gate ----
+    // must not misread a catching-up follower's chunk-cadence acks as death. A peer the
+    // leader is actively installing a snapshot to is provably alive and completes the
+    // commit quorum at its VERIFIED position (capped, never the leader's tail); a WEDGED
+    // peer whose install activity went stale is excluded exactly as before (bug #2 intact).
+
+    @Test
+    void catchingUpPeer_ackOutsideTheWitnessWindow_completesTheCommitQuorumAtItsVerifiedPosition() {
+        try (final PassThruMiddleware middleware = new PassThruMiddleware();
+             final RaftManager raftManager = new RaftManager(new InMemoryTopologyDiscovery(), middleware)) {
+            final RaftNodeImpl node = newLeader(raftManager);
+            final RaftNodeBehaviorLeader leader = (RaftNodeBehaviorLeader) node.currentReceiver();
+
+            // The 12-17 RED shape on 3 nodes (majority 2): a LIVE witness at index 3 and a
+            // CATCHING-UP peer whose ack sits outside the 200 ms window at the commit check
+            // (the stub's standing isCommitWitness=false) but whose catch-up stamp is fresh
+            // — driven by the LEADER's real install path, which verifies the peer at (1,5)
+            // and stamps the activity. Without the exemption the quorum is
+            // [leader@6, live@3] and commit stops at 3 (the 12-17 stall, 2 of 3 instead of
+            // the 2-of-3 the live set genuinely holds); with it, [leader@6, catching@5,
+            // live@3] and the quorum minimum is 5. Commit must also NOT reach 6: the peer
+            // counts only at the position the leader VERIFIED (1,5) — never the leader's
+            // own tail.
+            final RecordingConnection live = new RecordingConnection("live", new TermIndex(TERM, 3L));
+            final CatchingUp catchingUp = new CatchingUp("catchingUp", new TermIndex(TERM, 5L));
+            node.activeConnections.add(live);
+            node.activeConnections.add(catchingUp);
+
+            // The install completes: the real leader path verifies (1,5) and stamps the
+            // catch-up activity. Its own commit check runs BEFORE the stamp is set (the
+            // reply handler's ordering), so the exemption does not kick in yet — and
+            // nothing has been committed anyway, since live has not spoken.
+            leader.onInstallSnapshotResponse(catchingUp, new InstallSnapshotResponse(TERM, 5L));
+            assertEquals(0L, node.logs.getCommittedTermIndex().getIndex(),
+                    "before the live witness acks, nothing is committed (the reply's own commit check precedes the stamp)");
+
+            // The live witness's ack lands IN THE GAP after the reply — the 12-17 moment
+            // (a commit check 213 ms after a fresh ack, while the catching-up peer's ack is
+            // outside the window). The gate must count the catching-up peer on its fresh
+            // install stamp, not its stale-by-window ack.
+            leader.onAcknowledgeEntries(live, new AcknowledgeEntries(TERM, true, ti(TERM, 3L)));
+
+            assertEquals(new TermIndex(TERM, 5L), node.logs.getCommittedTermIndex(),
+                    "a catching-up peer completes the quorum at its VERIFIED position: commit is leader(6) + catching(5), not leader(6) + live(3)");
+            closeCurrent(node);
+        }
+    }
+
+    @Test
+    void wedgedPeer_staleInstallActivity_isExcludedAgain_evenWithAVerifiedPosition() {
+        // The SIGSTOP wedge (2026-12-02) with a verified position: a peer that ONCE caught
+        // up (verified at the boundary) then stops replying. The exemption must LAPSE once
+        // its activity is outside the catch-up window — counting its retained verified
+        // position would commit [leader@6, wedged@5], a quorum the live set never held
+        // (leader death then loses the entries: non-linearizable). The window is zeroed
+        // (try/finally) so "now" sits past the stamp deterministically — the same
+        // precedent as the NOT_LIVE_PERIOD boundary pins in AutoReconnectEvictionTest.
+        final Duration savedWindow = NodeConnectionOutboundImpl.CATCH_UP_WINDOW;
+        NodeConnectionOutboundImpl.CATCH_UP_WINDOW = Duration.ZERO;
+        try {
+            try (final PassThruMiddleware middleware = new PassThruMiddleware();
+                 final RaftManager raftManager = new RaftManager(new InMemoryTopologyDiscovery(), middleware)) {
+                final RaftNodeImpl node = newLeader(raftManager);
+                final RaftNodeBehaviorLeader leader = (RaftNodeBehaviorLeader) node.currentReceiver();
+
+                final RecordingConnection live = new RecordingConnection("live", new TermIndex(TERM, 3L));
+                final CatchingUp wedged = new CatchingUp("wedged", new TermIndex(TERM, 5L));
+                node.activeConnections.add(live);
+                node.activeConnections.add(wedged);
+
+                // The install completed (verified (1,5), activity stamped) — then the peer
+                // wedged: with the window zeroed, its activity is already outside it.
+                leader.onInstallSnapshotResponse(wedged, new InstallSnapshotResponse(TERM, 5L));
+                assertEquals(0L, node.logs.getCommittedTermIndex().getIndex(),
+                        "nothing committed before the live witness speaks");
+
+                // The live witness's ack drives the decisive commit check: the wedged peer
+                // fails BOTH predicates (witness window AND the lapsed catch-up window) and
+                // must be excluded — its verified (1,5) stays out of the quorum.
+                leader.onAcknowledgeEntries(live, new AcknowledgeEntries(TERM, true, ti(TERM, 3L)));
+
+                assertEquals(new TermIndex(TERM, 3L), node.logs.getCommittedTermIndex(),
+                        "a peer whose install activity went stale is excluded again: its verified position must not complete the quorum (bug #2 intact)");
+                closeCurrent(node);
+            }
+        } finally {
+            NodeConnectionOutboundImpl.CATCH_UP_WINDOW = savedWindow;
+        }
+    }
+
     // ---- NO-REWIND (bug #2, 2026-12-09): a stale ack reporting a LOWER tail keeps the
     // ---- stored (higher) tail; genuine forward progress is still adopted.
 
@@ -1872,6 +1963,11 @@ class RaftNodeBehaviorLeaderInstallSnapshotTest {
         private TermIndex verifiedMatchIndex = TermIndex.EPOCH;
         private Instant lastEntriesSent = Instant.EPOCH;
         private Instant lastEntriesAcknowledged = ACKED_ONCE;
+        // CATCH-UP STAMP: a real mirror of NodeConnectionOutboundImpl's stamp — the leader's
+        // install path (transfer start, in-flight reply, completion) stamps it through the
+        // interface, and isCatchingUp checks it against the same CATCH_UP_WINDOW production
+        // uses. Starts at the epoch (never catching up) exactly like production.
+        private Instant lastSnapshotInstallActivity = Instant.EPOCH;
 
         RecordingConnection(String remoteNodeId) {
             this.remoteNodeId = remoteNodeId;
@@ -1942,6 +2038,18 @@ class RaftNodeBehaviorLeaderInstallSnapshotTest {
         @Override
         public void setLastEntriesAcknowledged(Instant lastEntriesAcknowledged) {
             this.lastEntriesAcknowledged = lastEntriesAcknowledged;
+        }
+
+        @Override
+        public void noteSnapshotInstallActivity(Instant now) {
+            this.lastSnapshotInstallActivity = now;
+        }
+
+        @Override
+        public boolean isCatchingUp(Instant now) {
+            // Real window check against the production constant (same package): a never-
+            // stamped stub (epoch) is never catching up — the fail-closed default.
+            return lastSnapshotInstallActivity.plus(NodeConnectionOutboundImpl.CATCH_UP_WINDOW).isAfter(now);
         }
 
         // ---- NodeCommunicationSender (record the two we are here for) ----
@@ -2059,6 +2167,26 @@ class RaftNodeBehaviorLeaderInstallSnapshotTest {
      */
     private static final class NonWitness extends RecordingConnection {
         NonWitness(String remoteNodeId, TermIndex termIndex) {
+            super(remoteNodeId, termIndex);
+        }
+
+        @Override
+        public boolean isCommitWitness(Instant now) {
+            return false;
+        }
+    }
+
+    /**
+     * A {@link RecordingConnection} whose ack sits OUTSIDE the 200 ms witness window at the
+     * commit check — the production shape of a peer acking on a chunk-reply cadence (or a
+     * dead/wedged one) — while its CATCH-UP stamp is driven by the leader's real install
+     * path ({@link RecordingConnection#isCatchingUp} checks it against the production
+     * {@code CATCH_UP_WINDOW}). This is the exact composition the 12-17 exemption changes:
+     * {@code !isCommitWitness && isCatchingUp} counts the peer in the quorum;
+     * {@code !isCommitWitness && !isCatchingUp} excludes it exactly as before.
+     */
+    private static final class CatchingUp extends RecordingConnection {
+        CatchingUp(String remoteNodeId, TermIndex termIndex) {
             super(remoteNodeId, termIndex);
         }
 
