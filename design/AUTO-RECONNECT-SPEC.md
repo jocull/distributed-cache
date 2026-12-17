@@ -1,0 +1,328 @@
+# Auto-Reconnect (spec)
+
+**Status:** SPEC — **DEFERRED / ON HOLD** (2026-12-16). Not started; to be
+resumed only on the user's go-ahead. This is the **`NETWORKING.md` §6.1
+recorded follow-up** ("Auto-reconnect … Policy (backoff, who-dials-whom)
+remains a follow-up"), promoted from a recorded note to a full spec on
+2026-12-16 because **defect #8 demonstrated the gap**: the `two-kill-storm`
+RED (`jepsen/jepsen-data/two-kill-storm/2026-12-16T16:34:43.377783855-05:00`)
+is a stale-read-after-ACKed-FLUSHALL caused by a healed network that left the
+group split — no auto-reconnect + a 2-kill wiping the other copies of the
+committed FLUSHALL. Postmortem §10.4: "Either fix alone closes it: F2 … or
+auto-reconnect (NETWORKING 6.1) — the pair would resync after the heal, and
+node-3's newer term would dethrone any stale leader on first contact."
+
+**Context documents (read in order):**
+- `design/ENDURANCE-STORM-POSTMORTEM-2026-12-15.md` §10.4 — the defect #8
+  RED: the seven-link chain, the code-level limbo mechanism, the
+  reproduction recipe, the standing harness rule. §10.3.3 — the
+  single-connected-group premise of the 2-kill safety proof.
+- `NETWORKING.md` — §2 (bounded sends, the "dropped frames are safe to lose"
+  design), §6.1 (this follow-up, as recorded).
+- `design/FOLLOWUP-2-DURABLE-RAFT-LOG-SPEC.md` — the complementary fix (F2).
+  §5.7 addendum: the same defect #8 scenario re-run under F2.
+
+## 1. The demonstrated gap (code facts)
+
+The system's re-establishment mechanism **exists but is policy-less and, in
+the defect-#8 shape, structurally blocked**:
+
+1. **The API exists, called once at boot.** `RaftNode.connectWithTopology()`
+   / `connectTo(NodeAddress)` (`RaftNode.java:47-75`, `RaftNodeImpl.java:465-471`)
+   are idempotent and executor-enqueued (`RaftManager.java:172`); they are
+   invoked **only at startup** (`NodeMain.java:214` phase 4; `Main.java:164`).
+   `RaftNode.java:69-70` documents the gap: "no auto-reconnect;
+   re-establishment is an explicit `connectWithTopology()`/`connectTo()`".
+2. **The detection signal exists, is used for one purpose, and the action is
+   missing.** The leader heartbeats every 50 ms
+   (`RaftNodeBehaviorLeader.java:49` `heartbeatTimeoutMillis`); each outbound
+   connection tracks `lastEntriesAcknowledged`
+   (`NodeConnectionOutboundImpl.java:46,115-120`); and the existing
+   liveness predicate `isCommitWitness(now)` =
+   `!isDead() && lastEntriesAcknowledged.plus(200ms).isAfter(now)`
+   (`NodeConnectionOutboundImpl.java:23,389`). The leader already *acts on*
+   this — but only to **exclude stale peers from the commit quorum**
+   (`RaftNodeBehaviorLeader.java:640`: "Witness node-1 is not live (last ack
+   …, dead=false) — excluding from commit quorum"). In the defect-#8 run the
+   node logged exactly this for node-1/node-2, then **did nothing else**:
+   no re-dial, no channel replacement. Detection present; policy absent.
+3. **A limbo channel blocks reconnection structurally.**
+   `RaftNodeImpl.newConnection` (`RaftNodeImpl.java:263-269`) throws
+   `IllegalStateException("Node … already has a connection")` if any
+   connection to that remote exists; the only removal path evicts
+   `isDead()==true` connections (`RaftNodeBehaviorLeader.java:476-496`,
+   "the peer must re-dial"). A limbo channel — kernel retransmit limbo:
+   writes accepted, never delivered, no error surfaced, `isDead()==false`
+   (postmortem §10.4, link 3) — is **never evicted, so it can never be
+   re-dialed**. The peer "must re-dial," and the re-dial that must happen is
+   on the side holding the limbo channel. Neither side ever dials.
+4. **The bounded-send design already makes re-dial safe.** Dropped /
+   undelivered frames are "safe to lose: raft traffic is ack-gated and
+   retransmitted" (`SocketChannelMiddleware.java` bounded-sends javadoc:
+   `MAX_PENDING_FRAMES=128`, `SEND_OFFER_TIMEOUT_MS=10`, drop-newest). A
+   replacement channel loses only what the old one never delivered — which
+   the protocol retransmits or the client re-invokes. Re-dial does not
+   weaken any existing guarantee.
+
+**The gap in one sentence:** a healed (or persistent) transport split is
+invisible to the policy layer — the node *knows* the peer is not live
+(it logs it), *cannot* replace the channel that can't deliver (limbo guard),
+and *has no rule* telling it when and how to dial again.
+
+## 2. What auto-reconnect is / is not
+
+**Is:** a transport **liveness policy** over the existing
+`connectWithTopology`/`connectTo`/`disconnectFrom` machinery:
+
+- a **not-live predicate** generalizing the existing witness window (dead
+  OR ack-stale beyond a bounded not-live period — §5.1);
+- **limbo-channel replacement**: the not-live predicate feeds the eviction
+  path, unblocking re-dial (§5.2);
+- a **re-dial policy** (who-dials-whom + per-peer exponential backoff with
+  jitter, bounded, reset on a successful handshake — §5.3).
+
+It restores the **connectivity premise** of the canonical Raft
+safety/liveness arguments (the §10.3.3 single-connected-group premise)
+*by supplying the environment* — exactly the F2 posture ("restore the
+premise instead of adding a gate", F2 spec §4), applied to the transport
+premise instead of the persistence premise.
+
+**Is not (hard scope, per the standing rules):**
+- **No vote-rule change, no new gate, no persistent refusal state.**
+  Reconnection supplies connectivity; it is never compared in a vote, and a
+  node that failed to reconnect is simply *unreachable* — honest, no
+  self-livelock, no §8.6-shaped remembered state (the
+  `ENDURANCE-EXTREME-WGL-POSTMORTEM` §8.6 standing rule applies by analogy:
+  persistence/connectivity may only **supply**, never refuse).
+- **No new wire message.** The re-established channel reuses the existing
+  `Introduction` handshake frame (`RaftNodeImpl.java:283-288`);
+  `wire.proto` oneof 1–24 stays frozen.
+- **No changes to the checker, the client, the nemesis effect functions, or
+  `negctl`.** The bar that RED'd is the bar that adjudicates.
+- **No changes to the bounded-send design** (`MAX_PENDING_FRAMES`,
+  `SEND_OFFER_TIMEOUT_MS`, drop-newest), the liveness-witness gate, the
+  commit-quorum replica filter, or the leader's existing dead-connection
+  eviction (which this spec *extends*, not replaces).
+- **Not a safety fix for defect #7.** A kill still wipes an in-memory log;
+  reconnection does not restore lost copies. F2 closes #7 **and** #8;
+  auto-reconnect closes **#8 only**. They are complementary, independent code
+  paths (transport vs. log persistence), and both may land.
+- **Opt-in default-OFF** (the watermark/IT lesson, F2 spec §5.5): the
+  partition ITs in `NETWORKING.md` (N4/N5) and the stage-D IT 7 assert the
+  *documented* "a dead channel stays dead" behavior; flipping it by default
+  would re-derive those assertions. The policy sits behind a flag (see §5.4).
+
+## 3. The invariant to restore (one sentence)
+
+**A peer channel that can no longer deliver — dead, or ack-stale beyond a
+bounded period — is replaceable and is re-dialed by policy within a bounded
+time**, so that a healed split converges to a single connected Raft group
+without an operator action, while a persistent split stays quiet (bounded
+backoff, no hot dial loop).
+
+## 4. The two failure modes (the policy must cover both)
+
+| Mode | Transport state | Detected by | Today's behavior | Defect-#8 role |
+|---|---|---|---|---|
+| **(a) transport-dead** | channel marked dead (`isDead()==true`) | the dead flag; writer thread error | evicted (leader path only) with "the peer must re-dial" — and the re-dial never comes | the post-run storm's stuck channels; the same mechanism at smaller scale |
+| **(b) limbo / alive-stuck** | `isDead()==false`; writes accepted by the kernel, never delivered; no error | **only the application-level ack signal** (`lastEntriesAcknowledged` stale while heartbeats flow) | *nothing* — never evicted, never re-dialed, excluded from commit quorum only | **the defect-#8 mode** — node-1/node-2 vs node-3 for the whole 65-s window |
+
+Mode (b) is the hard one and the one the spec exists for: the transport
+layer *cannot* tell the node the channel is bad, so the policy must key off
+the Raft-level liveness signal the node already maintains. A fix that only
+"reconnects when the channel is dead" leaves defect #8 open.
+
+## 5. Design (sketch — decisions finalized in the goal phases)
+
+### 5.1 Detection — generalize the existing liveness signal
+
+- **Predicate:** `notLive(now) := isDead() || lastEntriesAcknowledged
+  .plus(NOT_LIVE_PERIOD).isBefore(now)`. `NOT_LIVE_PERIOD` is a **new,
+  larger** constant (distinct from the 200 ms `COMMIT_WITNESS_WINDOW`, which
+  is tuned for the commit-witness role, not for reconnection) — candidate
+  order of seconds, configurable; it must be ≫ the 50 ms heartbeat cadence
+  and ≪ any test window that asserts "still split".
+- **Why the ack signal is sound in a quiet cluster:** the leader heartbeats
+  every 50 ms (empty `AppendEntries`, still ack-gated), so a *healthy*
+  follower's `lastEntriesAcknowledged` keeps advancing even with zero
+  workload. Staleness is therefore a split/limbo signal, not an idle-cluster
+  artifact. (Confirm in P1 that the follower acks heartbeat frames — the
+  defect-#8 logs show acks tracking AppendEntries traffic; heartbeats are
+  the same frame type.)
+- **Trigger on both sides.** Leader: the existing "Witness … is not live"
+  path is the natural call site (it already evaluates the predicate per
+  replica). Follower: the election-timeout path already observes
+  "no `AppendEntries` received"; the re-dial policy piggybacks on the same
+  tick (a follower that is storming pre-votes is, by definition, not
+  receiving from the leader it believes in — the defect-#8 node-1 was doing
+  exactly this for 28 minutes).
+
+### 5.2 Replacement (unblock the limbo channel)
+
+- Extend the leader's dead-connection eviction
+  (`RaftNodeBehaviorLeader.java:476-496`) from `isDead()`-keyed to
+  `notLive(now)`-keyed — same mechanism (drop under the list monitor, close
+  outside it), same log line, plus the limbo case. The follower-side
+  equivalent lives wherever that node's peer set is maintained
+  (`RaftNodeImpl.activeConnections`).
+- After eviction, `connectTo(remote)` passes the
+  "already has a connection" guard (`RaftNodeImpl.java:263-269`) — the
+  structural block of §1.3 is removed by construction.
+- **Undelivered-queue safety:** nothing new to prove — §1.4. The replacement
+  channel starts at the node's current `TermIndex`; the peer's
+  `prevLogEntry` check retransmits from the divergence point (the
+  S6 zombie/transfer path, `RaftNodeBehaviorLeader.java:470-475` comment,
+  already depends on exactly this).
+
+### 5.3 Policy (who-dials-whom, backoff)
+
+- **Who-dials-whom — full mesh, each side independent** (recommended): every
+  node re-dials its own not-live peers. Rationale: with a deterministic
+  split ("lower id dials higher"), a pair where the designated dialer is
+  down cannot reconnect until it is up — coupling recovery to node
+  identity. Full mesh costs one extra handshake per healed pair; dials are
+  cheap (handshake budget 3 s, `HANDSHAKE_TIMEOUT_MS`; sub-millisecond on
+  loopback) and each side's backoff is independent, so recovery of any pair
+  depends on exactly one node being up — the minimum possible.
+  Double-dial race (both sides dial each other, or a dial meets the peer's
+  inbound) resolves in the existing accept/bind flow — **open question, P2**
+  (§8.1).
+- **Backoff:** per-peer exponential with jitter (e.g. 100 ms base → 2 s
+  cap), reset on a successful handshake + `Introduction` exchange.
+  **Boundedness requirements** (acceptance A4): a *persistent* split yields
+  a dial every ≥ base·2^k (bounded rate, quiet cluster — the defect-#8
+  lesson is that a split can last 28+ minutes; the policy must not burn CPU
+  or log volume in that window); a *healed* split converges in one dial
+  round (≤ cap + handshake).
+- **No "is the peer down?" heuristic.** A killed peer and a split peer are
+  indistinguishable from the ack signal (both go silent). Re-dialing a down
+  peer costs one dial per backoff step — bounded and harmless. Do not add a
+  down/up oracle; it would be new state the standing rules forbid.
+
+### 5.4 Wiring — opt-in, default OFF (the IT-assertion lesson)
+
+- A configuration flag on the node (constructor/setter, mirroring the
+  `snapshotStore` opt-in shape, `RaftNodeImpl.java:78`) — **default OFF**:
+  the documented `NETWORKING.md` behavior ("a dead channel stays dead")
+  remains the default, and the partition ITs (N4/N5), the stage-D IT 7, and
+  the existing `RaftNodeDisconnectTest` keep their assertions untouched.
+- The Jepsen harness and any suite that needs healing set the flag ON.
+  (This also makes the two-kill-storm RED→GREEN discriminator §6.A4
+  *opt-in-verifiable*: the flag ON is the system under test.)
+- In-JVM default stays OFF so no existing suite's environment changes under
+  it — the same posture as F2 spec §5.5.
+
+### 5.5 Why this satisfies the standing rules
+
+- Supplies the **environment** (connectivity), never a gate: the predicate
+  drives *re-establishment only*; no vote compares it; no node remembers a
+  refusal; a node that can't reach a peer is unreachable — the protocol's
+  existing liveness machinery (elections, leader dethronement by term)
+  handles the rest, as the defect-#8 analysis predicts ("node-3's newer
+  term would dethrone any stale leader on first contact").
+- No wire, checker, nemesis, or gate changes; the frozen oneof untouched.
+
+## 6. GOALS — implementation (deferred; phases, each with a green gate)
+
+**A1 — the predicate + limbo eviction.** `notLive(now)` on
+`NodeConnectionOutbound` (generalizing `isCommitWitness`); the leader's
+eviction path extended to `notLive`; the follower-side equivalent.
+**Pins:** a limbo (alive-stuck) connection is evicted after
+`NOT_LIVE_PERIOD`; a new connection to the same remote can then be
+established (the §1.3 structural block is gone); a healthy quiet-cluster
+pair is **not** evicted (heartbeat acks keep the signal fresh — the
+false-positive guard); existing suite GREEN (flag OFF: zero behavior change).
+
+**A2 — the re-dial policy.** per-peer backoff + full-mesh trigger; the
+double-dial race resolved and pinned (§8.1). **Pins:** healed split
+converges in ≤ one backoff cap + handshake; persistent split stays at the
+backoff cap rate (bounded dial count in a fixed window — the anti-storm
+pin); dialing a genuinely down peer wastes exactly one dial per step;
+existing suite GREEN (flag OFF).
+
+**A3 — the defect-#8 scenario end-to-end (the discriminator).** Set the
+flag ON; stage the postmortem §10.4 recipe (leaked marathon-shape partition,
+or REJECT/tcp-reset split held until channels die, heal, `two-kill-storm`).
+**Expected: GREEN** — the pair resyncs after the heal; the stale pair can no
+longer form a quorum without the frontier holder (or is dethroned on first
+contact). This is the **RED→GREEN discriminator for defect #8** — and note
+it is satisfied by *either* fix (F2 or this), per postmortem §10.4: the
+discriminator adjudicates the shape, not the mechanism. Full suite GREEN,
+`negctl` PASS, G8 pins + BUG-2 P1–P6 + the 6 vote-rule pins unchanged.
+
+**A4 — boundedness + performance.** Throughput guard on a healthy run
+(F2-spec A3 analogue): reconnection adds zero steady-state cost when the
+group is healthy (the predicate is checked on the existing heartbeat tick;
+no new threads, no new I/O beyond the existing frames). Re-measure if
+`NOT_LIVE_PERIOD` or the backoff constants are ever retuned.
+
+## 7. Tradeoffs (the decision-relevant differences vs F2)
+
+| Dimension | Auto-reconnect (this) | F2 (durable log) |
+|---|---|---|
+| **Disk** | **None.** No files, no fsync, no retention, no write-path I/O. | One WAL per node; flush (≠ fsync) per batch; fsync **default OFF** (page-cache scope); throughput guard A3 (F2 spec §5.1/§5.9/§8) |
+| **What it restores** | the **connectivity** premise (splits heal themselves) | the **persistence** premise (a restarted node holds what it ack'd) |
+| **Defects closed** | #8 (split quorum-wipe). Liveness side-benefits: stale-leader dethronement, partition healing, the post-run storm class | **#7 and #8** (kill-wipe shapes) |
+| **Cost paid** | network: one handshake per not-live peer per backoff step (≤ 3 s budget); policy state in-memory (per-peer backoff counters) | I/O on the hot path (bounded); disk retention (bounded, F2 spec §8); replay cost at startup (bounded, F2 spec §8) |
+| **Behavior-change surface** | the documented "dead channel stays dead" becomes "dead/limbo channel is replaced" — **only when the flag is ON** (opt-in, §5.4); partition ITs untouched at default | production restarts reload state — the *intended* change; in-JVM tests unchanged (opt-in) |
+| **Leaves open** | #7 (a kill still wipes memory) | the split shape stays possible *in principle* (mitigated: a split-off holder is no longer the only copy) — but postmortem §10.4 holds that F2 alone closes the #8 *shape* |
+| **Risk class** | liveness/transport (bounded by backoff; no safety surface) | durability/consistency (bounded by the ack-gated write path; the §8.6 shape is structurally excluded, F2 spec §5.6) |
+
+**If only one may be funded, F2 is the higher-leverage fix** (closes both
+defects, and its correctness argument — F2 spec §5.7 — is the canonical
+Raft leader-completeness proof, not a scenario argument). Auto-reconnect is
+the fix for the **split class** and the liveness class (post-run election
+storms, unhealed partitions), and it is what makes the §10.3.3 safety proof
+hold *without* harness discipline. They do not conflict and may both land.
+
+## 8. Risks / open questions
+
+1. **Double-dial / channel-replacement semantics.** If both sides re-dial
+   (or a re-dial meets the peer's inbound `onNewConnection`), the node may
+   briefly hold two connections to one remote — the `newConnection` guard
+   (`RaftNodeImpl.java:263-269`) throws on that. Define the replacement rule
+   (incoming supersedes a not-live outbound; the live one wins the bind) and
+   pin it in P2. This is the main new concurrency surface.
+2. **`NOT_LIVE_PERIOD` tuning.** Must be ≫ 50 ms heartbeat (else healthy
+   pairs flapped by a GC pause get re-dialed) and ≪ any test window that
+   asserts a split still holds. Candidate: seconds, configurable; the 200 ms
+   `COMMIT_WITNESS_WINDOW` is a floor, not the value.
+3. **GC pauses vs limbo.** A long STW pause on one side looks like "no
+   acks" to the other. Bounded re-dial is safe (the existing S4/S6
+   post-mortems pinned that paused processes are handled by the bounded-send
+   design); the eviction predicate must not be so aggressive that a 2-s GC
+   pause tears down and rebuilds healthy channels — another argument for
+   `NOT_LIVE_PERIOD` ≫ the worst observed pause.
+4. **Interaction with the leader's existing eviction** (both mutate
+   `activeConnections`): same list monitor, same "drop under the monitor,
+   close outside" discipline (`RaftNodeBehaviorLeader.java:473-481`); no new
+   lock ordering.
+5. **B4 wire clients** (non-replica, unbound connections —
+   `RaftNodeBehaviorLeader.java:500-503`) must be excluded from the peer
+   re-dial policy (they are not raft peers; their liveness is the client's
+   own business).
+6. **Cross-JVM / multi-host:** same design; dials cross real `host:port`.
+   Backoff constants should be re-tuned against a real network (handshake
+   latency is no longer sub-millisecond) before any multi-host claim.
+7. **Log volume.** The defect-#8 run's 28-minute split produced a
+   high-volume "Witness … is not live" warn stream. The policy's not-live
+   handling must be **rate-limited logging** (one warn per not-live
+   transition + periodic re-warn), not per-tick.
+
+## 9. References
+
+- `design/ENDURANCE-STORM-POSTMORTEM-2026-12-15.md` §10.4 (defect #8: chain,
+  limbo mechanism, repro recipe, standing harness rule), §10.3.3 (the
+  single-connected-group premise this restores)
+- `design/JEPSEN.md` §7 (defect #8 ledger entry; status line)
+- `NETWORKING.md` §6.1 (this follow-up as recorded), §2 (bounded sends),
+  §3 invariants N1–N6
+- `design/FOLLOWUP-2-DURABLE-RAFT-LOG-SPEC.md` (the complementary fix;
+  §5.7 addendum)
+- Code: `SocketChannelMiddleware.java` (lifecycle, bounded sends),
+  `NodeConnectionOutboundImpl.java:23/46/115-120/386-389` (liveness signal),
+  `RaftNodeBehaviorLeader.java:49/470-503/640` (heartbeat, eviction,
+  commit-quorum witness), `RaftNodeImpl.java:263-296/465-476` (connect API,
+  `newConnection` guard), `RaftNode.java:47-75` (the documented gap)
+- `jepsen/src/clj/raftcache/tests.clj` `two-kill-storm` (the A3
+  discriminator suite; docstring carries the defect #8 record)

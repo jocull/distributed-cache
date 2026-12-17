@@ -452,7 +452,12 @@ go-ahead). Its first fix attempt was rejected by the decisive re-run.
 2026-12-16: the 2-kill boundary test `two-kill-storm` RED'd as a NEW defect —
 **defect #8** (stale leader via split quorum-wipe; root cause chain: leaked
 marathon partition + no-auto-reconnect gap + F2 quorum-wipe). The live cluster
-is in a post-RED election storm and needs a full reset before further runs.**
+is in a post-RED election storm and needs a full reset before further runs.
+**Standing harness rule (postmortem §10.4): the "provably safe" shapes hold
+only on a VERIFIED-healthy cluster (every node holds the frontier AND is
+reachable); "all 5 containers up" is not verification — after any aborted run
+or partition incident: full `docker compose down/up` reset or a convergence
+check, before the next suite.**
 The campaign suite landed (`50a95c9`): `storm-smoke` GREEN (163.9 ops/s at a
 240 target, incl. the new `:compound-kill` phase), then the full
 `endurance-storm` (200 keys / 240 target / 45 restart rotations / 75 min,
@@ -552,7 +557,11 @@ pre-write** value (write 708 → read 248).
   **Fixes: either one closes it** — F2 (restarted node-4/5 reload the
   FLUSHALL, tail `(3,≥2025)`, REFUSE node-2 on the tail clause → 2 < 3 votes)
   or the NETWORKING 6.1 auto-reconnect (pair resyncs after the heal; node-3's
-  newer term dethrones the stale leader on first contact). **Deferral impact:**
+  newer term dethrones the stale leader on first contact) — **both fixes are
+  specified and deferred: `design/FOLLOWUP-2-DURABLE-RAFT-LOG-SPEC.md` (F2;
+  closes #7 AND #8) and `design/AUTO-RECONNECT-SPEC.md` (reconnect; closes
+  #8, opt-in default-OFF, §7 tradeoff table vs F2 — no disk I/O, restores
+  the connectivity premise).** **Deferral impact:**
   the §10.3.4 safety case ("non-majority shapes already safe, F2 not needed
   for them") holds **only within one connected group** — the split shape needs
   F2 or auto-reconnect. The F2 deferral (Follow-up #2) therefore covers

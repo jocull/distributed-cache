@@ -270,7 +270,13 @@ Existing bar: **242 green / 0 fail / 1 skip** (the only skip is the pre-existing
 1. **Auto-reconnect.** A dead channel stays dead; re-establishment is via `connectWithTopology`.
    Policy (backoff, who-dials-whom) remains a follow-up — `disconnectFrom` (Decision #3) has
    landed (2026-11-24, infra-debt item 4), and its javadoc explicitly notes that reconnection is
-   *not* automatic.
+   *not* automatic. **SPECIFIED 2026-12-16 (deferred, on hold): `design/AUTO-RECONNECT-SPEC.md`.**
+   The spec records that defect #8 (postmortem §10.4) *demonstrated* this gap, and that the gap
+   is wider than "no reconnect": a **limbo** channel (kernel retransmit limbo — writes accepted,
+   never delivered, `isDead()==false`) is never evicted and **structurally blocks re-dial**
+   (`RaftNodeImpl.newConnection` throws "already has a connection"), so the spec's policy covers
+   both the dead and the alive-stuck cases, is opt-in (this documented behavior stays the
+   default), and carries the tradeoff comparison vs the F2 durable log.
 2. **Cross-JVM / multi-host.** The per-node-server design already dials real host:port strings, so a
    node in another JVM is addressable; not exercised here (single-JVM IT). With the 2026-11-25
    protobuf codec, cross-*version* compatibility is now the codec's own field-number story

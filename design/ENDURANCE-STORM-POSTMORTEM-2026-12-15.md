@@ -662,3 +662,23 @@ group nodes have cycled elections without a stable leader (terms 5 → 133+ by
 node-3 remains split, storming pre-votes at `(3,2247)`. A full
 `docker compose down`/`up` is required before any further run. Push of the 5
 unpushed commits is pending the user's unlocked ssh key.
+
+**Standing harness rule (2026-12-16, born of defect #8).** The "provably
+safe" shapes of §10.3 — including the 2-kill boundary — are safe **only on a
+cluster verified healthy**: every node *holds the frontier* **and** is
+*reachable to every other node*. "All 5 containers up" is NOT verification —
+defect #8's trap is that all five were up, and clients were getting ACKs,
+while two of them sat behind the frontier with dead transports. Therefore:
+
+1. **Never abort a run mid-partition.** The runner heals the nemesis only in
+   its teardown path; an aborted run (marathon) leaks iptables rules AND the
+   dead-transport state across the boundary into the next suite.
+2. **After any aborted run, or any partition/nemesis incident: either (a)
+   full reset — `docker compose -f docker-compose.jepsen.yml down && up` —
+   or (b) verify convergence before the next suite** (e.g. read a known
+   value written after the incident, and/or compare log tails across all
+   five nodes' logs).
+3. **Treat "all containers up" as necessary, not sufficient.** This is a
+   harness guarantee, not a system guarantee — the system-side fixes (F2 /
+   NETWORKING 6.1 auto-reconnect) are what make the safety case hold
+   regardless of harness discipline.

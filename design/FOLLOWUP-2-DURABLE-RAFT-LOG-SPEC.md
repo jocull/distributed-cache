@@ -271,8 +271,10 @@ the kill, which is exactly the "forgets an entry it acked" that clause (ii)
 forbids. Under F2 the restarted node-4/node-5 reload the FLUSHALL (tail
 `(3,≥2025)`), **refuse** the behind node-2 (`(2,2008)`) on the tail clause, and
 node-2 reaches at most {1,2} = 2 < 3 votes — no stale leader. (The alternate
-fix, the `NETWORKING.md` 6.1 auto-reconnect, closes #8 as well by keeping the
-group connected.) See postmortem §10.4 and `JEPSEN.md` §7, #8.
+fix, the `NETWORKING.md` 6.1 auto-reconnect — **specified 2026-12-16,
+deferred: `design/AUTO-RECONNECT-SPEC.md`** (§7 carries the F2-vs-reconnect
+tradeoff table) — closes #8 as well by keeping the group connected.) See
+postmortem §10.4 and `JEPSEN.md` §7, #8.
 
 ### 5.8 Unchanged (scope discipline)
 
