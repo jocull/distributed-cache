@@ -86,6 +86,12 @@ class AutoReconnectSteadyStateGuardTest {
         }
     }
 
+    private static void disableFlagOnEveryNode(StressCluster cluster) {
+        for (int i = 0; i < cluster.nodeCount(); i++) {
+            cluster.node(i).setAutoReconnect(false);
+        }
+    }
+
     // ---- spec A4: "no new threads" on a healthy cluster ----
 
     @Test
@@ -186,7 +192,9 @@ class AutoReconnectSteadyStateGuardTest {
         try (StressCluster cluster = new StressCluster()) {
             cluster.awaitLeader("A4: no leader elected before the throughput guard", WAIT_SECONDS, TimeUnit.SECONDS);
 
-            // Baseline: the policy default OFF (the documented "a dead channel stays dead").
+            // Baseline: the policy explicitly OFF (the documented "a dead channel stays dead").
+            // The default is now ON (A5), so the OFF arm must be set explicitly to stay a true A/B.
+            disableFlagOnEveryNode(cluster);
             final WorkloadDriver.RunReport off =
                     new WorkloadDriver(cluster.bootstrap(), options, new DurabilityLedger()).run();
             assertTrue(off.resolvedTotal() > 0, "A4: the OFF run resolved work (report=" + off + ")");

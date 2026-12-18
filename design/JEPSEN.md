@@ -458,7 +458,13 @@ shape** (split-permanence, stale leader via split quorum-wipe) — the split now
 heals and the stale leader is dethroned. `two-kill-storm` (flag ON) is still RED
 in a narrower, transient shape (25 stale reads in the post-heal storm window,
 no lost writes, converging) — the residual is the in-memory-log catch-up limit
-(defect #7 class), full closure pending the F2 durable log (deferred). See the
+(defect #7 class), full closure pending the F2 durable log (deferred).
+2026-12-18: **A5 (default ON) re-verified** — `all` battery (11 suites) GREEN,
+`negctl` PASS, report verdict GREEN; `two-kill-storm` still RED in the same
+documented shape at **34 stale-read keys** (observed band 25–34 across
+A1+A2/A3/A5), 0 `:fail` ops, no lost writes, converging (31/50 final
+convergence, best of the three runs). Close approved 2026-12-18 with the
+residual documented (F2 deferred). See the
 #8 ledger entry below and `design/AUTO-RECONNECT-SPEC.md`.
 2026-12-17: **auto-reconnect A4 (boundedness + zero steady-state cost) LANDED —
 A1–A4 complete.** Fan-out cap (one dial per tick, round-robin), 100 ms bounded
@@ -577,8 +583,8 @@ pre-write** value (write 708 → read 248).
   closes #7 AND #8) and `design/AUTO-RECONNECT-SPEC.md` (reconnect; closes
   #8, opt-in default-OFF, §7 tradeoff table vs F2 — no disk I/O, restores
   the connectivity premise).**
-  **Auto-reconnect LANDED 2026-12-17 (A1+A2+A3, opt-in `-Dnode.autoReconnect=true`,
-  default OFF — `design/AUTO-RECONNECT-SPEC.md`): the defect-#8 shape
+  **Auto-reconnect LANDED 2026-12-17 (A1+A2+A3+A4+A5, `design/AUTO-RECONNECT-SPEC.md`;
+  ON by default since A5, opt out `-Dnode.autoReconnect=false`): the defect-#8 shape
   (split-permanence, stale leader via split quorum-wipe) is CLOSED — the split
   now heals and the stale leader is dethroned.** The gate suite `two-kill-storm`
   (flag ON) is still RED in a **narrower, transient shape**: run

@@ -110,6 +110,29 @@ class AutoReconnectRedialTest {
                 .count();
     }
 
+    /**
+     * Polls until the node holds AT MOST one connection to the address (the bind-time
+     * §8.1 decision — the redundant incoming torn down by
+     * {@code RaftNodeImpl#reconcileIncomingBind} — has become visible), or fails on the
+     * deadline. (assertBoundWithin waits for the opposite decision — the dial binding —
+     * so it cannot express this one: in the live-one-wins shape the dial never binds.)
+     */
+    private static void awaitAtMostOneConnectionTo(RaftNodeImpl node, String address, long timeoutMs) {
+        final long deadline = System.currentTimeMillis() + timeoutMs;
+        while (connectionsTo(node, address) > 1) {
+            if (System.currentTimeMillis() > deadline) {
+                fail("the node still holds more than one connection to " + address
+                        + " after " + timeoutMs + " ms — the bind-time reconciliation never decided");
+            }
+            try {
+                Thread.sleep(10L);
+            } catch (final InterruptedException e) {
+                Thread.currentThread().interrupt();
+                fail("interrupted while waiting for the bind-time reconciliation");
+            }
+        }
+    }
+
     // ---- the re-dial: the policy tick over the real connectTo machinery ----
 
     @Test
@@ -159,7 +182,8 @@ class AutoReconnectRedialTest {
             middleware.addNode(nodeA).addNode(nodeB);
             nodeA.clusterTopology.register(new NodeIdentifier("B", new NodeAddress("B-addr")));
             nodeB.start().join();
-            assertFalse(nodeA.autoReconnect(), "the policy defaults OFF");
+            nodeA.setAutoReconnect(false); // flag-OFF test: explicitly opt out of the (now default-ON) policy
+            assertFalse(nodeA.autoReconnect(), "this test explicitly opts nodeA OUT of the policy");
 
             final FakeChannelSide limboSide = new FakeChannelSide(new NodeAddress("B-addr"));
             final NodeConnectionOutboundImpl limbo = newConnection(limboSide, "B", ACKED_ONCE);
@@ -241,6 +265,14 @@ class AutoReconnectRedialTest {
             nodeA.start().join();
             nodeB.start().join();
             nodeC.start().join();
+            // Clean slate for the controlled pass under test (below): the A5 default is ON,
+            // but convertToLeader() itself runs an initial appendEntries pass (the
+            // RaftNodeBehaviorLeader constructor), and with the flag ON that pass would
+            // already re-dial a peer — leaving no clean "one dial per tick" to observe.
+            // Pin the flag OFF until the controlled pass enables it: exactly the posture
+            // A4's OFF default gave for free, so the pass under test is the only dialer and
+            // the fan-out cap (ReconnectPolicy.MAX_DIALS_PER_TICK) is what the assertions see.
+            nodeA.setAutoReconnect(false);
             nodeA.convertToCandidate(1);
             final RaftNodeBehaviorLeader leader = nodeA.convertToLeader();
 
@@ -331,12 +363,16 @@ class AutoReconnectRedialTest {
 
             final NodeConnectionOutbound dial = nodeA.connectTo(new NodeAddress("B-addr")).join();
 
+            // The §8.1 decision lands at BIND time (A5 policy fix: keyed on the
+            // Introduction's sender, not the presented socket address) — waiting for the
+            // handshake to complete REQUIRES B to have run the reconciliation and replied,
+            // so the outcome assertions below see the decided state.
+            assertBoundWithin(dial, "B", 2_000L);
             assertFalse(nodeB.getActiveConnections().contains(limbo),
                     "INCOMING SUPERSEDES A NOT-LIVE OUTBOUND: B's limbo link to A is torn down");
             assertTrue(limboSide.closed, "…and its channel is closed");
             assertEquals(1, connectionsTo(nodeB, "A-addr"),
                     "B holds exactly ONE link to A now — the incoming, no duplicate");
-            assertBoundWithin(dial, "B", 2_000L);
             final List<NodeConnectionOutbound> bSide = nodeB.getActiveConnections().stream()
                     .filter(c -> c.getRemoteNodeAddress().equals(new NodeAddress("A-addr")))
                     .toList();
@@ -352,7 +388,8 @@ class AutoReconnectRedialTest {
             final RaftNodeImpl nodeB = (RaftNodeImpl) raftManager.newNode("B", new NodeAddress("B-addr"));
             middleware.addNode(nodeA).addNode(nodeB);
             nodeB.start().join();
-            assertFalse(nodeB.autoReconnect(), "the policy defaults OFF");
+            nodeB.setAutoReconnect(false); // flag-OFF test: explicitly opt out of the (now default-ON) policy
+            assertFalse(nodeB.autoReconnect(), "this test explicitly opts nodeB OUT of the policy");
 
             final FakeChannelSide limboSide = new FakeChannelSide(new NodeAddress("A-addr"));
             final NodeConnectionOutboundImpl limbo = newConnection(limboSide, "A", ACKED_ONCE);
@@ -386,6 +423,13 @@ class AutoReconnectRedialTest {
 
             final NodeConnectionOutbound dial = nodeA.connectTo(new NodeAddress("B-addr")).join();
 
+            // The §8.1 decision lands at BIND time (A5 policy fix: keyed on the
+            // Introduction's sender, not the presented socket address): A's dial sends its
+            // Introduction and B runs the reconciliation on its own executor BEFORE the
+            // outcome is visible. Here A never binds (that IS the decision — the live one
+            // wins), so the wait is on the other observable side: B's redundant incoming
+            // leaving its list.
+            awaitAtMostOneConnectionTo(nodeB, "A-addr", 2_000L);
             assertEquals(1, connectionsTo(nodeB, "A-addr"),
                     "THE LIVE ONE WINS THE BIND: B keeps exactly one link to A — the working one");
             assertTrue(nodeB.getActiveConnections().contains(live), "…and it is the original live link");

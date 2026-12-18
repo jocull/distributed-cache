@@ -57,6 +57,13 @@ class RaftNodeDisconnectTest {
     void testDisconnectFollowerQuorumHoldsAndReconverges() throws Exception {
         try (ClusterKit kit = new ClusterKit()) {
             final RaftNode leader = kit.awaitLeader("no leader before the disconnect", WAIT_SECONDS, UNIT);
+            // This test exercises the LEGACY "operator reconnects" path (explicit disconnectFrom
+            // then connectWithTopology). Pin the auto-reconnect policy OFF so the leader does
+            // not auto re-dial the target between the disconnect and the explicit reconnect —
+            // that is the whole point of the scenario (A5 turned the default ON).
+            for (int i = 0; i < kit.nodeCount(); i++) {
+                kit.node(i).setAutoReconnect(false);
+            }
             final int target = kit.indexOf(kit.followers().get(0));
             final NodeAddress targetAddress = kit.node(target).getNodeAddress();
 

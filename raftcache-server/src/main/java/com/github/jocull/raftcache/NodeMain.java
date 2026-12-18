@@ -187,17 +187,22 @@ public final class NodeMain {
         node = manager.newNode(config.id(), config.address());
 
         // Auto-reconnect (transport liveness) policy, design/AUTO-RECONNECT-SPEC.md §5.4 —
-        // OPT-IN, default OFF (production behavior unchanged: a dead/limbo channel stays
-        // dead). The Jepsen harness and any suite that needs healed connectivity sets
-        // -Dnode.autoReconnect=true per node JVM (the same -D convention as
-        // -Dnode.awaitPeersBeforeStart above); the flag ON is the system under test for
-        // the defect-#8 RED→GREEN discriminator (two-kill-storm). Set here, before start(),
-        // so the node executor never reads it before it is written.
-        if (Boolean.getBoolean("node.autoReconnect")) {
-            node.setAutoReconnect(true);
-            LOGGER.info("auto-reconnect policy ENABLED (-Dnode.autoReconnect=true): "
-                            + "not-live connections are evicted and peers re-dialed on the "
+        // ON BY DEFAULT (A5): a not-live / stuck connection is evicted and its peer re-dialed
+        // on the existing heartbeat / election-timeout ticks, so a healed split re-links
+        // without operator action. Opt OUT per node JVM with -Dnode.autoReconnect=false (the
+        // same -D convention as -Dnode.awaitPeersBeforeStart above) to restore the documented
+        // "a dead channel stays dead" behavior (NETWORKING.md §6.1). Read here, before
+        // start(), so the node executor never reads the field before it is written.
+        final String autoReconnectProp = System.getProperty("node.autoReconnect");
+        final boolean autoReconnect = autoReconnectProp == null ? true : Boolean.parseBoolean(autoReconnectProp);
+        node.setAutoReconnect(autoReconnect);
+        if (autoReconnect) {
+            LOGGER.info("auto-reconnect policy ENABLED (default; opt out with -Dnode.autoReconnect=false): "
+                            + "not-live / stuck connections are evicted and peers re-dialed on the "
                             + "existing heartbeat / election-timeout ticks (design/AUTO-RECONNECT-SPEC.md)");
+        } else {
+            LOGGER.info("auto-reconnect policy DISABLED (-Dnode.autoReconnect=false): a dead or "
+                            + "limbo channel stays dead (documented NETWORKING.md §6.1 behavior)");
         }
 
         // Phase 2 (Main.java:140-149) — peers from the D2 flags; self is already excluded

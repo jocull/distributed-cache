@@ -509,10 +509,34 @@ class RaftNodeBehaviorLeader extends RaftNodeBehavior {
         if (replicas.isEmpty()) {
             // No replicas to sync with: nothing would ever acknowledge the entries to
             // drive updateCommittedIndex. Its entries are already replicated to the whole
-            // reachable cluster (itself), so commit them directly. Skip the heartbeat timer
-            // as well -- with no replicas to keep alive the target delay degenerates to an
-            // immediate (busy) reschedule.
+            // reachable cluster (itself), so commit them directly.
             updateCommittedIndex();
+            if (this.self.autoReconnect()) {
+                // A5 policy fix (the partition-heal liveness, design/AUTO-RECONNECT-SPEC.md
+                // §6 A5 record): the timer used to be SKIPPED here, and with the
+                // auto-reconnect policy ON the eviction of the not-live (limbo) links is
+                // exactly what empties this list mid-reconnect — leaving only an UNBOUND
+                // in-flight re-dial. The shortcut then returned without rescheduling and
+                // the leader FROZE: no tick, no eviction, no re-dial, no election — a
+                // partitioned term-1 leader that never saw the heal
+                // (AutoReconnectSteadyStateGuardTest RED: node3 silent for the full
+                // 30 s after the partition lifted, the two-leader deadlock). The loop
+                // must stay alive: one pass per FULL heartbeat period (the same
+                // all-stale fallback the non-empty path below uses, "never 0" — NOT
+                // the 0 ms reschedule that spun the executor in the REMOTE-CLIENT-D
+                // incident) keeps the evict + re-dial ticks running until a re-dial
+                // binds, and a pure single-node cluster still takes the commit
+                // shortcut above on every pass. Flag OFF: the legacy loop-stop is
+                // preserved exactly (zero behavior change, spec §5.4).
+                final CompletableFuture<?> scheduledHeartbeat = heartbeatTimeout;
+                if (scheduledHeartbeat != null && !scheduledHeartbeat.isDone()) {
+                    scheduledHeartbeat.cancel(false);
+                }
+                heartbeatTimeout = CompletableFuture.runAsync(this::onHeartbeatTimeout,
+                        CompletableFuture.delayedExecutor(heartbeatTimeoutMillis, TimeUnit.MILLISECONDS, this.self.nodeExecutor));
+                LOGGER.trace("{} Scheduled next heartbeat ({} ms) - no bound replicas; the loop stays alive for the evict + re-dial ticks",
+                        this.self.getId(), heartbeatTimeoutMillis);
+            }
             return;
         }
 

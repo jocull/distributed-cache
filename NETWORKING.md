@@ -267,15 +267,20 @@ Existing bar: **242 green / 0 fail / 1 skip** (the only skip is the pre-existing
 
 ## 6. Recorded, not blocking
 
-1. **Auto-reconnect.** A dead channel stays dead **by default** (this documented behavior is
-   unchanged); re-establishment is via `connectWithTopology`. **IMPLEMENTED 2026-12-17
-   (A1+A2+A3, `design/AUTO-RECONNECT-SPEC.md`) — opt-in `-Dnode.autoReconnect=true`.** A
+1. **Auto-reconnect.** **ON by default (A5):** a dead or limbo channel is evicted and its
+   peer re-dialed, so a healed split re-links without operator action (re-establishment was
+   historically the operator's `connectWithTopology` call). **IMPLEMENTED 2026-12-17
+   (A1+A2+A3, `design/AUTO-RECONNECT-SPEC.md`); ON by default since A5 — opt out with
+   `-Dnode.autoReconnect=false`.** A
    not-live peer (dead, or alive-stuck/limbo — kernel retransmit limbo, writes accepted, never
    delivered, `isDead()==false`) is now evicted and re-dialed with exponential backoff (100 ms →
    2 s cap, jittered); the §8.1 double-dial race is resolved (a re-dial replaces a not-live
    connection, the live one wins the bind); and an actively-catching-up follower (in-flight
-   snapshot install) is exempt from the 200 ms commit-witness window. Default-OFF behavior is
-   unchanged and the partition ITs (N4/N5) + stage-D IT 7 are untouched. The spec records that
+   snapshot install) is exempt from the 200 ms commit-witness window. The legacy
+   "a dead channel stays dead" behavior is preserved behind the explicit
+   `-Dnode.autoReconnect=false` opt-out (A5), and the `flagOff_*` unit tests pin it;
+   the partition ITs (N4/N5), stage-D IT 7, and `RaftNodeDisconnectTest` use explicit
+   disconnect/re-dial, independent of the flag. The spec records that
    defect #8 (postmortem §10.4) *demonstrated* this gap — wider than "no reconnect", because a
    **limbo** channel was never evicted and **structurally blocked re-dial** (`RaftNodeImpl
    .newConnection` threw "already has a connection") — and carries the tradeoff comparison vs
@@ -285,7 +290,19 @@ Existing bar: **242 green / 0 fail / 1 skip** (the only skip is the pre-existing
    shape** (25 stale reads in the post-heal storm window, no lost writes, converging by 17:40) —
    the residual is the in-memory-log catch-up limit (defect #7 class: a small log gap is forced
    into a full state snapshot that restarts on every leadership rotation), full closure pending
-   the F2 durable log (deferred).
+   the F2 durable log (deferred). **A5 policy fix (2026-12-18, the reach-out liveness
+   defect):** the default flip exposed two defects the flag-OFF runs never exercised — the
+   §8.1 double-dial decision ran at ACCEPT time keyed on the presented socket address, which
+   is untrustworthy (a client may present a member's address: the flip tore down a live
+   client, `ClientBWireServiceTest` 7/7 RED), and the leader's empty-replicas
+   commit-shortcut returned without rescheduling its heartbeat, freezing a partitioned
+   leader's loop forever (the guard's partition-heal RED: the old leader never saw the heal).
+   Accept is now unconditional; the §8.1 decision runs at **BIND time** in
+   `RaftNodeBehavior#onIntroduction` → `RaftNodeImpl#reconcileIncomingBind`, keyed on the
+   **`Introduction` sender** (the only identity a channel cannot forge; a client never sends
+   one, so clients are never closed or evicted by the policy); and the shortcut reschedules
+   at one full heartbeat period, keeping the evict + re-dial ticks alive until a re-dial
+   binds. Full suite **658/658 GREEN** at the default.
 2. **Cross-JVM / multi-host.** The per-node-server design already dials real host:port strings, so a
    node in another JVM is addressable; not exercised here (single-JVM IT). With the 2026-11-25
    protobuf codec, cross-*version* compatibility is now the codec's own field-number story

@@ -84,13 +84,15 @@ class RaftNodeImpl implements RaftNode {
     private volatile Function<String, Object> cacheReader = null;
 
     // Auto-reconnect (transport liveness) policy, design/AUTO-RECONNECT-SPEC.md §5.4.
-    // OPT-IN, DEFAULT OFF: when false the documented "a dead channel stays dead" behavior is
-    // preserved exactly (the leader evicts only dead connections; a limbo channel — isDead()
-    // false but never delivering — is never evicted, the NETWORKING.md §6.1 gap). When true,
-    // bound connections that are not-live (dead, or ack-stale beyond NOT_LIVE_PERIOD) are
-    // evicted by the node so they can be replaced and re-dialed (A1 eviction; A2 re-dial).
+    // ON BY DEFAULT (A5): bound connections that are not-live (dead, or ack-stale beyond
+    // NOT_LIVE_PERIOD, or stuck in an incomplete handshake) are evicted by the node so they
+    // can be replaced and re-dialed (A1 eviction; A2 re-dial) — a healed split re-links
+    // without operator action. When explicitly set to false the documented "a dead channel
+    // stays dead" behavior is preserved exactly (the leader evicts only dead connections; a
+    // limbo channel — isDead() false but never delivering — is never evicted, the
+    // NETWORKING.md §6.1 gap).
     // volatile: set from outside the node executor (the harness / facade), read on it.
-    private volatile boolean autoReconnect = false;
+    private volatile boolean autoReconnect = true;
 
     // A2 re-dial policy state (per-peer backoff slots), design/AUTO-RECONNECT-SPEC.md §5.3.
     // Touched ONLY on the node executor (reconnectPeers is called from the two existing
@@ -301,45 +303,75 @@ class RaftNodeImpl implements RaftNode {
     }
 
     private NodeConnectionOutbound onNewConnection(ChannelMiddleware.ChannelSide incoming) {
+        // A5 policy fix (design/AUTO-RECONNECT-SPEC.md §8.1, the reach-out liveness
+        // defect): the double-dial reconciliation used to run HERE, at accept time, keyed
+        // on the presented socket address — and a presented address is untrustworthy. The
+        // wire test client presents a NON-target member's address as its own
+        // (ClientBWireServiceTest.openClient), and the B4 production client presents its
+        // OWN bound address: when this node happened to hold a live link to the presented
+        // address, the accept-time close tore down a live CLIENT (its PUT died, 7/7 RED),
+        // and it could equally strand a racing member re-dial. Every incoming is therefore
+        // ACCEPTED now, unconditionally — flag ON or OFF (the flag-OFF shape is the pure
+        // accept, so zero behavior change, spec §5.4).
+        //
+        // The §8.1 reconciliation itself moved to BIND time, where the only trustworthy
+        // identity on the channel is available: the Introduction's sender. See
+        // {@link #reconcileIncomingBind} (invoked from RaftNodeBehavior#onIntroduction):
+        // only a connection that introduces a MEMBER can trigger it, so clients (no
+        // Introduction, unbound) are never closed, never evicted.
         LOGGER.debug("{} Incoming connection from {}", id, incoming.getAddress());
-        if (autoReconnect) {
-            // A2 (design/AUTO-RECONNECT-SPEC.md §8.1, the double-dial race — pinned): an
-            // incoming re-dial meets this node's EXISTING link to the same remote.
-            // - INCOMING SUPERSEDES A NOT-LIVE OUTBOUND: a limbo existing link (isDead()
-            //   false but ack-stale, never delivering — the defect-#8 shape) is torn down,
-            //   so the new working link is the one and no limbo duplicate lingers (it would
-            //   block this node's own re-dial via hasNodeConnection and double-send).
-            // - THE LIVE ONE WINS THE BIND: if this node already holds a WORKING link to
-            //   the remote (handshake complete — see liveConnectionTo), the incoming is a
-            //   redundant re-dial — close it rather than duplicate the wire. The dialer's
-            //   side then dies (EOF), its own backoff re-dials, and the pair converges on
-            //   the live channel within one not-live period + one dial step (bounded —
-            //   spec §8.1). An IN-FLIGHT (never-acked, still-handshaking) outbound does NOT
-            //   count as live: closing the peer's fresh dial in its favor is the
-            //   double-dial ping-pong that looped the 2026-12-17 staging — the incoming is
-            //   accepted instead, and the pair converges the same bounded way.
-            // Flag OFF: none of this runs — the pre-existing "incoming is simply added"
-            // behavior is preserved exactly (spec §5.4 zero behavior change).
-            final NodeAddress remote = incoming.getAddress();
-            final NodeConnectionOutbound live = liveConnectionTo(remote);
-            if (live != null) {
-                LOGGER.info("{} Re-dial from {} arrived while a live link to it is held - the live one wins the bind; the incoming is closed",
-                        id, remote.getAddress());
-                evictNotLiveConnectionsTo(remote);
-                try {
-                    incoming.close();
-                } catch (Throwable t) {
-                    LOGGER.warn("{} Closing the redundant incoming channel from {} failed", id, remote.getAddress(), t);
-                }
-                return live;
-            }
-            evictNotLiveConnectionsTo(remote);
-        }
         final NodeConnectionOutbound connection = new NodeConnectionOutboundImpl(
                 fnReceiver -> CompletableFuture.runAsync(() -> fnReceiver.accept(behavior), nodeExecutor),
                 incoming);
         activeConnections.add(connection);
         return connection;
+    }
+
+    /**
+     * A5 policy fix (design/AUTO-RECONNECT-SPEC.md §8.1, the bind-time reconciliation) —
+     * the double-dial race, resolved where the identity is trustworthy: the
+     * {@code presented} address is the member the sender's Introduction names (the
+     * sender of the Introduction is the one fact a channel cannot forge, unlike the
+     * socket address it presented at accept time). Invoked from
+     * {@code RaftNodeBehavior#onIntroduction} BEFORE the bind, on the node executor,
+     * against this node's existing links to that member:
+     * <ul>
+     *   <li>THE LIVE ONE WINS THE BIND: an existing WORKING link (bound, not dead, not
+     *       not-live — {@link #liveConnectionTo}) is kept; the redundant incoming is
+     *       torn down WITHOUT a reply or a bind (the dialer's side then sees EOF, its
+     *       own backoff re-dials, and the pair converges on the live channel — the
+     *       pre-A5 accept-time close, same effect, right key).</li>
+     *   <li>INCOMING SUPERSEDES A NOT-LIVE OUTBOUND: a limbo link to the member (acked
+     *       then silent beyond the not-live period) is torn down so the fresh link —
+     *       which just proved a path — wins the bind ({@link #evictNotLiveConnectionsTo}).</li>
+     *   <li>AN IN-FLIGHT HANDSHAKE NEVER WINS AND IS NEVER EVICTED (the 2026-12-17
+     *       staging ping-pong breaker, pinned in AutoReconnectRedialTest): a
+     *       never-acked, still-handshaking outbound is neither "live" (the bound
+     *       requirement) nor notLive (the never-acked guard) — it is left alone and the
+     *       incoming is accepted alongside it; the pair converges the same bounded way.</li>
+     * </ul>
+     *
+     * <p>Flag OFF: a no-op returning {@code true} — the pre-existing "incoming is
+     * simply bound, nothing is touched" behavior is preserved exactly (spec §5.4).
+     *
+     * @return {@code false} when the live one won the bind and the incoming was removed
+     *         and closed (the caller must NOT bind or reply); {@code true} when the
+     *         caller may proceed with the bind.
+     */
+    /* package-private-for-test */ boolean reconcileIncomingBind(NodeConnectionOutbound incoming, NodeAddress presented) {
+        if (!autoReconnect) {
+            return true;
+        }
+        final NodeConnectionOutbound live = liveConnectionTo(presented);
+        if (live != null && live != incoming) {
+            evictNotLiveConnectionsTo(presented);
+            disconnectFromInternal(incoming);
+            LOGGER.info("{} Re-dial from {} arrived while a live link to it is held - the live one wins the bind; the incoming is closed",
+                    id, presented.getAddress());
+            return false;
+        }
+        evictNotLiveConnectionsTo(presented);
+        return true;
     }
 
     /**

@@ -1,11 +1,18 @@
 # Auto-Reconnect (spec)
 
-**Status:** **IMPLEMENTED — A1+A2+A3 landed (2026-12-17).** A1 `7e86b15`
-(not-live predicate + limbo eviction), A2 `336718f` (re-dial policy +
-§8.1 double-dial breaker), A3 (bounded connect + §8.1 ping-pong replacement
-+ catch-up witness exemption; 5 new pins; full suite **647/647 GREEN**;
-`negctl` **PASS**). **Opt-in: `-Dnode.autoReconnect=true`; default OFF —
-production behavior unchanged at default.**
+**Status:** **IMPLEMENTED — A1+A2+A3+A4+A5 all landed (2026-12-17).** A1
+`7e86b15` (not-live predicate + limbo eviction), A2 `336718f` (re-dial policy +
+§8.1 double-dial breaker), A3 `dbdb597` (bounded connect + §8.1 ping-pong
+replacement + catch-up witness exemption; full suite **647/647 GREEN**;
+`negctl` **PASS**), A4 `657a9f3` (boundedness + zero steady-state cost; full
+suite **658/658 GREEN**), A5 (the policy is now **ON by default** — opt out with
+`-Dnode.autoReconnect=false` — plus the **reach-out liveness fix**: the §8.1
+double-dial decision moved from accept time (keyed on the untrustworthy
+presented address) to **bind time** (keyed on the `Introduction` sender), and
+the leader's empty-replicas commit-shortcut no longer freezes the heartbeat
+loop; full suite **658/658 GREEN**). **The safety half (commit-quorum witness
+exclusion) was always on and is unchanged; a healthy cluster pays zero per the
+A4 steady-state pin.**
 **A3 gate outcome (2026-12-17):** the defect-#8 *mechanism* — a healed
 split that never heals, a stale leader holding a wiped quorum — is **closed**
 (the split now heals and the stale leader is dethroned). The `two-kill-storm`
@@ -227,18 +234,35 @@ the Raft-level liveness signal the node already maintains. A fix that only
   peer costs one dial per backoff step — bounded and harmless. Do not add a
   down/up oracle; it would be new state the standing rules forbid.
 
-### 5.4 Wiring — opt-in, default OFF (the IT-assertion lesson)
+### 5.4 Wiring — a flag, ON by default (A5)
 
-- A configuration flag on the node (constructor/setter, mirroring the
-  `snapshotStore` opt-in shape, `RaftNodeImpl.java:78`) — **default OFF**:
-  the documented `NETWORKING.md` behavior ("a dead channel stays dead")
-  remains the default, and the partition ITs (N4/N5), the stage-D IT 7, and
-  the existing `RaftNodeDisconnectTest` keep their assertions untouched.
-- The Jepsen harness and any suite that needs healing set the flag ON.
-  (This also makes the two-kill-storm RED→GREEN discriminator §6.A4
-  *opt-in-verifiable*: the flag ON is the system under test.)
-- In-JVM default stays OFF so no existing suite's environment changes under
-  it — the same posture as F2 spec §5.5.
+- A configuration flag on the node (`RaftNodeImpl#autoReconnect`,
+  `RaftNode#setAutoReconnect`, `-Dnode.autoReconnect`). **A5 flipped the
+  default to ON**: a healed split now re-links without operator action. The
+  documented `NETWORKING.md` "a dead channel stays dead" behavior is preserved
+  behind the explicit **`-Dnode.autoReconnect=false`** opt-out.
+- The flag-OFF behavior is still pinned: the `flagOff_*` unit tests and the A4
+  throughput A/B's OFF arm now call `setAutoReconnect(false)` **explicitly**
+  (explicit opt-outs, not implicit defaults), and `RaftNodeDisconnectTest` uses
+  explicit `disconnectFrom`/`connectWithTopology`, independent of the flag.
+- The Jepsen harness states the flag explicitly (`-Dnode.autoReconnect=true` in
+  `docker-compose.jepsen.yml`); the two-kill-storm RED→GREEN discriminator §6.A4
+  is now verifiable at the default.
+- The default flip does **not** change the safety half — the commit-quorum
+  witness exclusion (`RaftNodeBehaviorLeader.isCommitWitness`) has zero
+  `autoReconnect` references and was already always on. A healthy cluster pays
+  zero (the A4 steady-state pin).
+- **The A5 policy fix (the reach-out liveness defect):** the §8.1 double-dial
+  reconciliation no longer runs at ACCEPT time keyed on the presented socket
+  address (a client may present a member's address — the flip tore down a live
+  client, `ClientBWireServiceTest` 7/7 RED). Accept is now unconditional; the
+  decision runs at **BIND time** in `RaftNodeBehavior#onIntroduction` →
+  `RaftNodeImpl#reconcileIncomingBind`, keyed on the **`Introduction` sender**
+  (the only identity a channel cannot forge; a client never sends one). And
+  the leader's empty-replicas commit-shortcut reschedules its heartbeat when
+  the policy is ON (flag OFF keeps the legacy loop-stop exactly — the RC2
+  freeze: a partitioned leader that never saw the heal). See the A5
+  regression-fix record in §6 for the full shape and pins.
 
 ### 5.5 Why this satisfies the standing rules
 
@@ -362,6 +386,86 @@ RED→GREEN — the log shows the intended chain: zombie evicted as "its
 handshake stalled (the introduction never completed)", re-dial binds, the
 old leader steps down, the single leader converges.
 
+**A5 — ON by default (the default flip) — LANDED 2026-12-17.**
+The policy is now **enabled by default**: a not-live / stuck connection is
+evicted and its peer re-dialed on the existing ticks, so a healed split
+re-links without operator action. The flag is kept as the **opt-out** (and the
+test seam for the legacy "a dead channel stays dead" behavior):
+- `RaftNodeImpl#autoReconnect` default `false` → `true`; the
+  `RaftNode#autoReconnect()` interface default `false` → `true`; `NodeMain`
+  reads `-Dnode.autoReconnect` as an explicit override (default ON;
+  `-Dnode.autoReconnect=false` restores the legacy posture).
+- The four `flagOff_*` unit tests and the A4 throughput A/B's OFF arm now set
+  the flag `false` **explicitly** (explicit opt-outs, not implicit defaults),
+  so the legacy path stays fully pinned.
+- **Scope of the flip:** the safety half (commit-quorum witness exclusion,
+  `RaftNodeBehaviorLeader.isCommitWitness`) has **zero** `autoReconnect`
+  references and was already always on — the default change adds only the
+  liveness half (evict + re-dial + §8.1 breaker). A healthy cluster pays zero
+  (the A4 `AutoReconnectSteadyStateGuardTest` pin: no new threads, no extra
+  dials, ≥ 90 % throughput). `docker-compose.jepsen.yml` keeps its explicit
+  `-Dnode.autoReconnect=true` (now redundant with the default, kept to state
+  intent); the plain `docker-compose.yml` (production shape) now inherits the
+  ON default.
+- **A5 regression fix (the reach-out liveness defect) — LANDED 2026-12-18.**
+  The default flip exposed two defects in the §8.1/leader machinery that the
+  flag-OFF runs never exercised:
+  - **RC1 — the accept-time close keyed on an UNTRUSTWORTHY identity.** The §8.1
+    double-dial decision ran in `RaftNodeImpl#onNewConnection` (at ACCEPT time)
+    keyed on the presented socket address. A wire test client
+    (`ClientBWireServiceTest.openClient`) deliberately presents a NON-target
+    member's address, and the B4 production client presents its own bound
+    address — so when the node held a live link to the *presented* address, the
+    accept-time close tore down a live **client** (its PUT died, 7/7 RED) and
+    could equally strand a racing member re-dial. The trustworthy identity is
+    the **`Introduction` sender** (a client never sends one). **Fix:** every
+    incoming is now ACCEPTED unconditionally (flag ON or OFF — the flag-OFF
+    shape is the pure accept, so §5.4 zero-change for clients holds exactly);
+    the §8.1 decision moved to **BIND time** in
+    `RaftNodeBehavior#onIntroduction` → `RaftNodeImpl#reconcileIncomingBind`:
+    THE LIVE ONE WINS THE BIND (existing working link kept; the redundant
+    incoming torn down without a reply or a bind); INCOMING SUPERSEDES A
+    NOT-LIVE OUTBOUND (the limbo is torn down so the fresh, path-proven link
+    wins); AN IN-FLIGHT HANDSHAKE NEVER WINS AND IS NEVER EVICTED (the
+    2026-12-17 ping-pong breaker, unchanged). Only a connection that
+    INTRODUCES A MEMBER can trigger it — clients are never closed or evicted.
+  - **RC2 — the leader froze when `replicas` emptied mid-reconnect.** The
+    send-pass commit-shortcut (`RaftNodeBehaviorLeader`, `replicas.isEmpty()`)
+    returned **without rescheduling** the heartbeat timer. With the policy ON,
+    the eviction of the not-live links is exactly what empties that list
+    (leaving only the unbound in-flight re-dial — its `Introduction` sealed in
+    flight by the DROP partition), and the shortcut then stopped the leader's
+    loop forever: no tick, no eviction, no re-dial, no election — a
+    partitioned term-1 leader that never saw the heal
+    (`AutoReconnectSteadyStateGuardTest` RED: node3 silent for the full
+    30 s after the partition lifted). **Fix:** the shortcut now reschedules
+    at one full heartbeat period (the same all-stale fallback the non-empty
+    path uses — not the 0 ms reschedule that spun the executor in the
+    REMOTE-CLIENT-D incident), keeping the evict + re-dial ticks alive until a
+    re-dial binds; a pure single-node cluster still takes the commit shortcut
+    on every pass (`RaftNodeTest` single-node pin unchanged). Flag-gated:
+    flag OFF keeps the legacy loop-stop exactly (spec §5.4 zero-change).
+  - **Pins:** the four §8.1 pins in `AutoReconnectRedialTest` (supersede /
+    flag-OFF / live-one-wins / ping-pong breaker) now observe the decision at
+    bind time (the outcome assertions follow the handshake decision, not the
+    accept); `ClientBWireServiceTest` 7/7; the guard partition-heal test
+    GREEN (node3's leader loop survives its empty-replicas window and the
+    pair converges after the heal). **Gate (resulted 2026-12-18):** full
+    suite **658/658 GREEN** (image `sha256:63b904d3abb5…`); the `flagOff_*`
+    pins and the throughput A/B still pass (the OFF arm is now explicit);
+    Jepsen **`all` battery (11 suites) GREEN, `negctl` PASS, report verdict
+    GREEN**, all with the default ON; `two-kill-storm` (default ON) still
+    RED in the documented residual shape — **34/50 invalid keys, all 34 the
+    stale-read shape** (a `:ok` read after a newer `:ok` write, WGL
+    `Inconsistent`), **zero `:fail` ops, no lost writes** (every value
+    converges), best final convergence of the three runs (31/50 keys end at
+    final read == final write). Observed band across runs: A1+A2 31, A3 25,
+    A5 34 (this suite swings ~±10 keys run-to-run; A3 close-approved the
+    25-key shape on 2026-12-17). **Close approved 2026-12-18 (user): A5
+    committed with this residual documented** — the shape is the in-memory-
+    log catch-up limit (defect #7 class), full closure pending the F2
+    durable log (deferred), same treatment #7 and the A3 residual got.
+
 ## 7. Tradeoffs (the decision-relevant differences vs F2)
 
 | Dimension | Auto-reconnect (this) | F2 (durable log) |
@@ -386,9 +490,16 @@ hold *without* harness discipline. They do not conflict and may both land.
 1. **Double-dial / channel-replacement semantics.** If both sides re-dial
    (or a re-dial meets the peer's inbound `onNewConnection`), the node may
    briefly hold two connections to one remote — the `newConnection` guard
-   (`RaftNodeImpl.java:263-269`) throws on that. Define the replacement rule
-   (incoming supersedes a not-live outbound; the live one wins the bind) and
-   pin it in P2. This is the main new concurrency surface.
+   (`RaftNodeImpl#newConnection`) throws on that. **RESOLVED (A2, refined in
+   the A5 policy fix):** the replacement rule (incoming supersedes a not-live
+   outbound; the live one wins the bind; an in-flight handshake never wins and
+   is never evicted) is pinned in `AutoReconnectRedialTest` — and the A5 fix
+   moved the decision from ACCEPT time (keyed on the presented socket address,
+   which is untrustworthy: a client may present a member's address) to **BIND
+   time** in `RaftNodeBehavior#onIntroduction` → `RaftNodeImpl#reconcileIncomingBind`,
+   keyed on the **`Introduction` sender** — the only identity a channel cannot
+   forge. Accept is now unconditional, so a client (no Introduction) is never
+   closed or evicted by the policy.
 2. **`NOT_LIVE_PERIOD` tuning.** Must be ≫ 50 ms heartbeat (else healthy
    pairs flapped by a GC pause get re-dialed) and ≪ any test window that
    asserts a split still holds. Candidate: seconds, configurable; the 200 ms

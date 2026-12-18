@@ -43,9 +43,9 @@ services:
       # 4 GiB JVM max is far larger than needed — cap it so the RSS ceiling is
       # real on this small host).
       # -Dnode.autoReconnect=true (design/AUTO-RECONNECT-SPEC.md §5.4): the Jepsen
-      # harness opts the transport-liveness policy ON — the defect-#8 RED→GREEN
-      # discriminator (two-kill-storm) is run with the flag ON; default-OFF
-      # production behavior is unchanged, this is the harness's explicit choice.
+      # harness states the transport-liveness policy explicitly. The policy is ON by
+      # default since A5; the defect-#8 RED→GREEN discriminator (two-kill-storm) is run
+      # with the flag ON, so this makes that intent explicit (opt out: =false).
       JAVA_TOOL_OPTIONS: "-Xmx320m -Xms128m -XX:MaxMetaspaceSize=96m -Dnode.awaitPeersBeforeStart=true -Dnode.autoReconnect=true"
     ports:
       - "9101:9101"
@@ -59,9 +59,9 @@ services:
               "--id", "node-2"]
     environment:
       # -Dnode.autoReconnect=true (design/AUTO-RECONNECT-SPEC.md §5.4): the Jepsen
-      # harness opts the transport-liveness policy ON — the defect-#8 RED→GREEN
-      # discriminator (two-kill-storm) is run with the flag ON; default-OFF
-      # production behavior is unchanged, this is the harness's explicit choice.
+      # harness states the transport-liveness policy explicitly. The policy is ON by
+      # default since A5; the defect-#8 RED→GREEN discriminator (two-kill-storm) is run
+      # with the flag ON, so this makes that intent explicit (opt out: =false).
       JAVA_TOOL_OPTIONS: "-Xmx320m -Xms128m -XX:MaxMetaspaceSize=96m -Dnode.awaitPeersBeforeStart=true -Dnode.autoReconnect=true"
     ports:
       - "9102:9102"
@@ -75,9 +75,9 @@ services:
               "--id", "node-3"]
     environment:
       # -Dnode.autoReconnect=true (design/AUTO-RECONNECT-SPEC.md §5.4): the Jepsen
-      # harness opts the transport-liveness policy ON — the defect-#8 RED→GREEN
-      # discriminator (two-kill-storm) is run with the flag ON; default-OFF
-      # production behavior is unchanged, this is the harness's explicit choice.
+      # harness states the transport-liveness policy explicitly. The policy is ON by
+      # default since A5; the defect-#8 RED→GREEN discriminator (two-kill-storm) is run
+      # with the flag ON, so this makes that intent explicit (opt out: =false).
       JAVA_TOOL_OPTIONS: "-Xmx320m -Xms128m -XX:MaxMetaspaceSize=96m -Dnode.awaitPeersBeforeStart=true -Dnode.autoReconnect=true"
     ports:
       - "9103:9103"
@@ -91,9 +91,9 @@ services:
               "--id", "node-4"]
     environment:
       # -Dnode.autoReconnect=true (design/AUTO-RECONNECT-SPEC.md §5.4): the Jepsen
-      # harness opts the transport-liveness policy ON — the defect-#8 RED→GREEN
-      # discriminator (two-kill-storm) is run with the flag ON; default-OFF
-      # production behavior is unchanged, this is the harness's explicit choice.
+      # harness states the transport-liveness policy explicitly. The policy is ON by
+      # default since A5; the defect-#8 RED→GREEN discriminator (two-kill-storm) is run
+      # with the flag ON, so this makes that intent explicit (opt out: =false).
       JAVA_TOOL_OPTIONS: "-Xmx320m -Xms128m -XX:MaxMetaspaceSize=96m -Dnode.awaitPeersBeforeStart=true -Dnode.autoReconnect=true"
     ports:
       - "9104:9104"
@@ -107,9 +107,9 @@ services:
               "--id", "node-5"]
     environment:
       # -Dnode.autoReconnect=true (design/AUTO-RECONNECT-SPEC.md §5.4): the Jepsen
-      # harness opts the transport-liveness policy ON — the defect-#8 RED→GREEN
-      # discriminator (two-kill-storm) is run with the flag ON; default-OFF
-      # production behavior is unchanged, this is the harness's explicit choice.
+      # harness states the transport-liveness policy explicitly. The policy is ON by
+      # default since A5; the defect-#8 RED→GREEN discriminator (two-kill-storm) is run
+      # with the flag ON, so this makes that intent explicit (opt out: =false).
       JAVA_TOOL_OPTIONS: "-Xmx320m -Xms128m -XX:MaxMetaspaceSize=96m -Dnode.awaitPeersBeforeStart=true -Dnode.autoReconnect=true"
     ports:
       - "9105:9105"

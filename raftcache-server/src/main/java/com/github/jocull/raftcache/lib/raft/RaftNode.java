@@ -171,11 +171,13 @@ public interface RaftNode {
 
     /**
      * Whether the auto-reconnect (transport liveness) policy is enabled on this node. Default
-     * {@code false} (see {@link #setAutoReconnect(boolean)}): a dead or limbo channel stays
-     * dead — the documented {@code NETWORKING.md} §6.1 behavior.
+     * {@code true} (A5): not-live / stuck connections are evicted and their peer re-dialed on
+     * the existing heartbeat / election-timeout ticks. Set to {@code false} to opt out and
+     * preserve the documented {@code NETWORKING.md} §6.1 "a dead or limbo channel stays dead"
+     * behavior (the {@code flagOff_*} tests and any operator wanting the legacy posture).
      */
     default boolean autoReconnect() {
-        return false;
+        return true;
     }
 
     /**

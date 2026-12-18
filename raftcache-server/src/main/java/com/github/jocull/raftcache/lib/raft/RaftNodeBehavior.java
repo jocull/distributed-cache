@@ -69,6 +69,23 @@ abstract class RaftNodeBehavior implements NodeCommunicationReceiver {
             return;
         }
 
+        // A5 policy fix (design/AUTO-RECONNECT-SPEC.md §8.1, the bind-time
+        // reconciliation): the §8.1 double-dial decision is keyed on the Introduction's
+        // sender — the only trustworthy identity on this channel (the presented socket
+        // address at accept time is untrustworthy: a client may present a member's
+        // address, so the accept-time, address-keyed close misfired on live clients and
+        // could strand a racing member re-dial). Only a connection that introduces a
+        // MEMBER reaches this point — a client never does (its first frame is a cache
+        // verb, no Introduction) — so clients are never closed or evicted by it,
+        // exactly the flag-OFF shape for them (spec §5.4). THE LIVE ONE WINS THE BIND
+        // (an existing working link to this member is kept; the redundant incoming is
+        // torn down without a reply or a bind); otherwise this node's not-live (limbo)
+        // links to the member are torn down so the fresh, path-proven link wins. The
+        // in-flight handshake is protected on both sides (the ping-pong breaker).
+        if (!self.reconcileIncomingBind(sender, introduction.getNodeAddress())) {
+            return;
+        }
+
         // Mark the connection with the identifying node
         sender.setRemoteNodeId(introduction.getId());
 

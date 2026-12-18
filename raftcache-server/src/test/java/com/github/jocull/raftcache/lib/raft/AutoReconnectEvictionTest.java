@@ -315,7 +315,8 @@ class AutoReconnectEvictionTest {
         try (final PassThruMiddleware middleware = new PassThruMiddleware();
              final RaftManager raftManager = new RaftManager(new InMemoryTopologyDiscovery(), middleware)) {
             final RaftNodeImpl node = (RaftNodeImpl) raftManager.newNode("A", new NodeAddress("A-addr"));
-            assertFalse(node.autoReconnect(), "the auto-reconnect policy must default OFF (spec §5.4)");
+            node.setAutoReconnect(false); // flag-OFF test: explicitly opt out of the (now default-ON) policy
+            assertFalse(node.autoReconnect(), "this test explicitly opts the node OUT of the policy (spec §5.4)");
 
             final FakeChannelSide limboSide = new FakeChannelSide(new NodeAddress("B-addr"));
             final NodeConnectionOutboundImpl limbo = newConnection(limboSide, "B", ACKED_ONCE);
@@ -533,7 +534,8 @@ class AutoReconnectEvictionTest {
             final RaftNodeImpl node = (RaftNodeImpl) raftManager.newNode("F", new NodeAddress("F-addr"));
             node.clusterTopology.register(new NodeIdentifier("B", new NodeAddress("B-addr")));
             node.start().join();
-            assertFalse(node.autoReconnect(), "the policy defaults OFF");
+            node.setAutoReconnect(false); // flag-OFF test: explicitly opt out of the (now default-ON) policy
+            assertFalse(node.autoReconnect(), "this test explicitly opts the node OUT of the policy");
             final RaftNodeBehaviorFollower follower = (RaftNodeBehaviorFollower) node.currentReceiver();
 
             final FakeChannelSide limboSide = new FakeChannelSide(new NodeAddress("B-addr"));
@@ -595,6 +597,7 @@ class AutoReconnectEvictionTest {
             node.start().join();
             node.convertToCandidate(1);
             final RaftNodeBehaviorLeader leader = node.convertToLeader();
+            node.setAutoReconnect(false); // flag-OFF test: explicitly opt out of the (now default-ON) policy
 
             final FakeChannelSide limboSide = new FakeChannelSide(new NodeAddress("B-addr"));
             final NodeConnectionOutboundImpl limbo = newConnection(limboSide, "B", ACKED_ONCE);
