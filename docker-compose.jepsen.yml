@@ -46,7 +46,11 @@ services:
       # harness states the transport-liveness policy explicitly. The policy is ON by
       # default since A5; the defect-#8 RED→GREEN discriminator (two-kill-storm) is run
       # with the flag ON, so this makes that intent explicit (opt out: =false).
-      JAVA_TOOL_OPTIONS: "-Xmx320m -Xms128m -XX:MaxMetaspaceSize=96m -Dnode.awaitPeersBeforeStart=true -Dnode.autoReconnect=true"
+      # -Dnode.readIndex=true (design/READ-INDEX-SPEC.md §5.5/§6 gate A4): the read
+      # path is served by a fresh quorum-confirmation round (read-index) — no per-read
+      # log entry, no clock assumption. The A4 Jepsen gate runs with it ON; it becomes
+      # the default (opt out: =false) at closeout.
+      JAVA_TOOL_OPTIONS: "-Xmx320m -Xms128m -XX:MaxMetaspaceSize=96m -Dnode.awaitPeersBeforeStart=true -Dnode.autoReconnect=true -Dnode.readIndex=true"
     ports:
       - "9101:9101"
     networks: [raftcache-jepsen]
@@ -62,7 +66,11 @@ services:
       # harness states the transport-liveness policy explicitly. The policy is ON by
       # default since A5; the defect-#8 RED→GREEN discriminator (two-kill-storm) is run
       # with the flag ON, so this makes that intent explicit (opt out: =false).
-      JAVA_TOOL_OPTIONS: "-Xmx320m -Xms128m -XX:MaxMetaspaceSize=96m -Dnode.awaitPeersBeforeStart=true -Dnode.autoReconnect=true"
+      # -Dnode.readIndex=true (design/READ-INDEX-SPEC.md §5.5/§6 gate A4): the read
+      # path is served by a fresh quorum-confirmation round (read-index) — no per-read
+      # log entry, no clock assumption. The A4 Jepsen gate runs with it ON; it becomes
+      # the default (opt out: =false) at closeout.
+      JAVA_TOOL_OPTIONS: "-Xmx320m -Xms128m -XX:MaxMetaspaceSize=96m -Dnode.awaitPeersBeforeStart=true -Dnode.autoReconnect=true -Dnode.readIndex=true"
     ports:
       - "9102:9102"
     networks: [raftcache-jepsen]
@@ -78,7 +86,11 @@ services:
       # harness states the transport-liveness policy explicitly. The policy is ON by
       # default since A5; the defect-#8 RED→GREEN discriminator (two-kill-storm) is run
       # with the flag ON, so this makes that intent explicit (opt out: =false).
-      JAVA_TOOL_OPTIONS: "-Xmx320m -Xms128m -XX:MaxMetaspaceSize=96m -Dnode.awaitPeersBeforeStart=true -Dnode.autoReconnect=true"
+      # -Dnode.readIndex=true (design/READ-INDEX-SPEC.md §5.5/§6 gate A4): the read
+      # path is served by a fresh quorum-confirmation round (read-index) — no per-read
+      # log entry, no clock assumption. The A4 Jepsen gate runs with it ON; it becomes
+      # the default (opt out: =false) at closeout.
+      JAVA_TOOL_OPTIONS: "-Xmx320m -Xms128m -XX:MaxMetaspaceSize=96m -Dnode.awaitPeersBeforeStart=true -Dnode.autoReconnect=true -Dnode.readIndex=true"
     ports:
       - "9103:9103"
     networks: [raftcache-jepsen]
@@ -94,7 +106,11 @@ services:
       # harness states the transport-liveness policy explicitly. The policy is ON by
       # default since A5; the defect-#8 RED→GREEN discriminator (two-kill-storm) is run
       # with the flag ON, so this makes that intent explicit (opt out: =false).
-      JAVA_TOOL_OPTIONS: "-Xmx320m -Xms128m -XX:MaxMetaspaceSize=96m -Dnode.awaitPeersBeforeStart=true -Dnode.autoReconnect=true"
+      # -Dnode.readIndex=true (design/READ-INDEX-SPEC.md §5.5/§6 gate A4): the read
+      # path is served by a fresh quorum-confirmation round (read-index) — no per-read
+      # log entry, no clock assumption. The A4 Jepsen gate runs with it ON; it becomes
+      # the default (opt out: =false) at closeout.
+      JAVA_TOOL_OPTIONS: "-Xmx320m -Xms128m -XX:MaxMetaspaceSize=96m -Dnode.awaitPeersBeforeStart=true -Dnode.autoReconnect=true -Dnode.readIndex=true"
     ports:
       - "9104:9104"
     networks: [raftcache-jepsen]
@@ -110,7 +126,11 @@ services:
       # harness states the transport-liveness policy explicitly. The policy is ON by
       # default since A5; the defect-#8 RED→GREEN discriminator (two-kill-storm) is run
       # with the flag ON, so this makes that intent explicit (opt out: =false).
-      JAVA_TOOL_OPTIONS: "-Xmx320m -Xms128m -XX:MaxMetaspaceSize=96m -Dnode.awaitPeersBeforeStart=true -Dnode.autoReconnect=true"
+      # -Dnode.readIndex=true (design/READ-INDEX-SPEC.md §5.5/§6 gate A4): the read
+      # path is served by a fresh quorum-confirmation round (read-index) — no per-read
+      # log entry, no clock assumption. The A4 Jepsen gate runs with it ON; it becomes
+      # the default (opt out: =false) at closeout.
+      JAVA_TOOL_OPTIONS: "-Xmx320m -Xms128m -XX:MaxMetaspaceSize=96m -Dnode.awaitPeersBeforeStart=true -Dnode.autoReconnect=true -Dnode.readIndex=true"
     ports:
       - "9105:9105"
     networks: [raftcache-jepsen]
