@@ -32,6 +32,7 @@ import org.junit.jupiter.api.Test;
 
 import java.time.Instant;
 import java.util.ArrayList;
+import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.CompletableFuture;
@@ -339,6 +340,105 @@ class RaftNodeBehaviorReadIndexTest {
                                 + reply.getStatus() + ")");
                 assertFalse(reply.isFound());
                 assertNull(reply.getValue());
+            } finally {
+                closeCurrent(node);
+            }
+        }
+    }
+
+    // ======================================================================
+    // A2 — serve-from-local, end-to-end: read-your-own-write + the §5.4 ordering
+    // ======================================================================
+
+    @Test
+    void flagOn_readYourOwnWrite_ackedPutIsVisibleToASubsequentGet() {
+        try (final PassThruMiddleware middleware = new PassThruMiddleware();
+             final RaftManager raftManager = new RaftManager(new InMemoryTopologyDiscovery(), middleware)) {
+            final RaftNodeImpl node = newLeader(middleware, raftManager, "peerA", "peerB");
+            try {
+                node.setReadIndex(true);
+                // The leader's committed state (its PartitionMap view): starts EMPTY — the
+                // key has not been written yet.
+                final Map<String, KeyDataOutput> committed = new HashMap<>();
+                node.setCacheReader(committed::get);
+
+                final WitnessConnection witness = new WitnessConnection("peerA", true);
+                addConnection(node, witness);
+
+                // THE ACKED PUT (spec §6/A2 pin 1): the write is appended, the witness
+                // success-acks it → it commits (the bar advances past it), and the commit →
+                // synchronous apply step updates the committed state. The put's index is (1,1).
+                node.logs.appendLog(TERM, "put-entry"); // tail (1,1)
+                final RaftNodeBehaviorLeader leader = (RaftNodeBehaviorLeader) node.currentReceiver();
+                leader.onAcknowledgeEntries(witness, new AcknowledgeEntries(TERM, true, ti(TERM, 1)));
+                assertEquals(new TermIndex(TERM, 1L), node.logs.getCommittedTermIndex(),
+                        "sanity: the acked put is committed — the round's bar is now past the epoch");
+                final KeyDataOutput value = new KeyDataOutput("k", Map.of("f", new byte[]{9}), 42L);
+                committed.put("k", value); // the apply step (commit → synchronous apply on the executor)
+
+                // THE SUBSEQUENT GET (flag ON): the round's bar is the committed position
+                // (past the put); the witness is verified at/above it and fresh-acked → the
+                // round CONFIRMS; the serve samples the CURRENT committed state → the put.
+                final WitnessConnection client = new WitnessConnection(null, true);
+                node.currentReceiver().onCacheRead(client, new CacheReadRequest("k"));
+
+                final CacheReadResponse reply = awaitReply(client, AWAIT_MS);
+                assertEquals(CacheStatus.OK, reply.getStatus(),
+                        "read-your-own-write: the acked put must be readable (got " + reply.getStatus() + ")");
+                assertTrue(reply.isFound());
+                assertEquals(value, reply.getValue(),
+                        "read-your-own-write: the get must serve the value the acked put wrote");
+                // The read consumed NO additional log index: the tail is still the put's
+                // index (1), not a second (read) entry — spec §5.6.
+                assertEquals(1L, node.logs.getCurrentTermIndex().getIndex(),
+                        "the flag-ON read must not append a read entry — the tail stays at the put's index");
+            } finally {
+                closeCurrent(node);
+            }
+        }
+    }
+
+    @Test
+    void flagOn_ordering_writeCommittedBeforeTheRound_servesTheNewValue_notAStalePin() {
+        try (final PassThruMiddleware middleware = new PassThruMiddleware();
+             final RaftManager raftManager = new RaftManager(new InMemoryTopologyDiscovery(), middleware)) {
+            final RaftNodeImpl node = newLeader(middleware, raftManager, "peerA", "peerB");
+            try {
+                node.setReadIndex(true);
+                // THE RESIDUAL SHAPE (spec §1.4/§5.4): with reads-via-Raft the read's value
+                // was pinned at its commit INDEX, so a write that committed after the read
+                // entry but acked before the read's reply broke linearizability. The key
+                // therefore STARTS with an older committed value…
+                final KeyDataOutput stale = new KeyDataOutput("k", Map.of("f", new byte[]{1}), 1L);
+                final Map<String, KeyDataOutput> committed = new HashMap<>(Map.of("k", stale));
+                node.setCacheReader(committed::get);
+
+                final WitnessConnection witness = new WitnessConnection("peerA", true);
+                addConnection(node, witness);
+
+                // …and a NEWER write commits and applies, overwriting it (index (1,1)).
+                node.logs.appendLog(TERM, "put-2"); // tail (1,1)
+                final RaftNodeBehaviorLeader leader = (RaftNodeBehaviorLeader) node.currentReceiver();
+                leader.onAcknowledgeEntries(witness, new AcknowledgeEntries(TERM, true, ti(TERM, 1)));
+                assertEquals(new TermIndex(TERM, 1L), node.logs.getCommittedTermIndex(),
+                        "sanity: the newer write is committed (the bar is past it)");
+                final KeyDataOutput fresh = new KeyDataOutput("k", Map.of("f", new byte[]{2}), 2L);
+                committed.put("k", fresh); // the apply step overwrites the key
+
+                // THE READ (flag ON), whose round confirms AFTER the write's commit: the
+                // serve samples the CURRENT committed state (spec §5.2) — an atomic step on
+                // the node executor serialized against the write's commit→apply→notify — so
+                // it serves the NEW value, not the stale pin. Either interleaving is
+                // WGL-legal by construction; this is the unit-level form of the A4 gate.
+                final WitnessConnection client = new WitnessConnection(null, true);
+                node.currentReceiver().onCacheRead(client, new CacheReadRequest("k"));
+
+                final CacheReadResponse reply = awaitReply(client, AWAIT_MS);
+                assertEquals(CacheStatus.OK, reply.getStatus());
+                assertTrue(reply.isFound());
+                assertEquals(fresh, reply.getValue(),
+                        "a read confirmed after the write's commit must serve the NEW value, not the stale pin");
+                assertTrue(stale != reply.getValue(), "the served value must be the newer one, not the pre-write value");
             } finally {
                 closeCurrent(node);
             }
