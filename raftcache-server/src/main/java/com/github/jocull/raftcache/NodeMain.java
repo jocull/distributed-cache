@@ -208,6 +208,24 @@ public final class NodeMain {
                             + "split-permanence shape, design/AUTO-RECONNECT-SPEC.md)");
         }
 
+        // READ-INDEX (design/READ-INDEX-SPEC.md §5.5) — OFF BY DEFAULT (A1–A3): the
+        // reads-via-Raft log-entry path (JEPSEN.md §6) is the default and untouched; flag OFF
+        // is zero behavior change. Opt IN per node JVM with -Dnode.readIndex=true (the same
+        // -D convention as the two above): a read arriving at the leader runs a fresh
+        // quorum-confirmation round over the existing heartbeats and, once a majority is
+        // proven live and verified at the committed position, the leader serves its local
+        // committed state — no per-read log entry, no clock assumption; a read that cannot
+        // confirm fails (NOT_LEADER, the client rotates) instead of serving stale. Read here,
+        // before start(), so the node executor never reads the field before it is written.
+        final String readIndexProp = System.getProperty("node.readIndex");
+        final boolean readIndex = readIndexProp == null ? false : Boolean.parseBoolean(readIndexProp);
+        node.setReadIndex(readIndex);
+        if (readIndex) {
+            LOGGER.info("read-index read path ENABLED (-Dnode.readIndex=true): remote reads are served by a "
+                            + "fresh quorum-confirmation round + local committed state — no per-read log entry "
+                            + "(design/READ-INDEX-SPEC.md)");
+        }
+
         // Phase 2 (Main.java:140-149) — peers from the D2 flags; self is already excluded
         // at parse time (skipped with a WARN), and the node is registered on its own
         // middleware so the server-side handshake resolves it.

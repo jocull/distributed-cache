@@ -227,4 +227,33 @@ public interface RaftNode {
     default Function<String, Object> cacheReader() {
         return null;
     }
+
+    /**
+     * READ-INDEX (design/READ-INDEX-SPEC.md §5.5): whether the leader serves remote reads by a
+     * fresh quorum-confirmation round + a local-state serve ({@link #cacheReader()}) instead of
+     * the reads-via-Raft log-entry path (JEPSEN.md §6). The round proves, after the read
+     * arrived, that a majority of the cluster is live and verified at the leader's committed
+     * position; the served value is then committed state and the read never touches the log.
+     *
+     * <p>Default {@code false}: OFF is ZERO behavior change (A1–A3 of the spec) — the
+     * read-entry path is the default and untouched. The flag is per-node (mixed-version and
+     * mixed-flag fleets interop: the round rides the existing heartbeats, which every follower
+     * version already acks). Set to {@code true} with {@code -Dnode.readIndex=true} (A4 runs
+     * the Jepsen gate with it ON; the default flips after the gate passes).
+     *
+     * <p>Default is a no-op: {@link RaftNode} implementations that carry no transport policy
+     * (test doubles) simply never act on the flag.
+     */
+    default void setReadIndex(boolean enabled) {
+        // Intentionally empty: see above.
+    }
+
+    /**
+     * Whether the read-index read path is enabled on this node. Default {@code false}
+     * (A1–A3): the reads-via-Raft log-entry path is the default and the read-index branch is
+     * unreachable. See {@link #setReadIndex(boolean)}.
+     */
+    default boolean readIndex() {
+        return false;
+    }
 }

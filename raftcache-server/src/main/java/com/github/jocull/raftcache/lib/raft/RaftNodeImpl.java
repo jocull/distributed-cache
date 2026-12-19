@@ -93,6 +93,11 @@ class RaftNodeImpl implements RaftNode {
     // NETWORKING.md §6.1 gap).
     // volatile: set from outside the node executor (the harness / facade), read on it.
     private volatile boolean autoReconnect = true;
+    // READ-INDEX (design/READ-INDEX-SPEC.md §5.5): the flag-gated read path. Default false
+    // (A1–A3): OFF is zero behavior change — the reads-via-Raft log-entry path is the
+    // default and the read-index branch is unreachable. The A4 gate (spec §6) runs with the
+    // flag ON; the default flips after the gate passes. Same -D convention as autoReconnect.
+    private volatile boolean readIndex = false;
 
     // A2 re-dial policy state (per-peer backoff slots), design/AUTO-RECONNECT-SPEC.md §5.3.
     // Touched ONLY on the node executor (reconnectPeers is called from the two existing
@@ -896,6 +901,16 @@ class RaftNodeImpl implements RaftNode {
     @Override
     public boolean autoReconnect() {
         return autoReconnect;
+    }
+
+    @Override
+    public void setReadIndex(boolean enabled) {
+        this.readIndex = enabled;
+    }
+
+    @Override
+    public boolean readIndex() {
+        return readIndex;
     }
 
     @Override

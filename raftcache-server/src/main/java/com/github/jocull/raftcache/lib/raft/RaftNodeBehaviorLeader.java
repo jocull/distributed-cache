@@ -84,6 +84,19 @@ class RaftNodeBehaviorLeader extends RaftNodeBehavior {
     static volatile long SNAPSHOT_RESEND_PACE_MS = 500;
 
     /**
+     * READ-INDEX confirmation-round deadline (design/READ-INDEX-SPEC.md §5.1, §8.1). A read
+     * that has not confirmed a fresh-acked quorum within this window fails (NOT_LEADER,
+     * the client rotates) instead of serving: a read that cannot confirm is a read that is
+     * not served. Deliberately &gt;&gt; the 50 ms heartbeat cadence (a healthy follower acks
+     * every 50 ms, so a few ticks of grace is all the round needs) and &lt;&lt; the client's
+     * per-request budget, so a failed round still leaves the client time to rotate to the
+     * next candidate. Package-visible (and volatile) so same-package unit tests can shrink
+     * it to a few milliseconds and restore it in a try/finally (the same precedent as
+     * {@link #SNAPSHOT_RESEND_PACE_MS} and {@link #COMPACTION_TRIGGER_ENTRIES} above).
+     */
+    static volatile long READ_CONFIRM_TIMEOUT_MS = 500L;
+
+    /**
      * Committed entries that may accumulate behind the start point before a
      * compaction/snapshot fires (SNAPSHOTS.md stage 6b; 2026-12-03 soak RC8).
      * <p>The 2026-12-03 900 s CHAOS=1 soak captured a per-commit compaction storm:
@@ -1281,6 +1294,212 @@ class RaftNodeBehaviorLeader extends RaftNodeBehavior {
     }
 
     /**
+     * READ-INDEX (design/READ-INDEX-SPEC.md §5.1): the quorum-confirmation round — the
+     * freshness proof a read needs before the leader serves its local state.
+     *
+     * <p>The round captures the LEADER'S COMMITTED POSITION at round start ({@code required})
+     * and then polls, on the node executor at the heartbeat cadence, until
+     * {@link #READ_CONFIRM_TIMEOUT_MS}, for the proof that a MAJORITY of the cluster is
+     * live and verified at that position:
+     *
+     * <pre>
+     * 1 (the leader itself — it always holds its own committed log)
+     *   + count(c : c is bound, !c.isDead(),
+     *             c.getVerifiedMatchIndex() ≥ required,
+     *             c.getLastEntriesAcknowledged() > roundStart)
+     *   ≥ clusterTopology.getMajorityCount()
+     * </pre>
+     *
+     * <p>The three witness terms reuse the commit path's machinery verbatim (spec §1.5, §5.1):
+     * <ul>
+     *   <li>{@link NodeConnectionOutbound#getVerifiedMatchIndex()} — the WGL-fix projection:
+     *       a position the leader CHECKED against its own log (a success ack whose tail the
+     *       leader contains, or a completed snapshot install). A refusal ack stamps liveness
+     *       but verifies nothing — correctly excluded here, exactly as the commit path
+     *       excludes it. A catch-up peer counts only at its verified position, as in the
+     *       commit path: one verified past {@code required} counts, one still at the epoch
+     *       does not.</li>
+     *   <li>{@link NodeConnectionOutbound#isDead()} — a dead transport's retained position
+     *       is unbacked (the bug-#2 premise), excluded unconditionally.</li>
+     *   <li>{@code lastEntriesAcknowledged > roundStart} — THE LOAD-BEARING TERM (spec §5.1):
+     *       a witness whose last ack PREDATES the round is not proof the cluster is connected
+     *       to THIS leader NOW. The §4.1 ghost — a demoted leader whose peers have since
+     *       voted for a higher-term leader — has exactly such stale-acked peers (their acks
+     *       may even sit inside the 200 ms {@code isCommitWitness} window). A peer that has
+     *       since elected a higher-term leader REFUSES this leader's fresh lower-term
+     *       append, so it never contributes a post-roundStart ack: the round fails and the
+     *       read fails. This is what separates read-index from the rejected lease (spec §4.1)
+     *       and is the pin the A1 "ghost discriminator" test drives.</li>
+     * </ul>
+     *
+     * <p>No new frame is sent to elicit the acks: the heartbeat loop (50 ms cadence, the RC2
+     * fix keeps it alive even when the replica list empties) already re-probes every live,
+     * bound replica and live followers already reply, so the round simply WAITS for the
+     * proof the loop is producing (spec §5.1 step 2). If that loop is ever restructured, the
+     * round's requirement is "fresh acks keep arriving while the cluster is healthy" — the
+     * A1 "confirms on a healthy cluster" pin is the guard (spec §8.2).
+     *
+     * <p>Safety of the serve (spec §5.1): every counted witness verified-holds every entry
+     * at or below {@code required} (accepted them; committed entries are never overwritten),
+     * and the confirming set (leader + fresh-acked witnesses) is a majority — any
+     * subsequently elected leader's vote quorum intersects it, so the new leader holds every
+     * entry ≤ {@code required}. {@code required} was COMMITTED under the same witness gate
+     * before the round started, so the value served from the leader's local committed state
+     * (which is exactly the committed log state: commit → synchronous apply → client ack,
+     * all on this executor) is a value in the true total order — linearizable at the moment
+     * of service, not at an earlier log position (the reads-via-Raft pin's ordering residual,
+     * spec §5.4, is removed by construction).
+     *
+     * <p>Failure paths (spec §5.3): deadline without quorum, or a leader step-down
+     * ({@link #isTerminated()} mid-round — the close fires before the next poll), complete
+     * the future with {@code false}; the handler then replies NOT_LEADER, the exact
+     * retryable shape the reads-via-Raft path and the non-leader path already use, so the
+     * client's existing rotation is the recovery and a STALE view is never served.
+     *
+     * <p>Threading: every poll and completion runs on the single node executor
+     * ({@link RaftNodeImpl#nodeExecutor}), the same thread that updates the witnesses'
+     * stamps in {@link #onAcknowledgeEntries} and the commit path in
+     * {@link #updateCommittedIndex()} — the reads below need no synchronization beyond the
+     * connection-list monitor, exactly as the commit quorum above.
+     *
+     * @param roundStart the instant the round began (the freshness lower bound for acks)
+     * @return a future that completes {@code true} when a quorum is confirmed, {@code false}
+     *         on deadline or step-down — never exceptionally
+     */
+    CompletableFuture<Boolean> confirmReadQuorum(Instant roundStart) {
+        // The bar is captured ONCE at round start (spec §5.1 step 1): the leader's
+        // committed position. It is forward-only (a commit point never moves backwards),
+        // so witnesses verified past it keep counting for the round's life, and a serve
+        // after the bar only ever includes more committed state — each of it already
+        // applied + client-acked before the serve (the apply-then-ack order), which is
+        // the WGL-legal direction (spec §5.4).
+        final TermIndex required = self.logs.getCommittedTermIndex();
+        final CompletableFuture<Boolean> result = new CompletableFuture<>();
+        pollReadQuorum(roundStart, required, result);
+        return result;
+    }
+
+    /**
+     * One evaluation of the confirmation round; reschedules itself at the heartbeat
+     * cadence until it confirms, the deadline lapses, or the leader is gone (spec §5.1).
+     * Runs on the node executor; the future completes exactly once (idempotent).
+     */
+    private void pollReadQuorum(Instant roundStart, TermIndex required, CompletableFuture<Boolean> result) {
+        if (result.isDone()) {
+            return;
+        }
+        if (isTerminated()) {
+            // A step-down (higher term observed) is a definite failure: this leader's
+            // confirmations mean nothing under the new term, and the round's remaining
+            // polls would run against a behavior that is being torn down. Fail NOW rather
+            // than let the read hang to the deadline (the RaftNodeBehaviorLeaderStepDown
+            // pin family: in-flight client work must settle on close).
+            LOGGER.debug("{} Read-index confirmation round failed — leader stepped down mid-round", self.getId());
+            result.complete(false);
+            return;
+        }
+        final int confirmed = countReadQuorumWitnesses(required, roundStart);
+        final int quorum = self.clusterTopology.getMajorityCount();
+        if (confirmed >= quorum) {
+            LOGGER.debug("{} Read-index confirmation round confirmed: {} witness(es) (leader + {}) at/above {} (roundStart={})",
+                    self.getId(), confirmed, confirmed - 1, required, roundStart);
+            result.complete(true);
+            return;
+        }
+        final Instant deadline = roundStart.plus(READ_CONFIRM_TIMEOUT_MS, ChronoUnit.MILLIS);
+        if (Instant.now().isBefore(deadline)) {
+            // Not yet — and the loop is still producing: the heartbeat pass re-probes the
+            // replicas on its own 50 ms cadence (spec §5.1 step 2), so wait one heartbeat
+            // period and re-evaluate. A healthy follower acks within that window.
+            CompletableFuture.runAsync(() -> pollReadQuorum(roundStart, required, result),
+                    CompletableFuture.delayedExecutor(heartbeatTimeoutMillis, TimeUnit.MILLISECONDS, this.self.nodeExecutor));
+            return;
+        }
+        LOGGER.warn("{} Read-index confirmation round failed — no quorum ({} witness(es), need {}, bar {}) within {} ms — the read fails, it is not served",
+                self.getId(), confirmed, quorum, required, READ_CONFIRM_TIMEOUT_MS);
+        result.complete(false);
+    }
+
+    /**
+     * The round's witness count (spec §5.1 step 3): the leader itself, plus every BOUND,
+     * LIVE connection whose VERIFIED position is at or past the round's bar and whose last
+     * ack is AFTER the round began. Unbound client links (null id, never ack) are not
+     * cluster members and are skipped, exactly as the commit quorum's witness list is
+     * scoped (the null-id guard in {@link #updateCommittedIndex}).
+     */
+    private int countReadQuorumWitnesses(TermIndex required, Instant roundStart) {
+        int confirmed = 1; // the leader itself: it always holds its own committed log
+        synchronized (self.getActiveConnections()) {
+            for (final NodeConnectionOutbound c : self.activeConnections) {
+                if (c.getRemoteNodeId() == null) {
+                    continue;
+                }
+                if (c.isDead()) {
+                    continue;
+                }
+                if (c.getVerifiedMatchIndex().compareTo(required) < 0) {
+                    continue;
+                }
+                if (!c.getLastEntriesAcknowledged().isAfter(roundStart)) {
+                    continue;
+                }
+                confirmed++;
+            }
+        }
+        return confirmed;
+    }
+
+    /**
+     * READ-INDEX (design/READ-INDEX-SPEC.md §5.2/§5.3), the flag-ON branch of
+     * {@link #onCacheRead}: run the confirmation round, then serve the key from the
+     * leader's LOCAL committed state ({@link RaftNode#cacheReader()}) — no log entry, no
+     * apply, no pin, no index consumed (spec §5.6).
+     *
+     * <p>The serve is a single step on the node executor (the round's future completes on
+     * it), serialized against every commit → apply → notify step, so the served map state
+     * is a complete committed prefix — and the linearization point is the moment of
+     * service (spec §5.4), not an earlier log position.
+     *
+     * <p>A leader whose {@code cacheReader()} is {@code null} (a test double with no state
+     * machine) fails CLOSED with NOT_LEADER — the retryable shape — never "not found":
+     * a missing reader must not be answered with a fabricated miss (spec §5.2).
+     */
+    private void serveReadIndex(String key, NodeConnectionOutbound sender, CacheReadRequest request) {
+        final Function<String, Object> reader = self.cacheReader();
+        if (reader == null) {
+            LOGGER.warn("{} CacheRead (key={}) — read-index enabled but no state-machine view is installed (cacheReader is null) — replying NOT_LEADER (retryable), never a fabricated miss",
+                    self.getId(), key);
+            sender.sendCacheReadResponse(new CacheReadResponse(request, CacheStatus.NOT_LEADER, false, null, null));
+            return;
+        }
+        LOGGER.debug("{} CacheReadRequest from {} (key={}) — read-index: starting the quorum-confirmation round",
+                self.getId(), sender.getRemoteNodeId(), key);
+        confirmReadQuorum(Instant.now())
+                .whenComplete((confirmed, error) -> {
+                    if (!Boolean.TRUE.equals(confirmed)) {
+                        // Round failed (no quorum by the deadline, or step-down mid-round):
+                        // the retryable NOT_LEADER shape — the client abandons the
+                        // leadership claim and rotates, exactly as on the reads-via-Raft
+                        // path's failure (spec §5.3). The value is NEVER served.
+                        LOGGER.warn("{} CacheRead (key={}) — confirmation round failed — replying NOT_LEADER (retryable)",
+                                self.getId(), key);
+                        sender.sendCacheReadResponse(new CacheReadResponse(request, CacheStatus.NOT_LEADER, false, null, null));
+                        return;
+                    }
+                    final Object value = reader.apply(key);
+                    if (value instanceof KeyDataOutput output) {
+                        LOGGER.debug("{} CacheRead (key={}) confirmed (read-index) — serving from local committed state: found",
+                                self.getId(), key);
+                        sender.sendCacheReadResponse(new CacheReadResponse(request, CacheStatus.OK, true, output, null));
+                    } else {
+                        LOGGER.debug("{} CacheRead (key={}) confirmed (read-index) — serving from local committed state: not-found",
+                                self.getId(), key);
+                        sender.sendCacheReadResponse(new CacheReadResponse(request, CacheStatus.OK, false, null, null));
+                    }
+                });
+    }
+
+    /**
      * READS-VIA-RAFT (JEPSEN.md §6, 2026-12-09): the leader's read verb — the SAME commit
      * path as the key verbs, with the READ-ONLY entry as the log payload. The state machine
      * mutates nothing for it (there is nothing to apply — the bridge acknowledges and skips
@@ -1306,10 +1525,21 @@ class RaftNodeBehaviorLeader extends RaftNodeBehavior {
      * served: a failed read is the correct outcome there. This closes the stale-read hole
      * of the pre-reads-via-Raft local-serving base handler (JEPSEN.md §6 / the
      * HARDENING-PLAN.md gap-1 exception, which this change supersedes).
+     *
+     * <p>FLAG BRANCH (design/READ-INDEX-SPEC.md §5.5, A1): when {@code self.readIndex()}
+     * is ON, this handler takes the read-index path instead — a fresh
+     * quorum-confirmation round, then a serve from the leader's local committed state
+     * (see {@link #serveReadIndex}) — and the read entry below is never submitted. Flag
+     * OFF (the default through A3) is ZERO behavior change: the path from this point on
+     * is byte-for-byte the reads-via-Raft one, untouched.
      */
     @Override
     public void onCacheRead(NodeConnectionOutbound sender, CacheReadRequest request) {
         final String key = request.getKey();
+        if (self.readIndex()) {
+            serveReadIndex(key, sender, request);
+            return;
+        }
         LOGGER.debug("{} CacheReadRequest from {} (key={}) — submitting the read entry to the commit log",
                 self.getId(), sender.getRemoteNodeId(), key);
         final KeyDataReadInput read = new KeyDataReadInput(key);
