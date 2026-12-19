@@ -602,6 +602,14 @@ pre-write** value (write 708 → read 248).
   (`design/FOLLOWUP-2-DURABLE-RAFT-LOG-SPEC.md`, deferred 2026-12-16).
   **Close approved 2026-12-17 (user): A3 committed with the residual documented**
   (rather than holding A3 for F2 or chasing a churn-only fix).
+  **2026-12-18 (A5, ON by default): re-verified with the reach-out liveness fix** —
+  `all` battery (11 suites) GREEN, `negctl` PASS, report verdict GREEN;
+  `two-kill-storm` still RED in the same documented shape at **34 failing keys**
+  (observed run-to-run band: A1+A2 31 / A3 25 / A5 34), zero `:fail` ops,
+  no lost writes, converging (best final convergence of the three runs:
+  31/50). **Close re-confirmed 2026-12-18 (user): A5 committed with the
+  residual documented** — same treatment; full closure is still the F2
+  durable log.
   **Deferral impact (updated 2026-12-17):**
   the §10.3.4 safety case ("non-majority shapes already safe, F2 not needed
   for them") holds **only within one connected group** — the split shape needs

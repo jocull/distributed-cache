@@ -201,8 +201,11 @@ public final class NodeMain {
                             + "not-live / stuck connections are evicted and peers re-dialed on the "
                             + "existing heartbeat / election-timeout ticks (design/AUTO-RECONNECT-SPEC.md)");
         } else {
-            LOGGER.info("auto-reconnect policy DISABLED (-Dnode.autoReconnect=false): a dead or "
-                            + "limbo channel stays dead (documented NETWORKING.md §6.1 behavior)");
+            LOGGER.warn("auto-reconnect policy DISABLED (-Dnode.autoReconnect=false): a dead or "
+                            + "limbo channel stays dead (documented NETWORKING.md §6.1 behavior) — "
+                            + "consequence: a healed partition will NOT re-link without a node "
+                            + "restart, and a stale leader may outlive the heal (the defect-#8 "
+                            + "split-permanence shape, design/AUTO-RECONNECT-SPEC.md)");
         }
 
         // Phase 2 (Main.java:140-149) — peers from the D2 flags; self is already excluded
