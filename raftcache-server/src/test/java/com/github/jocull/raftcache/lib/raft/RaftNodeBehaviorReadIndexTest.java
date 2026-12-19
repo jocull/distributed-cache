@@ -61,7 +61,7 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
  * heartbeat loop would produce it.
  *
  * <ul>
- *   <li>flag plumbing: default OFF, {@code setReadIndex} round-trips;</li>
+ *   <li>flag plumbing: default ON (the A4 gate passed), {@code setReadIndex} round-trips;</li>
  *   <li>flag OFF: the read entry is submitted to the commit log (path unchanged), no reply
  *       before it commits, the installed reader is never used;</li>
  *   <li>flag ON, quorum: found is served from local state, miss as not-found, and the read
@@ -187,25 +187,28 @@ class RaftNodeBehaviorReadIndexTest {
     // ======================================================================
 
     @Test
-    void flagPlumbing_defaultsOff_andRoundTrips() {
+    void flagPlumbing_defaultsOn_andRoundTrips() {
         try (final PassThruMiddleware middleware = new PassThruMiddleware();
              final RaftManager raftManager = new RaftManager(new InMemoryTopologyDiscovery(), middleware)) {
             final RaftNode node = raftManager.newNode("node", new NodeAddress("node-addr"));
-            assertFalse(node.readIndex(),
-                    "the read-index flag must default OFF (A1–A3: zero behavior change, spec §5.5)");
-            node.setReadIndex(true);
-            assertTrue(node.readIndex(), "setReadIndex(true) must enable the flag");
+            assertTrue(node.readIndex(),
+                    "the read-index flag must default ON (the A4 gate, spec §6, passed)");
             node.setReadIndex(false);
-            assertFalse(node.readIndex(), "setReadIndex(false) must disable the flag again");
+            assertFalse(node.readIndex(), "setReadIndex(false) must opt the flag out");
+            node.setReadIndex(true);
+            assertTrue(node.readIndex(), "setReadIndex(true) must enable the flag again");
         }
     }
 
     @Test
-    void flagDefaultOff_theReadEntryPathIsTheDefault_andIsUnchanged() {
+    void flagExplicitlyOff_theReadEntryPathIsUnchanged() {
         try (final PassThruMiddleware middleware = new PassThruMiddleware();
              final RaftManager raftManager = new RaftManager(new InMemoryTopologyDiscovery(), middleware)) {
             final RaftNodeImpl node = newLeader(middleware, raftManager, "peerA", "peerB");
             try {
+                // The read-index flag is ON by default (the A4 gate, spec §6, passed); this
+                // test pins the OPT-OUT path, so the flag is set explicitly OFF.
+                node.setReadIndex(false);
                 // A state-machine view is installed, but the flag-OFF path must NOT use it —
                 // the read resolves through the log (JEPSEN.md §6), exactly as before.
                 node.setCacheReader(key -> new KeyDataOutput(key, Map.of("f", new byte[]{1}), 1L));

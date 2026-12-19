@@ -248,6 +248,10 @@ linearizability.
 
 ## 6. Reads-via-Raft (the one server+client hardening)
 
+> **Current state (2026-12-19):** the **default** read path is now read-index (§6.1,
+> `design/READ-INDEX-SPEC.md`); this section documents the reads-via-Raft log-entry path,
+> which remains as the per-node opt-out (`-Dnode.readIndex=false`).
+
 **Problem.** Reads are local-serving on any node (`RaftNodeBehavior.onCacheRead`,
 `RaftNodeBehavior.java:440`): a demoted-but-undiscovered leader keeps serving its
 stale view after it loses quorum — a stale read, a linearizability violation. Leader-
@@ -286,6 +290,25 @@ acked after apply, then the leader resolves the value at the entry's log positio
 - **Costs/tradeoffs (recorded):** read throughput bounded by commit throughput; a
   healthy minority side during a partition fails its reads (correct, by design);
   reads no longer work when the cluster has no quorum (correct, by design).
+
+### 6.1 Current state (2026-12-19 — read-index is the default read path)
+
+The §6 log-entry path **landed and is retained**, but is no longer the default: the
+**read-index** optimization (`design/READ-INDEX-SPEC.md`) has passed its A4 gate —
+full battery GREEN, `negctl` PASS, and the `two-kill-storm` residual only in the
+documented defect-#7 shape (transient stale reads in the post-heal election-storm
+window, no lost writes, converging; F2 remains its closer) — and is now the
+**default read path**. A read arriving at the leader runs a fresh quorum-confirmation
+round over the existing heartbeats and, once a majority is proven live and verified at
+the committed position, the leader serves its local committed state — **no per-read log
+entry, no clock assumption**; a read that cannot confirm fails (NOT_LEADER, the client
+rotates) instead of serving stale. The §6 no-stale-read guarantee is unchanged; the
+per-read log entry is gone.
+
+Opt out per node JVM with `-Dnode.readIndex=false`: the §6 log-entry path then applies,
+unchanged, and is still strictly linearizable. Mixed-version / mixed-flag fleets
+interop: the round rides the existing heartbeats (which every follower version already
+acks), and a flag-OFF leader still emits read entries (the wire type stays in use).
 
 ## 7. Run plan, evidence, hardening loop
 

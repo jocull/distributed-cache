@@ -210,14 +210,14 @@ A `RemoteCacheClient` (tentative name) configured with a **bootstrap node list**
    may be a partial list), (b) UNION the cluster views they report, (c) fan out
    `StateRequest` to that union, (d) pick the LEADER (highest term). No leader ⇒ clean,
    typed, retryable error + bounded client backoff.
-3. **Read consistency policy.** (Re-scoped 2026-12-19, post-reads-via-Raft.) Reads are
-   **already linearizable** — leader-committed (reads-via-Raft, `design/JEPSEN.md` §6, landed
-   2026-12-09); a non-leader answers NOT_LEADER and the client re-targets. The original
-   "local-serving first, add a `consistency=` knob later" posture is superseded: the question
-   was answered in the stronger direction, so there is no knob to add. The remaining item is
-   the **optimization**, now specced as **read-index** (`design/READ-INDEX-SPEC.md`): a fresh
-   leader-side quorum-confirmation round, then serve local committed state — no per-read log
-   entry, no clock assumption. It stays a follow-up, not part of B's first cut.
+3. **Read consistency policy.** (Final 2026-12-19 — read-index landed, the A4 gate passed.)
+   Reads are **linearizable by default** — leader-committed, served by the leader's fresh
+   quorum-confirmation round + local committed state (read-index, `design/READ-INDEX-SPEC.md`;
+   `design/JEPSEN.md` §6); a non-leader answers NOT_LEADER and the client re-targets. The
+   original "local-serving first, add a `consistency=` knob later" posture is superseded: the
+   question was answered in the stronger direction, so there is no knob to add; the
+   per-read log-entry cost is gone by default too (opt out with `-Dnode.readIndex=false` —
+   the reads-via-Raft log-entry path, still strictly linearizable).
 4. **Authentication / authorization.** None exists. A client listener is externally reachable →
    an auth decision is required before trusted-network deployment (parent §4.2). Open; the
    handshake decision (§4.1) is the natural place to attach it.
@@ -272,9 +272,11 @@ A `RemoteCacheClient` (tentative name) configured with a **bootstrap node list**
   `design/JEPSEN.md` §6). Wire the correlation futures.
 - **B3** `RemoteCacheClient` object + the client-connection distinction decision (§4.1).
 - **B4** leader discovery + failover + no-leader error path + timeout policy (§4.2/§4.6).
-- **B5 (re-scoped 2026-12-19)** the **read-index optimization** (post-reads-via-Raft —
-  `design/READ-INDEX-SPEC.md`: remove the per-read committed-log-entry cost while keeping
-  linearizability), and/or the dispatch registry refactor (§3.3 optional).
+- **B5 (read-index part closed 2026-12-19)** the read-index optimization **landed** — the
+  default read path (`design/READ-INDEX-SPEC.md`, A4 gate passed: full battery GREEN, negctl
+  PASS, the two-kill-storm residual only in the documented defect-#7 shape);
+  `-Dnode.readIndex=false` is the opt-out (the reads-via-Raft log-entry path). The remaining
+  B5 item is the dispatch registry refactor (§3.3 optional).
 
 **Sequencing note:** B ships with the first-cut non-leader error (§3.4) — "any node is an entry
 point" holds in the weak sense (writes still succeed, via the client re-discovering the leader).
@@ -315,6 +317,7 @@ blocks nothing in B1–B5.
 - **Option A (REJECTED — archived):** `design/REMOTE-CLIENT-A-EMBEDDED-SHIM.md` — no dependency
   either way; the file is kept as the record of *why A was not pursued* (central write entry
   point). Not a live alternative to B.
-- **Cross-cutting (do not fold in by default):** the read-path **optimization** (read-index —
-  reads are *already* linearizable via reads-via-Raft, `design/JEPSEN.md` §6; the spec is
-  `design/READ-INDEX-SPEC.md`), auth model — parent §4.
+- **Cross-cutting (do not fold in by default):** auth model — parent §4. (Read consistency is
+  no longer an open item: reads are leader-committed and linearizable by default via
+  read-index — `design/READ-INDEX-SPEC.md`, `design/JEPSEN.md` §6 — with the log-entry path as
+  the opt-out.)

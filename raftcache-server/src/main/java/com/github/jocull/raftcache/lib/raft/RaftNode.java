@@ -235,11 +235,10 @@ public interface RaftNode {
      * arrived, that a majority of the cluster is live and verified at the leader's committed
      * position; the served value is then committed state and the read never touches the log.
      *
-     * <p>Default {@code false}: OFF is ZERO behavior change (A1–A3 of the spec) — the
-     * read-entry path is the default and untouched. The flag is per-node (mixed-version and
-     * mixed-flag fleets interop: the round rides the existing heartbeats, which every follower
-     * version already acks). Set to {@code true} with {@code -Dnode.readIndex=true} (A4 runs
-     * the Jepsen gate with it ON; the default flips after the gate passes).
+     * <p>Default {@code true}: the A4 gate (spec §6) passed, so the read-index path is the
+     * default. The flag is per-node (mixed-version and mixed-flag fleets interop: the round
+     * rides the existing heartbeats, which every follower version already acks). Opt out with
+     * {@code -Dnode.readIndex=false} (the reads-via-Raft log-entry path, JEPSEN.md §6).
      *
      * <p>Default is a no-op: {@link RaftNode} implementations that carry no transport policy
      * (test doubles) simply never act on the flag.
@@ -249,11 +248,11 @@ public interface RaftNode {
     }
 
     /**
-     * Whether the read-index read path is enabled on this node. Default {@code false}
-     * (A1–A3): the reads-via-Raft log-entry path is the default and the read-index branch is
-     * unreachable. See {@link #setReadIndex(boolean)}.
+     * Whether the read-index read path is enabled on this node. Default {@code true} — the
+     * A4 gate (design/READ-INDEX-SPEC.md §6) passed, so the read-index path is the default
+     * (JEPSEN.md §6). See {@link #setReadIndex(boolean)}.
      */
     default boolean readIndex() {
-        return false;
+        return true;
     }
 }

@@ -208,22 +208,22 @@ public final class NodeMain {
                             + "split-permanence shape, design/AUTO-RECONNECT-SPEC.md)");
         }
 
-        // READ-INDEX (design/READ-INDEX-SPEC.md §5.5) — OFF BY DEFAULT (A1–A3): the
-        // reads-via-Raft log-entry path (JEPSEN.md §6) is the default and untouched; flag OFF
-        // is zero behavior change. Opt IN per node JVM with -Dnode.readIndex=true (the same
-        // -D convention as the two above): a read arriving at the leader runs a fresh
-        // quorum-confirmation round over the existing heartbeats and, once a majority is
-        // proven live and verified at the committed position, the leader serves its local
-        // committed state — no per-read log entry, no clock assumption; a read that cannot
-        // confirm fails (NOT_LEADER, the client rotates) instead of serving stale. Read here,
-        // before start(), so the node executor never reads the field before it is written.
+        // READ-INDEX (design/READ-INDEX-SPEC.md §5.5) — ON BY DEFAULT (the A4 gate, spec §6,
+        // passed): a read arriving at the leader runs a fresh quorum-confirmation round over
+        // the existing heartbeats and, once a majority is proven live and verified at the
+        // committed position, the leader serves its local committed state — no per-read log
+        // entry, no clock assumption; a read that cannot confirm fails (NOT_LEADER, the
+        // client rotates) instead of serving stale. Opt OUT per node JVM with
+        // -Dnode.readIndex=false (the reads-via-Raft log-entry path, JEPSEN.md §6) — the same
+        // -D convention as the two above. Read here, before start(), so the node executor
+        // never reads the field before it is written.
         final String readIndexProp = System.getProperty("node.readIndex");
-        final boolean readIndex = readIndexProp == null ? false : Boolean.parseBoolean(readIndexProp);
+        final boolean readIndex = readIndexProp == null ? true : Boolean.parseBoolean(readIndexProp);
         node.setReadIndex(readIndex);
-        if (readIndex) {
-            LOGGER.info("read-index read path ENABLED (-Dnode.readIndex=true): remote reads are served by a "
-                            + "fresh quorum-confirmation round + local committed state — no per-read log entry "
-                            + "(design/READ-INDEX-SPEC.md)");
+        if (!readIndex) {
+            LOGGER.warn("read-index read path DISABLED (-Dnode.readIndex=false): remote reads are the "
+                            + "reads-via-Raft log-entry path — a per-read entry in the commit log "
+                            + "(design/READ-INDEX-SPEC.md, JEPSEN.md §6)");
         }
 
         // Phase 2 (Main.java:140-149) — peers from the D2 flags; self is already excluded
