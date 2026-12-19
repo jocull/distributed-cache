@@ -386,10 +386,11 @@ caller of either variant.
 
 ## 6. Cross-cutting (both variants)
 
-- **Read consistency — out of scope for both.** Both variants are the *write* path; reads
-  remain local-serving (eventually consistent on a follower). A consistent-read mechanism
-  (read-index / leases), if ever wanted, is the cross-cutting item in `REMOTE-CLIENT.md` §4.1,
-  **not** part of C — a hand-off session must not fold it in.
+- **Read consistency — out of scope for both.** Both variants are the *write* path; reads are
+  already leader-committed and linearizable (reads-via-Raft, `design/JEPSEN.md` §6, landed
+  2026-12-09). The remaining read-path item is the **optimization** (read-index —
+  `design/READ-INDEX-SPEC.md`), the cross-cutting item in `REMOTE-CLIENT.md` §4.1, **not**
+  part of C — a hand-off session must not fold it in.
 - **Auth.** Forward rides the existing peer↔peer channel (peer auth, not client auth); Redirect
   is a new error type on B's client-facing surface (so B's auth decision applies).
 - **Timeout.** Forward's in-cluster request hits the `NodeRequests` 5 s TODO (§3.5.4); Redirect

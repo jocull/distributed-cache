@@ -49,11 +49,17 @@ These are facts about the current tree, not proposals. Cite them when implementi
   `LogsCommitted`; `StateMachineBridge` applies to the `PartitionMap` (synchronous); **only
   then** `RaftLogs#notifyCommitted()` completes the client future. A client never sees its own
   write committed before it has taken effect on the leader's state machine.
-- **Read consistency (the current state, honestly stated)** — `get` reads that node's local
-  `PartitionMap`, fed from that node's own committed log as it advances. Reads never return
-  uncommitted data (Raft safety floor). A **follower** read can temporarily lag a just-committed
-  write (bounded by replication + apply delay) → follower reads are **eventually consistent**.
-  **There is no read-index / lease mechanism** (grep confirms zero hits).
+- **Read consistency (the current state, honestly stated)** — **remote** reads are
+  **leader-committed and linearizable** (reads-via-Raft, landed 2026-12-09; the authoritative
+  description is `design/JEPSEN.md` §6): a non-leader answers NOT_LEADER with a leader hint
+  (never serving local), and the leader commits a read-only log entry by quorum, applies it,
+  and serves the value pinned at that entry's position — on the minority side of a partition the
+  read fails (never serves stale). In-JVM `get` (the `DistributedCache` facade) reads the local
+  `PartitionMap`, fed from that node's own committed log as it advances (reads never return
+  uncommitted data — Raft safety floor). **The deferred read-path item is now specced as the
+  read-index optimization** (`design/READ-INDEX-SPEC.md`): a fresh leader-side
+  quorum-confirmation round, then serve local committed state — no per-read log entry, no clock
+  assumption; the lease candidate was rejected for its post-partition stale window (spec §4).
 - **Wire frame** — 4-byte big-endian length + one `java.io.Serializable` payload per frame
   (`NETWORKING.md` §2.1). Closed surface; zero-dependency policy (SCOPE decision #9 / D8 —
   *no dependency may be added*, JDK `Serializable` is the codec, hand-rolled codec is the
@@ -115,10 +121,14 @@ dependencies and current state.
 
 These are **decisions, not code** — flag them, do not silently decide them in an option spec:
 
-1. **Read consistency policy.** B (and both C variants, if either is ever adopted) inherit the
-   "follower reads are eventually consistent" behavior. A linearizable-read mechanism
-   (read-index or leases) is **orthogonal** to all of them and can be added independently. Do
-   **not** fold it into one option by default.
+1. **Read consistency policy.** Reads are **already linearizable** (reads-via-Raft, landed
+   2026-12-09 — `design/JEPSEN.md` §6): leader-committed, a non-leader answers NOT_LEADER. The
+   remaining item is the **optimization**, now specced: **read-index**
+   (`design/READ-INDEX-SPEC.md`) — a fresh leader-side quorum-confirmation round, then serve
+   local committed state, removing the per-read committed-log-entry cost while keeping the
+   no-stale-read guarantee (the lease candidate was rejected for its post-partition stale
+   window). Still **orthogonal** to B and to both C variants; do **not** fold it into one
+   option by default.
 2. **Authentication / authorization.** None exists today. Any *externally reachable* surface
    (A's outer API, B's client listener) is a security decision. Open, per option.
 3. **Zero-dependency policy.** B stays zero-dep by construction (it reuses the existing

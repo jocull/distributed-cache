@@ -355,7 +355,7 @@ PASS/FAIL line, non-zero exit on any failure, all node/client logs under
 | **Config file form of D2 flags** | Flags are greppable/scriptable and sufficient for a fixed-size cluster; a file form wraps the same `NodeConfig` parser later |
 | **`ClientMain` REPL / long-lived mode** | One-shot is the correct v1 for a CLI + `bench` (the long-lived driver is `bench` itself); a REPL is a convenience, not a need |
 | **`logback.xml`** (log-level control) | Absent project-wide; `Main` and tests already run at logback's default. Changing it affects every existing test's output — separate decision |
-| **Follower-led read availability** | Verbs are leader-routed by design; a down leader yields `NoLeaderException`, not possibly-stale follower reads. Consistency over availability is the right cache default here; the client-side Redirect (C §5) is already the recovery path |
+| **Follower-led read availability** | Reads are leader-routed by design (reads-via-Raft, `design/JEPSEN.md` §6): a down leader yields `NoLeaderException`, not possibly-stale follower reads — a follower answers NOT_LEADER with a leader hint. Consistency over availability is the right cache default here; the client-side Redirect (C §5) is already the recovery path; the read-path optimization (read-index, `design/READ-INDEX-SPEC.md`) keeps this posture |
 | **Snapshot retention / buffer sizing** (SNAPSHOTS.md) — unchanged | |
 | **Durable-store spill (Follow-up #2)** — still user-deferred; D does not depend on it. Consequence: until it lands, "durability" anywhere in this repo means *Raft-committed* durability (committed ops survive failover/rejoin), **not** disk durability. `STRESS-CHAOS.md` asserts exactly that and no more |
 

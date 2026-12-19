@@ -106,12 +106,19 @@ import java.util.concurrent.TimeoutException;
  * observed non-linearizable read under Jepsen. A token fixes that: the state machine
  * remembers every applied token and a re-sent (same key, same data, same token) put is a
  * no-op on every node, no matter what happened in between. A token-less put keeps the old
- * last-writer-wins-on-retry behavior (see {@link #put(String, Map)}). Reads are <b>local-serving</b>: served from whatever node answers — the leader
- * when one is known (read-your-own-write preference), otherwise a bootstrap node — and an
- * absent (or expired) key is a miss, not an error. A read the leader never answers (a silent
- * partition, a hung process) does not pin the client to it: the failed hop abandons the
- * leadership claim (and drops the cached side when it timed out), and the same call rotates
- * to the next known candidate — leader first, then bootstrap order, each node at most once
+ * last-writer-wins-on-retry behavior (see {@link #put(String, Map)}). Reads are <b>leader-committed
+ * and linearizable</b> (reads-via-Raft, <code>design/JEPSEN.md</code> §6, 2026-12-09): only the
+ * leader answers a read — it commits a read entry by quorum before replying — and a non-leader
+ * answers NOT_LEADER with a leader hint, which this client follows (the redirect fast path) or
+ * rotates around; on the minority side of a partition the read <b>fails</b>, it never serves
+ * stale. The deferred read-path item is the <b>read-index optimization</b>
+ * (<code>design/READ-INDEX-SPEC.md</code>): the leader confirms it still holds a quorum via a
+ * fresh confirmation round and then serves its local committed state — the same no-stale-read
+ * guarantee without the per-read log entry, no clock assumption. An absent (or expired) key is
+ * a miss, not an error. A read the leader never answers (a silent partition, a hung process)
+ * does not pin the client to it: the failed hop abandons the leadership claim (and drops the
+ * cached side when it timed out), and the same call rotates to the next known candidate —
+ * leader first (read-your-own-write preference), then bootstrap order, each node at most once
  * (B §3.5 anti-loop) — surfacing the last hop's typed failure only when every candidate has
  * failed (2026-12-05).
  */
