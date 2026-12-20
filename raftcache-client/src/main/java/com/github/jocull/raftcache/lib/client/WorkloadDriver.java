@@ -203,12 +203,8 @@ public final class WorkloadDriver {
          * §5 "impossible value".
          */
         default void onRawViolation(String key, byte[] observed) {
-            // The hex is forensics, not noise: a well-formed value of THIS run's format is
-            // hex(ownerKey) ‖ seq ‖ seed, so the prefix directly identifies the key the value
-            // was really written for — the one line discriminates cross-key delivery (prefix
-            // is another k-<n>), a foreign value (prefix is a non-derivable hex string), and
-            // byte corruption (no hex prefix at all). Values are small (≤ 2·len(key)+32 ASCII
-            // for a same-keyspace value), so logging them whole is cheap.
+            // The hex is forensics: a well-formed value is hex(ownerKey) ‖ seq ‖ seed, so the
+            // prefix says which key the value was really written for (cross-key, foreign, or corrupted).
             log.warn("WorkloadDriver: impossible value observed for key {} ({} bytes, hex={})",
                     key, observed.length, hexOf(observed));
         }
@@ -464,12 +460,11 @@ public final class WorkloadDriver {
                     "workload-writer-" + id));
         }
         writers.forEach(Thread::start);
-        // Progress heartbeat (HARDENING-PLAN.md phase P4, §162–177): one parseable line
-        // every PROGRESS_PERIOD_MS while the writers run. The P4 overlap bar counts
-        // resolved GETs between the last line before the kill window and the first line
-        // after it to prove the kill actually overlapped in-flight reads, and the 30-min
-        // soak (§212–237) is observable through it. The counters are approximate (plain
-        // long reads off the writer threads) — this is an observability seam, not a bar.
+        // Progress heartbeat (HARDENING-PLAN.md P4): one parseable line every
+        // PROGRESS_PERIOD_MS while the writers run. The P4 overlap bar counts resolved
+        // GETs across the kill window to prove the kill overlapped in-flight reads, and
+        // the 30-min soak is observable through it. The counters are approximate (plain
+        // long reads off the writer threads) — an observability seam, not a bar.
         final AtomicBoolean progressRunning = new AtomicBoolean(true);
         final Thread progress = new Thread(
                 () -> heartbeatLoop(slots, startNs, progressRunning),

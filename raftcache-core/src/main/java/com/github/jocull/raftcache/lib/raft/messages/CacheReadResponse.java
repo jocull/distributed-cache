@@ -14,14 +14,17 @@ public class CacheReadResponse extends Response implements Serializable {
     private final NodeAddress leaderHint;
 
     /**
-     * Full constructor (JEPSEN.md §6, 2026-12-09, reads-via-Raft).
+     * Full constructor (JEPSEN.md §6, 2026-12-09, reads-via-Raft; read-index since the
+     * 2026-12-19 closeout).
      *
-     * <p>{@code status} is {@link CacheStatus#OK} when this reply resolved a read position
-     * (commit + apply done) — {@code found}/{@code value} then carry the answer; it is
-     * {@link CacheStatus#NOT_LEADER} when this node could not commit the read (stepped down,
-     * or minority side of a partition) — in which case {@code found} MUST be {@code false}
-     * and {@code value} MUST be {@code null}: the client must abandon the leadership claim
-     * and retry on another candidate, never trusting the payload.
+     * <p>{@code status} is {@link CacheStatus#OK} when this reply resolved a read
+     * (default: the read-index quorum round at the leader's committed state; with the
+     * {@code readIndex} opt-out: the read entry committed + applied) — {@code found}/
+     * {@code value} then carry the answer; it is
+     * {@link CacheStatus#NOT_LEADER} when this node could not resolve the read (stepped
+     * down mid-round, or the minority side of a partition) — in which case {@code found}
+     * MUST be {@code false} and {@code value} MUST be {@code null}: the client must
+     * abandon the leadership claim and retry on another candidate, never trusting the payload.
      *
      * <p>{@code leaderHint} is nullable, mirroring {@link CacheWriteResponse}.
      */

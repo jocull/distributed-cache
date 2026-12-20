@@ -10,7 +10,6 @@ public class Introduction implements Serializable {
     private final String id;
     private final NodeAddress nodeAddress;
     private final TermIndex lastReceivedTermIndex;
-    // TODO: It is probably worth announcing the term as well - the index alone is generally not enough information.
 
     public Introduction(String id, NodeAddress nodeAddress, TermIndex lastReceivedTermIndex) {
         this.id = id;

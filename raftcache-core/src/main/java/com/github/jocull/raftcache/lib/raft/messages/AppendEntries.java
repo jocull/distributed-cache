@@ -17,7 +17,6 @@ public class AppendEntries implements Serializable {
     // Log entries to store (or empty for heartbeat)
     private final List<RaftLog> entries;
 
-    // TODO: Needs more work, just a rough heartbeat right now to confirm leadership
     public AppendEntries(int term, TermIndex previousLogTermIndex, TermIndex leaderCommitTermIndex, List<RaftLog> entries) {
         this.term = term;
         this.previousLogTermIndex = previousLogTermIndex;

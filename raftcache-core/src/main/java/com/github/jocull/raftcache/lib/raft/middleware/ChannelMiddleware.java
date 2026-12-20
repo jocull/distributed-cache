@@ -11,7 +11,6 @@ public interface ChannelMiddleware {
      */
     ChannelSide openChannel(NodeAddress source, NodeAddress targetAddress);
 
-    // TODO: Do we really need this interface? It doesn't appear useful yet.
     interface ChannelPair {
         ChannelSide getLeft();
         ChannelSide getRight();
