@@ -253,9 +253,7 @@ public class PartitionMap {
         return state;
     }
 
-    // ==================================================================
     // APPLIED STATE: position + applied-write tokens (BUG-3 home, BUG-2 record)
-    // ==================================================================
 
     /**
      * The index of the last entry applied to the state machine (0 while nothing has

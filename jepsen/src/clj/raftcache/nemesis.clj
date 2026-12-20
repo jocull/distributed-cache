@@ -17,7 +17,7 @@
 
 (def ^:private workdir "/home/jocull/projects/distributed-cache")
 
-;; ── Container helpers ─────────────────────────────────────────────────────────
+;; Container helpers
 
 (defn- container [node]
   (str "distributed-cache-" (name node) "-1"))
@@ -60,7 +60,7 @@
       (throw (RuntimeException. (str "No IP for " (container node) " err=" err)))
       ip)))
 
-;; ── iptables helpers (via nsenter) ───────────────────────────────────────────
+;; iptables helpers (via nsenter)
 
 (defn- iptables! [node args]
   (let [pid (container-pid node)
@@ -76,7 +76,7 @@
 (defn- iptables-drop [src-node dst-ip]
   (iptables! src-node ["-A" "OUTPUT" "-d" dst-ip "-j" "DROP"]))
 
-;; ── Public effect functions ──────────────────────────────────────────────────
+;; Public effect functions
 
 (defn kill [node]
   "docker kill `node` — a no-op if it is already stopped."
@@ -102,7 +102,7 @@
   (doseq [n all-nodes]
     (try (iptables-flush n) (catch Exception _))))
 
-;; ── Nemesis record ────────────────────────────────────────────────────────────
+;; Nemesis record
 
 (deftype Nemesis [nodes]
   nem/Nemesis

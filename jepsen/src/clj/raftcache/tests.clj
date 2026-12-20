@@ -80,7 +80,7 @@
           [raftcache.nemesis       :as nemy]
           [raftcache.perf          :as perf]))
 
-;; ── Shared constants ──────────────────────────────────────────────────────────
+;; Shared constants
 
 (def nodes [:node1 :node2 :node3 :node4 :node5])
 
@@ -137,7 +137,7 @@
     {:linearizability (consistency-checker)
      :perf            (perf/info-perf)}))
 
-;; ── Per-key generators (emit RAW values, not tuples) ────────────────────────
+;; Per-key generators (emit RAW values, not tuples)
 
 (defn- fgen [_]
   "Returns a finite generator producing 10 random read/write ops for the key."
@@ -146,7 +146,7 @@
                     (gen/mix [(fn [] {:type :invoke :f :write :value (rand/long 1000)})
                               (fn [] {:type :invoke :f :read})])))))
 
-;; ── Nemesis branches (plain Clojure lists of op maps + gen/sleep) ───────────
+;; Nemesis branches (plain Clojure lists of op maps + gen/sleep)
 
 ;; One kill → sleep → start → sleep cycle on a node. Each suite composes the
 ;; number of cycles it wants, so `register-multi` (occasional) and
@@ -243,7 +243,7 @@
      (assoc {:f :start :value (nth nodes m)} :type :invoke)
      (gen/sleep 2)]))
 
-;; ── Suite definitions ─────────────────────────────────────────────────────────
+;; Suite definitions
 
 (defn base-test [name concurrency generator nemesis-gen]
   {:name        name
@@ -492,7 +492,7 @@
                (gen/nemesis (nemesis-marathon)))
              nemy/base))
 
-;; ── Endurance (time-driven, 2+ hours) ─────────────────────────────────────────
+;; Endurance (time-driven, 2+ hours)
 ;;
 ;; Marathon is op-count driven: the client has a fixed number of ops and the
 ;; nemesis a fixed number of phases, so the run is a few minutes long. To soak
@@ -752,7 +752,7 @@
    and the checker before committing to the full 75 min run. Run standalone."
   (endurance-test "storm-smoke" 400 3 60 240 (vec (range 1 201)) nemesis-storm))
 
-;; ── 2-kill (non-majority) boundary for defect #7 ─────────────────────────────
+;; 2-kill (non-majority) boundary for defect #7
 ;;
 ;; Defect #7 (stale-read-after-committed-write) fires only when THREE nodes are
 ;; simultaneously in the low-state (just-restarted, not-yet-caught-up) window

@@ -182,9 +182,7 @@ class RaftNodeBehaviorReadIndexTest {
         }
     }
 
-    // ======================================================================
     // A1 — the flag's default, and the flag-OFF zero-behavior-change claim
-    // ======================================================================
 
     @Test
     void flagPlumbing_defaultsOn_andRoundTrips() {
@@ -235,9 +233,7 @@ class RaftNodeBehaviorReadIndexTest {
         }
     }
 
-    // ======================================================================
     // A1 — flag ON: the confirmation round + the local-state serve
-    // ======================================================================
 
     @Test
     void flagOn_freshWitnessQuorum_servesFoundFromLocalState_andConsumesNoLogIndex() {
@@ -349,9 +345,7 @@ class RaftNodeBehaviorReadIndexTest {
         }
     }
 
-    // ======================================================================
     // A2 — serve-from-local, end-to-end: read-your-own-write + the §5.4 ordering
-    // ======================================================================
 
     @Test
     void flagOn_readYourOwnWrite_ackedPutIsVisibleToASubsequentGet() {
@@ -448,9 +442,7 @@ class RaftNodeBehaviorReadIndexTest {
         }
     }
 
-    // ======================================================================
     // A1 — flag ON: the round's failure shape (spec §5.3), one pin per exclusion term
-    // ======================================================================
 
     @Test
     void flagOn_ghost_ackBeforeRoundStart_cannotConfirm_failsNotLeader() {
@@ -630,9 +622,7 @@ class RaftNodeBehaviorReadIndexTest {
         }
     }
 
-    // ======================================================================
     // A1 — flag ON: step-down mid-round settles the read (never strands it)
-    // ======================================================================
 
     @Test
     void flagOn_stepDownMidRound_settlesNotLeader_fromTheClose_notTheDeadline() {
@@ -684,9 +674,7 @@ class RaftNodeBehaviorReadIndexTest {
         }
     }
 
-    // ======================================================================
     // A1 — the round's future contract (the documented seam)
-    // ======================================================================
 
     @Test
     void confirmReadQuorum_completesTrueOnQuorum_andFalseAtDeadline_neverExceptionally() {
@@ -720,9 +708,7 @@ class RaftNodeBehaviorReadIndexTest {
         }
     }
 
-    // ======================================================================
     // The witness stub
-    // ======================================================================
 
     /**
      * A witness / voter / client connection whose transport liveness and witness state are

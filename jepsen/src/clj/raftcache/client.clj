@@ -20,7 +20,7 @@
   (:require [raftcache.codec :as codec]
             [jepsen.client  :as jc]))
 
-;; ── Internal helpers ──────────────────────────────────────────────────────────
+;; Internal helpers
 
 (defn- bootstrap-nodes
   "Build the java.util.List<NodeAddress> bootstrap list for 127.0.0.1:9101–9105."
@@ -98,7 +98,7 @@
     (when (not (nil? @fatal))
       (throw (RuntimeException. "RaftCache: setup! flush exhausted retries" @fatal)))))
 
-;; ── Client record ─────────────────────────────────────────────────────────────
+;; Client record
 
 (deftype Client [remote-atom]
   jc/Client
