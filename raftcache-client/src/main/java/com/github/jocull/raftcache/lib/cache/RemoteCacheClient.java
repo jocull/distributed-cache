@@ -277,10 +277,15 @@ public final class RemoteCacheClient implements AutoCloseable {
     }
 
     /**
-     * Reads {@code key} (JEPSEN.md §6, reads-via-Raft, 2026-12-09): the value at a
-     * COMMITTED position in the replicated log — only the leader can commit the read
-     * entry, so a read that lands on a non-leader is a typed NOT_LEADER reply, and this
-     * call abandons the leadership claim and re-targets: straight to the leader the reply
+     * Reads {@code key} (leader-committed and linearizable — by default read-index,
+     * {@code design/READ-INDEX-SPEC.md}, landed 2026-12-19; the opt-out log-entry path
+     * is reads-via-Raft, {@code design/JEPSEN.md} §6, 2026-12-09): the leader resolves
+     * the read against its COMMITTED state — by default via a fresh quorum-confirmation
+     * round (no per-read log entry), or, when a node has opted out
+     * ({@code -Dnode.readIndex=false}), as a read entry committed at a log position.
+     * Only the leader can resolve a read, so a read that lands on a non-leader — or on a
+     * leader that cannot confirm/commit it — is a typed NOT_LEADER reply, and this call
+     * abandons the leadership claim and re-targets: straight to the leader the reply
      * NAMES when it does (the Redirect fast path — the only way a client bootstrapped on
      * a single follower ever reaches a leader), else to the next candidate like a failed
      * hop. A reply whose status is NOT_LEADER is NEVER trusted for its payload —
@@ -377,9 +382,11 @@ public final class RemoteCacheClient implements AutoCloseable {
             if (failure == null) {
                 final CacheReadResponse reply = (CacheReadResponse) response;
                 if (reply.isNotLeader()) {
-                    // READS-VIA-RAFT (JEPSEN.md §6): this node could not commit the read —
-                    // its found/value carry NO meaning (a read's position is a leader-only
-                    // property: a committed index in the total order). Abandon the
+                    // This node could not resolve the read — not the leader, a leader that
+                    // could not confirm its quorum (read-index, the default) or commit the
+                    // read entry (reads-via-Raft, JEPSEN.md §6, the opt-out). Its found/value
+                    // carry NO meaning (a read's resolution is a leader-only property: a
+                    // confirmed quorum / a committed index in the total order). Abandon the
                     // leadership claim; never trust the payload.
                     abandonLeaderIf(target);
                     final NodeAddress hint = reply.getLeaderHint();

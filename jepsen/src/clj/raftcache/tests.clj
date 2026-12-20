@@ -193,8 +193,10 @@
   "Rapid flapping: six quick kill/start cycles on random nodes with only
    1-2 s of breathing room, so the cluster is almost permanently in the middle
    of a leadership change. This drives the client's retry/redirect path and
-   the read-entry commit path harder than the 3-6 s spacing of the other
-   suites: ops must survive faster election churn than Raft's own timeouts."
+   the leader's read path (the read-index quorum-confirmation round, the
+   default; the read-entry commit path when a node opts out) harder than the
+   3-6 s spacing of the other suites: ops must survive faster election churn
+   than Raft's own timeouts."
   (vec (apply concat
         (repeatedly 6 (fn []
                         (let [n (nth nodes (rand/long 5))]

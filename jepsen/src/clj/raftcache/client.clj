@@ -132,8 +132,10 @@
     ;; This is a CORRECTNESS fix in the client harness, not a test weakening:
     ;; without it a write that the leader accepted but whose ack was lost is
     ;; applied TWICE as two distinct log entries, which no distributed cache may
-    ;; do for one logical write. Reads carry no token: a read entry mutates no
-    ;; state, and its served value is pinned at its apply index.
+    ;; do for one logical write. Reads carry no token: a read mutates no state —
+    ;; the default read-index path resolves it by a quorum-confirmation round +
+    ;; the leader's committed state (no log entry at all), and the opt-out
+    ;; reads-via-Raft path's read entry mutates nothing either.
     (let [op       (if (= :write (:f op))
                      (assoc op :idempotency-token (str (java.util.UUID/randomUUID)))
                      op)

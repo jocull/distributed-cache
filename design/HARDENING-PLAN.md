@@ -9,9 +9,18 @@ mutation-proofed; every phase committed with its gate green. Supersedes nothing;
 builds on the signed-off `STRESS-CHAOS.md` (S0–S6, H1 all in the suite). Read
 `STRESS-CHAOS.md` §4–§6 first.
 
+> **Note (2026-12-19):** the read model this plan describes as local-serving
+> (gaps 1/3, P1–P3 notes) is **no longer the current design** — the plan's text
+> is a record of the state as of 2026-12-03. Reads are now leader-committed and
+> linearizable (reads-via-Raft, `JEPSEN.md` §6, landed 2026-12-09), with
+> read-index the default read path (`READ-INDEX-SPEC.md`, landed 2026-12-19) —
+> the stale-read hole gap 1 was written against is closed, and the P1–P6 bars
+> landed here remain in the suite and green under that model.
+
 **Why.** Today's bars verify *no impossible value* (every read value was ACKed this run),
 *read-your-own-write* (per-op readback), *end-of-run convergence*, *one leader per term*,
-and *crash durability*. Known gaps, in priority order:
+and *crash durability*. Known gaps, in priority order (as of 2026-12-03 — see the note
+above):
 
 1. **Stale reads are legal by design and unverified.** Reads are local-serving
    (`RemoteCacheClient.get()`): any node may answer, including a follower behind the

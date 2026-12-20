@@ -317,8 +317,8 @@ redirection; a Redis master's `READONLY` refusal on replica writes is a close re
   off/retries; it recovers when a leader exists.
 - **Anti-loop.** A scripted loop (each node says not leader, naming a different node) terminates
   in a clean client error under the bounded-retry policy, not an infinite loop.
-- **Reads untouched.** Reads stay local-serving (eventually consistent on a follower); Redirect
-  is **write-only** scope.
+- **Reads untouched.** Reads are out of scope here (they are leader-committed and
+  linearizable — §6, `design/READ-INDEX-SPEC.md`); Redirect is **write-only** scope.
 - **Gate:** `mvn -o -B test` green (461/0/0/1 baseline) before committing.
 
 ### 4.6 Risks (Redirect)

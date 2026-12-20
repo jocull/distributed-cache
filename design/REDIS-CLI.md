@@ -44,15 +44,20 @@ with a scripting contract; this doc adds the **familiar-shape** layer on top:
 Commands are **case-insensitive** (`set` ≡ `SET`, as in redis). Arguments after the
 command are matched positionally and case-sensitively.
 
-**`GET` freshness (inherited from the client, B §4.3)**: reads are local-serving —
-when the client has a confirmed leader (the same session, after any write or
-discovery), the read goes to the leader, and because the leader applies a write
-before it ACKs it, read-your-own-write holds there. A *fresh* client with no known
-leader (e.g. a standalone one-shot `GET` following a separate one-shot `SET`) reads
-the first `--servers` entry — which may be a lagging replica, and a just-committed
-key can transiently read `(nil)`. To pin read-your-own-write across separate
-invocations, list the leader's address first in `--servers` — or use the REPL,
-where one session shares one client and its leader knowledge.
+**`GET` freshness (inherited from the client)**: reads are **leader-committed and
+linearizable** (by default read-index, `design/READ-INDEX-SPEC.md`; the opt-out
+log-entry path is `design/JEPSEN.md` §6) — the leader resolves a read against its
+committed state, and because the leader applies a write before it ACKs it,
+read-your-own-write holds on the same session. A *fresh* client with no known
+leader (e.g. a standalone one-shot `GET` following a separate one-shot `SET`)
+dials the first `--servers` entry and, if that node cannot resolve the read,
+follows its typed `NOT_LEADER` reply — the named leader hint when it carries one,
+else the next `--servers` candidate (each node at most once, B §3.5 anti-loop) —
+so a just-committed key reads its committed value; it does **not** transiently
+read `(nil)` from a lagging replica, and on the minority side of a partition the
+read **fails** rather than serving stale. Listing the leader's address first in
+`--servers` (or using the REPL, where one session shares one client and its
+leader knowledge) simply skips one rotation hop.
 
 **Fan-out for the `CLUSTER` verbs**: the node set is the union of `--servers` and the
 `cluster` views the answers report (the same widening discovery does internally). Each

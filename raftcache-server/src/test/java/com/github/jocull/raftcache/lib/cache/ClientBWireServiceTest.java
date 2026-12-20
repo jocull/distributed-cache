@@ -68,10 +68,13 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
  *
  * <p>Covered here (of B doc §5): write durability — an OK reply arrives only AFTER commit and
  * leader-local apply, so read-your-own-write holds the moment the future completes; cross-node
- * LWW convergence of wire writes; local-serving reads on any node (B §4.3); and the
- * no-leader-typed reply — a write to a follower is a clean NOT_LEADER, not a dropped or hung
- * request. Discovery, failover re-discovery and the client-owned timeout policy (B §4.6) land
- * with B3 and B4 — deliberately not exercised here.
+ * LWW convergence of wire writes; leader-routed reads — the leader resolves them against
+ * its committed state (c3/c4), and a follower's read is a clean NOT_LEADER with a leader
+ * hint, never a local serve (the stale-read hole B §4.3's local-serving was written against,
+ * since closed — reads-via-Raft 2026-12-09, read-index default 2026-12-19, JEPSEN.md §6);
+ * and the no-leader-typed reply — a write to a follower is a clean NOT_LEADER, not a dropped
+ * or hung request. Discovery, failover re-discovery and the client-owned timeout policy
+ * (B §4.6) land with B3 and B4 — deliberately not exercised here.
  *
  * <p>Correlation is a local {@code requestId → future} map, shaped like the
  * {@code NodeRequests} book-keeping between nodes, minus its 5-second default cancel: B2 keeps

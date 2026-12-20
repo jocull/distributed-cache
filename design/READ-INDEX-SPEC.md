@@ -1,11 +1,21 @@
 # Read-Index (spec)
 
-**Status:** SPEC — not yet implemented. Date: Sat 2026-12-19. Branch `finish`,
-clean tree, in sync with `origin/finish`. This is the deferred read-path
-optimization tracked across the REMOTE-CLIENT track (parent §4.1, B §B5, C §6,
-D §6): **reads are already linearizable** (reads-via-Raft, `JEPSEN.md` §6,
-landed 2026-12-09); this spec removes the per-read committed-log-entry cost
-while keeping the no-stale-read guarantee.
+**Status:** **LANDED 2026-12-19 — the default read path** (the A4 gate, §6,
+passed and the default flipped per §5.5). Branch `finish`: A1 `fc4f542`,
+A2+A3 `cd5d1ba`, the A4 gate `07783c8` (`docker-compose.jepsen.yml` flag ON;
+full battery GREEN, `negctl` PASS, `two-kill-storm` residual only in the
+documented defect-#7 shape — 4 keys, converging, no lost writes, strictly
+narrower than the pre-read-index 25–34 band; zero read entries in the log,
+node-log evidence in that commit), the closeout `7f257fb` (default ON,
+opt-out flag, docs to the final state; 675 tests green). Reads are
+leader-committed and linearizable **by default** via read-index (fresh
+quorum-confirmation round + local committed state, no per-read log entry, no
+clock assumption); `-Dnode.readIndex=false` is the opt-out to the
+reads-via-Raft log-entry path (`JEPSEN.md` §6, still strictly linearizable).
+This is the read-path item tracked across the REMOTE-CLIENT track (parent
+§4.1, B §B5, C §6, D §6): reads were **already linearizable** (reads-via-Raft,
+`JEPSEN.md` §6, landed 2026-12-09); this spec removes the per-read
+committed-log-entry cost while keeping the no-stale-read guarantee.
 
 **Context documents (read in order):**
 - `design/JEPSEN.md` §6 (reads-via-Raft: the current model, authoritative)

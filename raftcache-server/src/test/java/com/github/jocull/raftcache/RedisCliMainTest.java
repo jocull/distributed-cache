@@ -73,12 +73,11 @@ class RedisCliMainTest {
     private static final int BASE_PORT = 42961;
     /**
      * The bootstrap list, LEADER FIRST (assigned once {@link #startCluster} has waited for
-     * one). A fresh client's read path targets {@code --servers[0]} (B §4.3 local-serving:
-     * "the leader when one is known, otherwise a bootstrap node" — a new client knows
-     * nothing), so the leader first pins one-shot {@code GET} onto the only path the
-     * system guarantees read-your-own-write on: the leader applies a write before it
-     * ACKs it. A follower-first list would read a replica that may not have applied the
-     * just-committed entry yet.
+     * one). A fresh client's read path targets {@code --servers[0]} first — reads are
+     * leader-committed (read-index by default, {@code design/READ-INDEX-SPEC.md}; a
+     * non-leader answers NOT_LEADER and the client rotates), so the leader first makes
+     * one-shot {@code GET} a direct hit; a follower-first list would simply take one
+     * NOT_LEADER rotation hop before resolving the same committed value.
      */
     private static String servers;
 
