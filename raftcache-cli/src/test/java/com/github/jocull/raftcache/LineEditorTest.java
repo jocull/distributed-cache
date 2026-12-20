@@ -25,9 +25,7 @@ final class LineEditorTest {
         return new StringWriter();
     }
 
-    // ------------------------------------------------------------------
     // typing and submit
-    // ------------------------------------------------------------------
 
     @Test
     void typesAndSubmits() {
@@ -65,9 +63,7 @@ final class LineEditorTest {
         assertEquals("", e.line());
     }
 
-    // ------------------------------------------------------------------
     // editing
-    // ------------------------------------------------------------------
 
     @Test
     void backspaceAndDelete() {
@@ -161,9 +157,7 @@ final class LineEditorTest {
         assertEquals("\r\033[K" + PROMPT + "ab", out.toString().substring(before));
     }
 
-    // ------------------------------------------------------------------
     // kill / yank
-    // ------------------------------------------------------------------
 
     @Test
     void ctrlWKillWordAndCtrlYYank() {
@@ -208,9 +202,7 @@ final class LineEditorTest {
         assertEquals(5, e.cursor());
     }
 
-    // ------------------------------------------------------------------
     // session keys
-    // ------------------------------------------------------------------
 
     @Test
     void ctrlCClearsTheLineAndDoesNotExit() {
@@ -241,9 +233,7 @@ final class LineEditorTest {
         assertEquals("ab", e.line());
     }
 
-    // ------------------------------------------------------------------
     // history (in-session)
-    // ------------------------------------------------------------------
 
     @Test
     void historyUpDownAndWrapAround() {
@@ -311,9 +301,7 @@ final class LineEditorTest {
         assertEquals("SET a 1", e.line());
     }
 
-    // ------------------------------------------------------------------
     // UTF-8
-    // ------------------------------------------------------------------
 
     @Test
     void utf8MultibyteInserts() {
@@ -356,9 +344,7 @@ final class LineEditorTest {
         assertEquals("\uFFFD", e.line());
     }
 
-    // ------------------------------------------------------------------
     // rendering
-    // ------------------------------------------------------------------
 
     /**
      * The reported live-terminal defect: moving the cursor left used to erase everything

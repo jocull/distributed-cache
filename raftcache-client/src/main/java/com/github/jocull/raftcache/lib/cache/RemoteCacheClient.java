@@ -191,9 +191,7 @@ public final class RemoteCacheClient implements AutoCloseable {
         knownNodes.addAll(bootstrap);
     }
 
-    // ---------------------------------------------------------------------------
     // Verb API — mirrors the DistributedCache facade (client B §3.5)
-    // ---------------------------------------------------------------------------
 
     /**
      * Puts {@code data} under {@code key}, routed to the current leader (discovered if none is
@@ -657,9 +655,7 @@ public final class RemoteCacheClient implements AutoCloseable {
         return cand.getIndex() > cur.getIndex();
     }
 
-    // ---------------------------------------------------------------------------
     // Discovery & write machinery
-    // ---------------------------------------------------------------------------
 
     /**
      * A confirmed leader, or a fresh discovery (B §4.2): probe the bootstrap list, UNION the
@@ -1058,9 +1054,7 @@ public final class RemoteCacheClient implements AutoCloseable {
         return new IllegalStateException("Request failed: " + cause, cause);
     }
 
-    // ---------------------------------------------------------------------------
     // Lifecycle
-    // ---------------------------------------------------------------------------
 
     /**
      * Fails every in-flight request with {@link IllegalStateException}, closes every dialed

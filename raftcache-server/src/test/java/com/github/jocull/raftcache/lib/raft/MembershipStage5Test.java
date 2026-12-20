@@ -245,7 +245,6 @@ public class MembershipStage5Test {
         }
     }
 
-    // region helpers
 
     /** The leader plus the two non-leaders, with one of the non-leaders fixed as the leaver
      *  (deterministically: the first in insertion order) and the other as the surviving peer.
@@ -352,5 +351,4 @@ public class MembershipStage5Test {
         fail(message);
     }
 
-    // endregion
 }

@@ -171,9 +171,7 @@ class FakeNodeServer implements AutoCloseable {
         }
     }
 
-    // ---------------------------------------------------------------------------
     // Acceptor + responders
-    // ---------------------------------------------------------------------------
 
     private void bindAndAccept() {
         final ServerSocket bound;
@@ -259,10 +257,8 @@ class FakeNodeServer implements AutoCloseable {
         }
     }
 
-    // ---------------------------------------------------------------------------
     // Frame IO — identical shape to the production transport (NETWORKING.md 2.1):
     // 4-byte BE length + one WireMessage envelope, codec from lib.raft.messages.WireCodec
-    // ---------------------------------------------------------------------------
 
     private static Object readFrame(DataInputStream in) throws IOException {
         final int length = in.readInt();

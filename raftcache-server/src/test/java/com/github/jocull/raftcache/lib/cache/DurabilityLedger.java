@@ -65,9 +65,7 @@ public final class DurabilityLedger implements WorkloadDriver.Listener {
     private final AtomicLong rawViolations = new AtomicLong();
     private final AtomicLong committedValueLoss = new AtomicLong();
 
-    // ---------------------------------------------------------------------------
     // WorkloadDriver.Listener
-    // ---------------------------------------------------------------------------
 
     @Override
     public void onResolved(WorkloadDriver.ResolvedOp op) {
@@ -115,9 +113,7 @@ public final class DurabilityLedger implements WorkloadDriver.Listener {
         }
     }
 
-    // ---------------------------------------------------------------------------
     // Audit surface
-    // ---------------------------------------------------------------------------
 
     /** Resolved (ACKed) writes the journal holds — the fold's input. */
     public long resolvedWrites() {

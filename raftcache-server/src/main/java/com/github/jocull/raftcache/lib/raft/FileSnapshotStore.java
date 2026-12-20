@@ -177,8 +177,6 @@ public class FileSnapshotStore implements SnapshotStore {
         }
     }
 
-    // ------------------------------------------------------------------
-
     /**
      * The stable snapshot file name for a boundary: {@code raft-snapshot-<term>-<index>.snap}.
      * Term and index are both non-negative integers (enforced by {@link TermIndex}), so the

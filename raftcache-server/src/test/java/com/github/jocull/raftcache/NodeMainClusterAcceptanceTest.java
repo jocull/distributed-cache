@@ -70,9 +70,7 @@ class NodeMainClusterAcceptanceTest {
     private final NodeMain[] cluster = new NodeMain[PORTS.length];
     private RemoteCacheClient client;
 
-    // ---------------------------------------------------------------------------
     // (1) + (2) — three nodes up, a leader, and the full verb journey over the wire
-    // ---------------------------------------------------------------------------
 
     @Order(1)
     @Test
@@ -113,9 +111,7 @@ class NodeMainClusterAcceptanceTest {
         assertFalse(client.get("stage2-del").join().isPresent(), "stage2-2: the deleted key must be a miss");
     }
 
-    // ---------------------------------------------------------------------------
     // (3) — fail through the leader: shutdown() is the same path an OS kill takes
-    // ---------------------------------------------------------------------------
 
     @Order(2)
     @Test
@@ -147,9 +143,7 @@ class NodeMainClusterAcceptanceTest {
         assertArrayEquals(value, got.getData().get("value"), "stage2-3: read-back under the fresh leader");
     }
 
-    // ---------------------------------------------------------------------------
     // (4) — rebind all three ports (SO_REUSEADDR) + one put/get smoke; shutdown all
-    // ---------------------------------------------------------------------------
 
     @Order(3)
     @Test
@@ -205,9 +199,7 @@ class NodeMainClusterAcceptanceTest {
         }
     }
 
-    // ---------------------------------------------------------------------------
     // Helpers
-    // ---------------------------------------------------------------------------
 
     private static NodeConfig configFor(int i) {
         final List<NodeAddress> peers = new ArrayList<>();

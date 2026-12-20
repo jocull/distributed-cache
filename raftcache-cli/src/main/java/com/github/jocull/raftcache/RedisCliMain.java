@@ -125,9 +125,7 @@ public final class RedisCliMain {
     private RedisCliMain() {
     }
 
-    // -----------------------------------------------------------------------
     // Operator interrupt (Ctrl+C / SIGINT) — clean exit, no strays, no cluster damage
-    // -----------------------------------------------------------------------
 
     /**
      * Set by the SIGINT hook (both modes) and by the terminal Ctrl+C watcher (REPL, raw
@@ -171,9 +169,7 @@ public final class RedisCliMain {
         commandThread.interrupt();
     }
 
-    // -----------------------------------------------------------------------
     // Entry points
-    // -----------------------------------------------------------------------
 
     /**
      * Entry point: with a command token, run it one-shot and exit with its code; without,
@@ -234,9 +230,7 @@ public final class RedisCliMain {
         return runRepl(new Session(bootstrap, budget), in, out);
     }
 
-    // -----------------------------------------------------------------------
     // Invocation parsing (design §3)
-    // -----------------------------------------------------------------------
 
     /** The parsed globals plus the remaining command tokens (empty → interactive REPL). */
     private record Invocation(List<NodeAddress> bootstrap, Duration budget, List<String> command) {
@@ -301,9 +295,7 @@ public final class RedisCliMain {
         return new Invocation(bootstrap, budget, command);
     }
 
-    // -----------------------------------------------------------------------
     // Session — one client per one-shot invocation or REPL, built lazily, closed once
-    // -----------------------------------------------------------------------
 
     private static final class Session {
         private final List<NodeAddress> bootstrap;
@@ -351,9 +343,7 @@ public final class RedisCliMain {
         }
     }
 
-    // -----------------------------------------------------------------------
     // The executor — one result model for both modes
-    // -----------------------------------------------------------------------
 
     private enum Kind {
         OK, NIL, CONFIG, ERROR
@@ -696,9 +686,7 @@ public final class RedisCliMain {
         }
     }
 
-    // -----------------------------------------------------------------------
     // Diagnostics — the state probe and its renderings (design §2/§5)
-    // -----------------------------------------------------------------------
 
     /**
      * {@code PING}/{@code INFO} target (design §2): probe every bootstrap node in
@@ -973,9 +961,7 @@ public final class RedisCliMain {
         return lines;
     }
 
-    // -----------------------------------------------------------------------
     // bench — the shared WorkloadDriver (harness parity, as in D4)
-    // -----------------------------------------------------------------------
 
     private static Outcome runBench(Session session, List<String> args) {
         final DriverOptions options;
@@ -1003,9 +989,7 @@ public final class RedisCliMain {
         }
     }
 
-    // -----------------------------------------------------------------------
     // Helpers
-    // -----------------------------------------------------------------------
 
     /**
      * Joins the command's future under the session's per-request budget: on expiry the
@@ -1094,9 +1078,7 @@ public final class RedisCliMain {
         return sb.toString();
     }
 
-    // -----------------------------------------------------------------------
     // Reporting (stderr only in one-shot — stdout stays the command's data channel)
-    // -----------------------------------------------------------------------
 
     private static int configError(String detail) {
         System.err.println("RedisCliMain: " + detail);

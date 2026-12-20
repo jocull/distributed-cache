@@ -135,9 +135,7 @@ class OutProcessCrossClientRYWTest {
         }
     }
 
-    // ---------------------------------------------------------------------------
     // One RYW round
-    // ---------------------------------------------------------------------------
 
     /**
      * One round: A PUTs {@code (KEY, seq)} (bar 1 — ACK within the budget) then B polls its
@@ -179,9 +177,7 @@ class OutProcessCrossClientRYWTest {
         return bad;
     }
 
-    // ---------------------------------------------------------------------------
     // Polling + value machinery
-    // ---------------------------------------------------------------------------
 
     /** Polls a quorum write until it ACKs (or the deadline) — leader discovery may still be settling. */
     private static ProcessCluster.ClientInvocation awaitPut(ProcessCluster cluster, String tag,

@@ -56,7 +56,6 @@ public class PassThruMiddleware implements ChannelMiddleware, AutoCloseable {
         return addressRaftNodeMap.remove(raftNode.getNodeAddress()) != null;
     }
 
-    // ---------------------------------------------------------------------------
     // Per-node fault injection (enables flaky-node / slow-node scenarios in tests).
     //
     // A node's fault is applied to every hop its side participates in: send() applies
@@ -65,7 +64,6 @@ public class PassThruMiddleware implements ChannelMiddleware, AutoCloseable {
     // "flaky" node (packetLossRate > 0) can drop both what it sends and what it receives.
     // The baseline 1..9 ms per-hop delay and per-hop reorder are always kept, so a fault
     // only ADDS latency/loss on top of the existing network.
-    // ---------------------------------------------------------------------------
 
     /**
      * Make every hop touching {@code nodeAddress} slower by at least {@code extraLatencyMillis}

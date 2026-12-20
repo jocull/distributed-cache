@@ -349,9 +349,7 @@ public final class WireCodec {
         return fromProto(com.github.jocull.raftcache.lib.raft.messages.proto.KeyDataOutput.parseFrom(bytes));
     }
 
-    // ---------------------------------------------------------------------
     // to proto
-    // ---------------------------------------------------------------------
 
     private static com.github.jocull.raftcache.lib.raft.messages.proto.NodeAddress toProto(NodeAddress address) {
         return com.github.jocull.raftcache.lib.raft.messages.proto.NodeAddress.newBuilder()
@@ -658,9 +656,7 @@ public final class WireCodec {
         return builder.build();
     }
 
-    // ---------------------------------------------------------------------
     // from proto
-    // ---------------------------------------------------------------------
 
     private static NodeAddress fromProto(com.github.jocull.raftcache.lib.raft.messages.proto.NodeAddress address) {
         return new NodeAddress(address.getAddress());

@@ -96,10 +96,8 @@ public final class ClientMain {
      * failures are both reported (stderr) and mapped to their exit code.
      */
     public static int run(String... argv) {
-        // -----------------------------------------------------------------
         // Phase 0 — global flags (everything before the first non-flag token).
         // A violation is a config error: usage on stderr, exit 2, no client built.
-        // -----------------------------------------------------------------
         final List<String> args = List.of(argv);
         int i = 0;
         String serversRaw = null;
@@ -148,10 +146,8 @@ public final class ClientMain {
             return configError(e.getMessage());
         }
 
-        // -----------------------------------------------------------------
         // Phase 1 — the one verb (bench drives its own per-thread clients via the
         // shared WorkloadDriver; the other four build exactly one client, run, close).
-        // -----------------------------------------------------------------
         if (verb.equals("bench")) {
             return runBench(bootstrap, verbArgs);
         }
@@ -260,9 +256,7 @@ public final class ClientMain {
         }
     }
 
-    // -----------------------------------------------------------------------
     // bench — the shared WorkloadDriver (one implementation with the harness)
-    // -----------------------------------------------------------------------
 
     private static int runBench(List<NodeAddress> bootstrap, List<String> verbArgs) {
         final DriverOptions options;
@@ -285,9 +279,7 @@ public final class ClientMain {
         }
     }
 
-    // -----------------------------------------------------------------------
     // Reporting helpers (stderr only — stdout stays the verb's data channel)
-    // -----------------------------------------------------------------------
 
     private static int configError(String detail) {
         System.err.println("ClientMain: " + detail);

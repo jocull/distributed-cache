@@ -96,7 +96,6 @@ public class RaftManager implements AutoCloseable {
         return eventBus;
     }
 
-    // region membership link bridge (stages 3 + 5)
 
     // Runs on the publisher's own thread (EventBus.publish is synchronous), i.e. the
     // leader's SPTL at the moment it releases a commit -- or the followers' SPTLs when
@@ -286,5 +285,4 @@ public class RaftManager implements AutoCloseable {
         }
     }
 
-    // endregion
 }

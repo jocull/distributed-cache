@@ -108,9 +108,7 @@ class RemoteCacheClientTest {
         return sb.toString();
     }
 
-    // ---------------------------------------------------------------------------
     // t1 — discovery: a PARTIAL bootstrap list must be enough to find the leader
-    // ---------------------------------------------------------------------------
 
     /**
      * B §4.2: the bootstrap list may omit the leader entirely — the probe replies report their
@@ -138,9 +136,7 @@ class RemoteCacheClientTest {
         }
     }
 
-    // ---------------------------------------------------------------------------
     // t2 — read semantics: hit round-trips, a miss is an empty Optional
-    // ---------------------------------------------------------------------------
 
     /** B §4.3 / §4.5: put then get returns the value (read-your-own-write at completion); an absent key is a miss. */
     @Test
@@ -158,9 +154,7 @@ class RemoteCacheClientTest {
         }
     }
 
-    // ---------------------------------------------------------------------------
     // t3 — delete: a completed delete has removed the key everywhere
-    // ---------------------------------------------------------------------------
 
     @Test
     void t3_putThenDeleteRemovesItClusterWide() {
@@ -182,9 +176,7 @@ class RemoteCacheClientTest {
         }
     }
 
-    // ---------------------------------------------------------------------------
     // t4 — expire: the deadline is deterministic across the cluster (shared MutableClock)
-    // ---------------------------------------------------------------------------
 
     @Test
     void t4_expireMakesTheKeyVanishClusterWide() {
@@ -210,9 +202,7 @@ class RemoteCacheClientTest {
         }
     }
 
-    // ---------------------------------------------------------------------------
     // t5 — construction & argument contract
-    // ---------------------------------------------------------------------------
 
     @Test
     void t5_constructionAndVerbArgumentsAreContracted() {
@@ -255,9 +245,7 @@ class RemoteCacheClientTest {
         }
     }
 
-    // ---------------------------------------------------------------------------
     // t6 — close: idempotent; in-flight fails with "client closed"; post-close verbs refuse
-    // ---------------------------------------------------------------------------
 
     @Test
     void t6_closeFailsInFlightAndPostCloseVerbsThrow() {
@@ -287,9 +275,7 @@ class RemoteCacheClientTest {
         }
     }
 
-    // ---------------------------------------------------------------------------
     // t7 — NOT_LEADER: abandon, re-discover, retry EXACTLY once on the fresh leader
-    // ---------------------------------------------------------------------------
 
     /**
      * B §3.5 bounded retry: while the client still points at the old leader, the cluster has
@@ -324,9 +310,7 @@ class RemoteCacheClientTest {
         }
     }
 
-    // ---------------------------------------------------------------------------
     // t8 — no-leader window: typed NoLeaderException, then clean recovery
-    // ---------------------------------------------------------------------------
 
     @Test
     void t8_allNodesSealedIsTypedNoLeaderAndRecovers() {
@@ -357,9 +341,7 @@ class RemoteCacheClientTest {
         }
     }
 
-    // ---------------------------------------------------------------------------
     // t9 — request timeout: a silent peer is a typed TimeoutException, never a hang
-    // ---------------------------------------------------------------------------
 
     /**
      * The no-leader contract is RECOVERABLE, not instant: after a FULL quorum loss the healed
@@ -427,9 +409,7 @@ class RemoteCacheClientTest {
         return cause;
     }
 
-    // ---------------------------------------------------------------------------
     // t10 — durability: a completed put is committed, applied and readable everywhere
-    // ---------------------------------------------------------------------------
 
     @Test
     void t10_putIsDurableAndConvergesAcrossAllNodes() {
@@ -455,9 +435,7 @@ class RemoteCacheClientTest {
         }
     }
 
-    // ---------------------------------------------------------------------------
     // t11 — read recovery: a silent-leader death must not pin reads to the dead node
-    // ---------------------------------------------------------------------------
 
     /**
      * The read path's leader-failure contract (2026-12-05): the confirmed leader is sealed
@@ -499,9 +477,7 @@ class RemoteCacheClientTest {
         }
     }
 
-    // ---------------------------------------------------------------------------
     // t12 — vantage split: bootstrap names members under a different host than advertised
-    // ---------------------------------------------------------------------------
 
     /**
      * The docker-compose vantage split in-process: every node advertises itself as
@@ -547,9 +523,7 @@ class RemoteCacheClientTest {
         }
     }
 
-    // ---------------------------------------------------------------------------
     // t13 — death/restart recovery: a restarted node must not be reported unreachable forever
-    // ---------------------------------------------------------------------------
 
     /**
      * Regression (2026-12-08, the docker-compose repro): the operator holds a LONG-LIVED CLI
@@ -630,9 +604,7 @@ class RemoteCacheClientTest {
         }
     }
 
-    // ---------------------------------------------------------------------------
     // Helpers
-    // ---------------------------------------------------------------------------
 
     private static int portOf(RaftNode node) {
         final String address = node.getNodeAddress().getAddress();

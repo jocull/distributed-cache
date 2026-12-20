@@ -275,9 +275,7 @@ class OutProcessS6Test {
         }
     }
 
-    // -----------------------------------------------------------------------
     // Canaries + polling + schedule
-    // -----------------------------------------------------------------------
 
     /** Three printable canaries + one 256-byte binary canary (the {@code @file} path), seeded. */
     private static Map<String, byte[]> seedCanaries(ProcessCluster cluster, String keyPrefix) throws IOException {

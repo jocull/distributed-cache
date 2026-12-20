@@ -233,9 +233,7 @@ final class LineEditor {
         return history.size();
     }
 
-    // -----------------------------------------------------------------------
     // Escape sequences
-    // -----------------------------------------------------------------------
 
     /** Handles one byte of an in-flight escape sequence; true while the sequence is still open. */
     private boolean handleEscape(int b, Appendable out) {
@@ -289,9 +287,7 @@ final class LineEditor {
         }
     }
 
-    // -----------------------------------------------------------------------
     // History (in-session)
-    // -----------------------------------------------------------------------
 
     private void historyUp(Appendable out) {
         if (history.isEmpty()) {
@@ -328,9 +324,7 @@ final class LineEditor {
         redraw(out);
     }
 
-    // -----------------------------------------------------------------------
     // Submit / kill ring
-    // -----------------------------------------------------------------------
 
     private Outcome submit(Appendable out) {
         final String text = line.toString();
@@ -372,9 +366,7 @@ final class LineEditor {
         return i;
     }
 
-    // -----------------------------------------------------------------------
     // UTF-8 and rendering
-    // -----------------------------------------------------------------------
 
     private void acceptCodePoint(int cp, Appendable out) {
         if (cp < 0x20 || cp > 0x10FFFF || (cp >= 0xD800 && cp <= 0xDFFF)) {

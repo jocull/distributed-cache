@@ -120,9 +120,7 @@ public class Main {
         }
     }
 
-    // ---------------------------------------------------------------------------
     // Bootstrap (mirror of the ClusterKit ritual)
-    // ---------------------------------------------------------------------------
 
     private void buildCluster(int nodeCount) {
         // Phase 1 -- per-node scaffolding, in node order. The node's wire address is this
@@ -188,9 +186,7 @@ public class Main {
                 .collect(Collectors.joining(", ")));
     }
 
-    // ---------------------------------------------------------------------------
     // Smoke: put / get / expire / delete over the wire
-    // ---------------------------------------------------------------------------
 
     private void smoke() {
         // Any facade routes writes to the current leader; node 1's is simply the first built.
@@ -242,9 +238,7 @@ public class Main {
                 .collect(Collectors.toMap(Map.Entry::getKey, e -> new String(e.getValue(), StandardCharsets.UTF_8)));
     }
 
-    // ---------------------------------------------------------------------------
     // Teardown (reverse construction order)
-    // ---------------------------------------------------------------------------
 
     private void shutdown() {
         // Per node, highest index first: facade (stop observing the bus) before its node's
@@ -268,9 +262,7 @@ public class Main {
         }
     }
 
-    // ---------------------------------------------------------------------------
     // Small utilities
-    // ---------------------------------------------------------------------------
 
     private static int nodeCountFrom(String... args) {
         if (args.length == 0) {

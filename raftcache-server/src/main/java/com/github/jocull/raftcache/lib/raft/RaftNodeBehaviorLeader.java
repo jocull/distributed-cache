@@ -1221,9 +1221,7 @@ class RaftNodeBehaviorLeader extends RaftNodeBehavior {
         appendEntries(AppendEntriesTrigger.CONTINUATION);
     }
 
-    // ---------------------------------------------------------------------------
     // Client B §3.4 (2026-11-25, B2) — cache write verbs over the wire
-    // ---------------------------------------------------------------------------
 
     /**
      * Client B §3.4 (2026-11-25, B2): the leader's write verbs. The entry rides the SAME

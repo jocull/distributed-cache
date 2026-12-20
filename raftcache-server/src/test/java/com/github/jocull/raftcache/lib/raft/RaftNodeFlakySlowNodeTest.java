@@ -68,10 +68,8 @@ class RaftNodeFlakySlowNodeTest {
     // healthy quorum of 2 never depends on it).
     private static final double FLAKY_LOSS_RATE = 0.7;
 
-    // ------------------------------------------------------------------
     // 1. Slow follower: the healthy quorum stays live while one member is slow, and the
     //    slow node catches up once its link recovers.
-    // ------------------------------------------------------------------
     @Test
     void testSlowFollower_clusterStaysLive_andCatchesUpAfterRecovery() {
         final InMemoryTopologyDiscovery topo = new InMemoryTopologyDiscovery();
@@ -124,9 +122,7 @@ class RaftNodeFlakySlowNodeTest {
         }
     }
 
-    // ------------------------------------------------------------------
     // 2. Flaky follower: intermittent loss must not block the healthy quorum.
-    // ------------------------------------------------------------------
     @Test
     void testFlakyFollower_clusterStaysLive() {
         final InMemoryTopologyDiscovery topo = new InMemoryTopologyDiscovery();
@@ -152,9 +148,7 @@ class RaftNodeFlakySlowNodeTest {
         }
     }
 
-    // ------------------------------------------------------------------
     // 3. Slow leader: the cluster stays live whether or not it gets replaced.
-    // ------------------------------------------------------------------
     @Test
     void testSlowLeader_clusterStaysLive_andKeepsCommitting() {
         final InMemoryTopologyDiscovery topo = new InMemoryTopologyDiscovery();
@@ -191,9 +185,7 @@ class RaftNodeFlakySlowNodeTest {
         }
     }
 
-    // ------------------------------------------------------------------
     // 4. A non-leader's submit must fail fast, not hang (write contract).
-    // ------------------------------------------------------------------
     @Test
     void testNonLeader_submitFailsFast_notHangs() {
         final InMemoryTopologyDiscovery topo = new InMemoryTopologyDiscovery();
@@ -223,9 +215,7 @@ class RaftNodeFlakySlowNodeTest {
         }
     }
 
-    // ------------------------------------------------------------------
     // 5. The knob's contract: input boundaries + deterministic behaviour.
-    // ------------------------------------------------------------------
     @Test
     void testKnobContract_boundariesAndDeterminism() {
         // -- pure API contract (no cluster): the boundaries the rest of the suite relies on. ----
@@ -291,10 +281,8 @@ class RaftNodeFlakySlowNodeTest {
         }
     }
 
-    // ------------------------------------------------------------------
     // Harness (private copies of the minimal helpers the sibling test classes
     // keep inside RaftNodeTest)
-    // ------------------------------------------------------------------
 
     private static ClusterNodes electThreeNodeLeader(InMemoryTopologyDiscovery topo,
                                                      PassThruMiddleware mw,

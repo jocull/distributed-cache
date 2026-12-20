@@ -178,9 +178,7 @@ class CrossClientRYWTest {
         }
     }
 
-    // ---------------------------------------------------------------------------
     // Round workers
-    // ---------------------------------------------------------------------------
 
     /**
      * A's round: PUT {@code (KEY, seq = round)} with retry inside the budget, then the barrier.
@@ -300,9 +298,7 @@ class CrossClientRYWTest {
         }
     }
 
-    // ---------------------------------------------------------------------------
     // Chaos action + value machinery
-    // ---------------------------------------------------------------------------
 
     /**
      * One in-JVM kill, resolved at fire time: hard-stop the CURRENT leader (A's discovery

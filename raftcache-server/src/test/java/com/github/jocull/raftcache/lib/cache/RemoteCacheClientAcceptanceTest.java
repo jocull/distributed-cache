@@ -107,9 +107,7 @@ class RemoteCacheClientAcceptanceTest {
         }
     }
 
-    // ---------------------------------------------------------------------------
     // §5 bullet 1 — the documented verb journey, in order, over real sockets
-    // ---------------------------------------------------------------------------
 
     /**
      * B §5: an external client does put → get → expire → delete and observes the documented
@@ -149,9 +147,7 @@ class RemoteCacheClientAcceptanceTest {
         }
     }
 
-    // ---------------------------------------------------------------------------
     // §5 bullet "Leader failover" — the KILL branch: leader unresponsive, not just demoted
-    // ---------------------------------------------------------------------------
 
     /**
      * B §5: kill (seal) the leader; the client's in-window write fails with the TYPED,
@@ -213,9 +209,7 @@ class RemoteCacheClientAcceptanceTest {
         }
     }
 
-    // ---------------------------------------------------------------------------
     // §5 bullet "Leader failover" + recovery — restore the killed node, converge, keep working
-    // ---------------------------------------------------------------------------
 
     /**
      * B §5: the killed leader is restored — it rejoins as a follower (never a split-brain:

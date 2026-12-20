@@ -86,9 +86,7 @@ class ClientBWireServiceTest {
     private static final int WAIT_SECONDS = 10;
     private static final TimeUnit UNIT = TimeUnit.SECONDS;
 
-    // ---------------------------------------------------------------------------
     // Client-served B2 acceptance
-    // ---------------------------------------------------------------------------
 
     @Test
     void c1ClientPutCommitsAppliesAndConverges() throws Exception {
@@ -362,9 +360,7 @@ class ClientBWireServiceTest {
         }
     }
 
-    // ---------------------------------------------------------------------------
     // Test-side client
-    // ---------------------------------------------------------------------------
 
     /**
      * Opens a raw wire channel to {@code target}: the client-side

@@ -248,7 +248,6 @@ class RaftNodeImpl implements RaftNode {
                 id, rollback.size(), oldTerm, newTerm, previousIndex, newIndex);
     }
 
-    // region Connection handling
 
     private boolean hasNodeConnection(NodeAddress remoteAddress) {
         // A DEAD connection to that address does not count: its channel can never deliver
@@ -630,9 +629,7 @@ class RaftNodeImpl implements RaftNode {
         return dialed;
     }
 
-    // endregion
 
-    // region Node type conversions
 
     <TOut> TOut convertToFollower(int newTerm, Function<RaftNodeBehaviorFollower, TOut> fnActionWithLock) {
         behavior.close();
@@ -704,9 +701,7 @@ class RaftNodeImpl implements RaftNode {
         return (RaftNodeBehaviorLeader) behavior;
     }
 
-    // endregion
 
-    // region RaftNode interface
 
     @Override
     public String getId() {
@@ -939,5 +934,4 @@ class RaftNodeImpl implements RaftNode {
                 }, nodeExecutor);
     }
 
-    // endregion
 }

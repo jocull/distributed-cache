@@ -337,8 +337,6 @@ class SocketChannelMiddlewareTest {
         }
     }
 
-    // -----------------------------------------------------------------------
-
     /**
      * Registers {@code node} and wires its registry in as the middleware's inbound
      * dispatcher — the same wiring Main/NodeMain do in production (MULTI-MODULE-SPLIT §4).

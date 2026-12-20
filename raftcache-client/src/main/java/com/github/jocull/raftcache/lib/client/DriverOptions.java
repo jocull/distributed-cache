@@ -92,9 +92,7 @@ public final class DriverOptions {
                 0L, 4096, 4, 3, 0, Duration.ofSeconds(2));
     }
 
-    // ---------------------------------------------------------------------------
     // Flag parsing (shared by scenario tests and the future `ClientMain bench`)
-    // ---------------------------------------------------------------------------
 
     /**
      * Parses {@code --flag value} (or {@code --flag=value}) pairs on top of
@@ -206,9 +204,7 @@ public final class DriverOptions {
         return Long.parseLong(m.group());
     }
 
-    // ---------------------------------------------------------------------------
     // Accessors
-    // ---------------------------------------------------------------------------
 
     public Duration duration() {
         return duration;

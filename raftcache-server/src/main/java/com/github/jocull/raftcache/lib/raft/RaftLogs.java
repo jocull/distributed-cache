@@ -75,9 +75,7 @@ class RaftLogs {
         return currentTermIndex;
     }
 
-    // ------------------------------------------------------------------
     // Index-axis bounds (the log is strictly increasing on the index axis)
-    // ------------------------------------------------------------------
 
     /**
      * First position whose index is {@code >= target}, or {@code size()} if none. The index
@@ -304,9 +302,7 @@ class RaftLogs {
         return result;
     }
 
-    // ------------------------------------------------------------------
     // Snapshot boundary (SNAPSHOTS.md stage 2)
-    // ------------------------------------------------------------------
 
     /**
      * The start point of the log: the epoch for a fresh log, or the last-included

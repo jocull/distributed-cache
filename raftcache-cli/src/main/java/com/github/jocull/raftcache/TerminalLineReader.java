@@ -206,9 +206,7 @@ final class TerminalLineReader implements LineReader {
         System.out.flush();
     }
 
-    // -----------------------------------------------------------------------
     // stty — the only no-dependency way in and out of raw mode
-    // -----------------------------------------------------------------------
 
     /**
      * Starts an {@code stty} command. stdin is explicitly inherited:

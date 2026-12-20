@@ -264,9 +264,7 @@ public class SocketChannelMiddleware implements ChannelMiddleware, AutoCloseable
         this.inboundDispatcher = dispatcher;
     }
 
-    // ---------------------------------------------------------------------------
     // Fault injection — PassThru parity over sockets (NETWORKING.md 2.2/3, invariant N3)
-    // ---------------------------------------------------------------------------
 
     /**
      * Seal the logical node: its outbound sends drop at the door and its inbound frames are
@@ -292,9 +290,7 @@ public class SocketChannelMiddleware implements ChannelMiddleware, AutoCloseable
         return nodeAddress != null && interruptedNodes.contains(nodeAddress);
     }
 
-    // ---------------------------------------------------------------------------
     // ChannelMiddleware
-    // ---------------------------------------------------------------------------
 
     /**
      * Open a client-side channel to {@code targetAddress} presenting {@code clientAddress} as
@@ -408,9 +404,7 @@ public class SocketChannelMiddleware implements ChannelMiddleware, AutoCloseable
         }
     }
 
-    // ---------------------------------------------------------------------------
     // Acceptor
-    // ---------------------------------------------------------------------------
 
     private void acceptLoop() {
         while (!closed) {
@@ -516,9 +510,7 @@ public class SocketChannelMiddleware implements ChannelMiddleware, AutoCloseable
         return deserialize(payload);
     }
 
-    // ---------------------------------------------------------------------------
     // Connection + side
-    // ---------------------------------------------------------------------------
 
     /**
      * One socket endpoint: the streams, the (single) reader, the (single) writer, and the
@@ -781,11 +773,9 @@ public class SocketChannelMiddleware implements ChannelMiddleware, AutoCloseable
         }
     }
 
-    // ---------------------------------------------------------------------------
     // Frame codec — 4-byte BE length + one WireMessage envelope per frame (NETWORKING.md 2.1).
     // The byte mapping (POJO <-> Protocol Buffers) lives in lib.raft.messages.WireCodec;
     // this layer only frames the envelope bytes (length prefix, caps, order). Task 1, Step B.
-    // ---------------------------------------------------------------------------
 
     private static byte[] serialize(Object payload) throws IOException {
         return WireCodec.serialize(payload);

@@ -377,10 +377,8 @@ public final class WorkloadDriver {
         }
     }
 
-    // ---------------------------------------------------------------------------
     // Run state (main-thread fields; the per-thread WriterResult slots carry the
     // thread-touched counters — no synchronization needed on them, joined before read)
-    // ---------------------------------------------------------------------------
 
     private final List<NodeAddress> bootstrap;
     private final DriverOptions options;
@@ -667,9 +665,7 @@ public final class WorkloadDriver {
         }
     }
 
-    // ---------------------------------------------------------------------------
     // Per-thread writer loop
-    // ---------------------------------------------------------------------------
 
     private void writerLoop(int id, WriterResult slot, long startNs, long endNs,
                             long rampEndNs, long burstStartNs, CyclicBarrier go, RemoteCacheClient client) {
@@ -732,9 +728,7 @@ public final class WorkloadDriver {
         }
     }
 
-    // ---------------------------------------------------------------------------
     // Write ops (PUT/DELETE/EXPIRE) — retry ≤ maxAttempts, fresh seq per attempt
-    // ---------------------------------------------------------------------------
 
     private void writePut(RemoteCacheClient client, WriterResult slot, String key) {
         byte[] value = null;
@@ -829,9 +823,7 @@ public final class WorkloadDriver {
         abandon(slot, Verb.EXPIRE, key, last);
     }
 
-    // ---------------------------------------------------------------------------
     // Read path + the "no impossible value" check (§5)
-    // ---------------------------------------------------------------------------
 
     private void readGet(RemoteCacheClient client, WriterResult slot, String key) {
         try {
@@ -968,9 +960,7 @@ public final class WorkloadDriver {
         }
     }
 
-    // ---------------------------------------------------------------------------
     // Small machinery
-    // ---------------------------------------------------------------------------
 
     /** Driver-global strictly increasing seq (see class javadoc for why not per-thread). */
     private long nextSeq() {

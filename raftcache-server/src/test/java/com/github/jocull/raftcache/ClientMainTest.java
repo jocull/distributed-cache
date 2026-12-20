@@ -61,9 +61,7 @@ class ClientMainTest {
 
     private static NodeMain verbNode;
 
-    // -----------------------------------------------------------------------
     // Cluster lifecycle (in-JVM NodeMains)
-    // -----------------------------------------------------------------------
 
     @BeforeAll
     static void startVerbNode() throws Exception {
@@ -81,9 +79,7 @@ class ClientMainTest {
         }
     }
 
-    // -----------------------------------------------------------------------
     // The stage-3 acceptance row
-    // -----------------------------------------------------------------------
 
     @Test
     void oneShotJourney() throws Exception {
@@ -260,9 +256,7 @@ class ClientMainTest {
         }
     }
 
-    // -----------------------------------------------------------------------
     // Helpers
-    // -----------------------------------------------------------------------
 
     private static void awaitLeader(NodeMain[] nodes, Duration deadline) throws InterruptedException {
         final long limit = System.nanoTime() + deadline.toNanos();

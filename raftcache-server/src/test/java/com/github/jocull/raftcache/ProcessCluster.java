@@ -221,9 +221,7 @@ public final class ProcessCluster implements AutoCloseable {
         return dir;
     }
 
-    // -----------------------------------------------------------------------
     // Classpath — the spawned JVMs must see NodeMain + ClientMain + their runtime closure
-    // -----------------------------------------------------------------------
 
     private static String resolveClasspath(String scenario) {
         final String cp = System.getProperty("java.class.path");
@@ -282,9 +280,7 @@ public final class ProcessCluster implements AutoCloseable {
         return false;
     }
 
-    // -----------------------------------------------------------------------
     // Node lifecycle
-    // -----------------------------------------------------------------------
 
     /**
      * Starts (or re-starts, after a death) the node on {@code port} with the same fixed
@@ -511,9 +507,7 @@ public final class ProcessCluster implements AutoCloseable {
         teardown();
     }
 
-    // -----------------------------------------------------------------------
     // One-shot ClientMain verbs — one JVM per invocation, captured into the transcript
-    // -----------------------------------------------------------------------
 
     /**
      * Runs one one-shot {@code ClientMain} against the full bootstrap list. The hard cap
@@ -839,9 +833,7 @@ public final class ProcessCluster implements AutoCloseable {
                 Double.parseDouble(p50.group(1)), Double.parseDouble(p99.group(1)), line);
     }
 
-    // -----------------------------------------------------------------------
     // Leadership forensics — the at-most-one-leader-per-term bar and the ≤ 5 s election bar
-    // -----------------------------------------------------------------------
 
     // Incremental leadership mining: per-log byte offsets, so each call only reads the
     // bytes APPENDED since the previous scan. The old full Files.readAllLines per poll
@@ -1018,9 +1010,7 @@ public final class ProcessCluster implements AutoCloseable {
         return Math.floorMod(now.toEpochMilli() + offset.getTotalSeconds() * 1000L, 86_400_000L);
     }
 
-    // -----------------------------------------------------------------------
     // Forensics access (the verifier's dump sources)
-    // -----------------------------------------------------------------------
 
     public List<ClientInvocation> transcript() {
         return List.copyOf(transcript);
@@ -1097,9 +1087,7 @@ public final class ProcessCluster implements AutoCloseable {
         return lines;
     }
 
-    // -----------------------------------------------------------------------
     // Small utilities
-    // -----------------------------------------------------------------------
 
     /** The exit code, or {@code -1} when the process was still running (a hard timeout). */
     private static int exitValueOrMinusOne(Process p, boolean done) {

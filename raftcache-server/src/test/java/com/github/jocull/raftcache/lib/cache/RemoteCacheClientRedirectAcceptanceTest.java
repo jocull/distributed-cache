@@ -137,9 +137,7 @@ class RemoteCacheClientRedirectAcceptanceTest {
         }
     }
 
-    // ---------------------------------------------------------------------------
     // Stub — a scripted RaftNode behind its own SocketChannelMiddleware (t2–t4)
-    // ---------------------------------------------------------------------------
 
     /**
      * A scripted {@link RaftNode} on real sockets, standing in for a cluster node whose
@@ -344,9 +342,7 @@ class RemoteCacheClientRedirectAcceptanceTest {
         }
     }
 
-    // ---------------------------------------------------------------------------
     // §4.5 bullet 1 — a write that reaches a demoted node redirects and applies everywhere
-    // ---------------------------------------------------------------------------
 
     /**
      * C §4.5 (1): the client's confirmed leader is killed (two-way seal); the live pair
@@ -393,9 +389,7 @@ class RemoteCacheClientRedirectAcceptanceTest {
         }
     }
 
-    // ---------------------------------------------------------------------------
     // §4.5 bullet 2 — leader churn mid-redirect: commits under the finally-elected leader
-    // ---------------------------------------------------------------------------
 
     /**
      * C §4.5 (2): a scripted churn — A claims leadership but its put view points at B, B's
@@ -450,9 +444,7 @@ class RemoteCacheClientRedirectAcceptanceTest {
         }
     }
 
-    // ---------------------------------------------------------------------------
     // §4.5 bullet 3 — a leaderless window: typed retryable failure, then recovery
-    // ---------------------------------------------------------------------------
 
     /**
      * C §4.5 (3): every node reports FOLLOWER — a leaderless window. The client's write
@@ -507,9 +499,7 @@ class RemoteCacheClientRedirectAcceptanceTest {
         }
     }
 
-    // ---------------------------------------------------------------------------
     // §4.5 bullet 4 — cyclic hints: anti-loop bound, clean typed termination
-    // ---------------------------------------------------------------------------
 
     /**
      * C §4.5 (4): a scripted cyclic hint — A points at B, B at C, C at A — is the
@@ -560,9 +550,7 @@ class RemoteCacheClientRedirectAcceptanceTest {
         }
     }
 
-    // ---------------------------------------------------------------------------
     // §4.5 bullet 5 — a read-only client's reads resolve (follower-first bootstrap)
-    // ---------------------------------------------------------------------------
 
     /**
      * C §4.5 (5): a client that has ONLY read still gets its reads resolved — with a

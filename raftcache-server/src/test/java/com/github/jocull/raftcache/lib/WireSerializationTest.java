@@ -632,12 +632,10 @@ class WireSerializationTest {
                 "a state-machine type never rides a raw wire frame");
     }
 
-    // ---------------------------------------------------------------------------
     // OQ-6 = (i): the mixed-version boundary, pinned as behavior. A pre-MEMBERSHIP
     // binary's envelope knows variants 1..20 only — it cannot name variant 21, so
     // a membership frame parses under its definition as nothing-at-all. It is a
     // loud refusal, not a guess; this test freezes both halves of that.
-    // ---------------------------------------------------------------------------
 
     @Test
     void aMembershipFrameIsInvisibleToAPreMembershipDefinition() throws Exception {

@@ -174,9 +174,7 @@ public class StressCluster implements AutoCloseable {
         nodes.forEach(node -> node.start().join());
     }
 
-    // ---------------------------------------------------------------------------
     // Accessors
-    // ---------------------------------------------------------------------------
 
     public int nodeCount() {
         return nodeCount;
@@ -249,9 +247,7 @@ public class StressCluster implements AutoCloseable {
         return caches.get(i).get(key).isPresent();
     }
 
-    // ---------------------------------------------------------------------------
     // Partition knobs (N3 discipline over real sockets)
-    // ---------------------------------------------------------------------------
 
     /**
      * Seals node {@code i}'s middleware two-way: its outbound sends drop at the door and its
@@ -267,9 +263,7 @@ public class StressCluster implements AutoCloseable {
         middlewares.get(i).restore(middlewares.get(i).getAddress());
     }
 
-    // ---------------------------------------------------------------------------
     // Hard stop / restart (N6 — crash + process-restart semantics)
-    // ---------------------------------------------------------------------------
 
     /**
      * Hard-stops node {@code i} in crash order: its facade stops observing the bus first,
@@ -389,9 +383,7 @@ public class StressCluster implements AutoCloseable {
                 : new PartitionMap(bus, PARTITION_MAP_SIZE);
     }
 
-    // ---------------------------------------------------------------------------
     // Election / convergence waits (at-most-one-leader-per-term asserted on every sample)
-    // ---------------------------------------------------------------------------
 
     /**
      * Waits within the budget for the stable elected state: exactly one leader and the rest
@@ -519,9 +511,7 @@ public class StressCluster implements AutoCloseable {
         throw new AssertionError(message + " (lagging: " + lagging + ")");
     }
 
-    // ---------------------------------------------------------------------------
     // Cluster state
-    // ---------------------------------------------------------------------------
 
     public List<RaftNode> leaders() {
         final List<RaftNode> leaders = new ArrayList<>();
@@ -569,9 +559,7 @@ public class StressCluster implements AutoCloseable {
         });
     }
 
-    // ---------------------------------------------------------------------------
     // Cleanup
-    // ---------------------------------------------------------------------------
 
     @Override
     public void close() {

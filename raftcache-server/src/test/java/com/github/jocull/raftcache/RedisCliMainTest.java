@@ -94,9 +94,7 @@ class RedisCliMainTest {
         org.slf4j.LoggerFactory.getLogger(RedisCliMainTest.class).info("test bootstrap");
     }
 
-    // -----------------------------------------------------------------------
     // Cluster lifecycle (in-JVM NodeMains, one shared cluster)
-    // -----------------------------------------------------------------------
 
     @BeforeAll
     static void startCluster() throws Exception {
@@ -150,9 +148,7 @@ class RedisCliMainTest {
         throw new IllegalStateException("unreachable — fail() already aborted");
     }
 
-    // -----------------------------------------------------------------------
     // One-shot (in-process): the scripting contract — stdout data only, exit 0/1/2/3
-    // -----------------------------------------------------------------------
 
     @Test
     void oneShotJourney() {
@@ -632,9 +628,7 @@ class RedisCliMainTest {
                 "the cluster must answer after the interrupt; stdout: " + ping.stdout);
     }
 
-    // -----------------------------------------------------------------------
     // REPL (separate JVM, piped stdin): redis-style lines, survives failures, exits 0
-    // -----------------------------------------------------------------------
 
     @Test
     void replSessionSurvivesFailuresAndExits0() throws Exception {
@@ -712,9 +706,7 @@ class RedisCliMainTest {
                 "the session must answer after the post-flush exchange; was: " + repl.stdout);
     }
 
-    // -----------------------------------------------------------------------
     // Helpers
-    // -----------------------------------------------------------------------
 
     private static String firstLineStartingWith(String text, String prefix) {
         for (final String line : text.split("\n")) {

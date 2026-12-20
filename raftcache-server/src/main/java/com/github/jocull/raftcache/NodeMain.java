@@ -166,9 +166,7 @@ public final class NodeMain {
         LOGGER.info("Node is down: {}", config.id());
     }
 
-    // ---------------------------------------------------------------------------
     // Build
-    // ---------------------------------------------------------------------------
 
     private void buildAndStart() {
         // Phase 1 (Main.java:130-138) — D1 makes the bound port known up front.
@@ -366,9 +364,7 @@ public final class NodeMain {
         }
     }
 
-    // ---------------------------------------------------------------------------
     // Teardown
-    // ---------------------------------------------------------------------------
 
     private void teardown() {
         closeQuietly(cache, "cache");
@@ -393,9 +389,7 @@ public final class NodeMain {
         }
     }
 
-    // ---------------------------------------------------------------------------
     // main
-    // ---------------------------------------------------------------------------
 
     /**
      * parse → start → block (the daemon-threaded cluster keeps the JVM alive via this

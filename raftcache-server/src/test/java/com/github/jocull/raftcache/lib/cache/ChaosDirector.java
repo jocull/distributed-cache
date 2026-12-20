@@ -154,9 +154,7 @@ public final class ChaosDirector implements AutoCloseable {
         }
     }
 
-    // ---------------------------------------------------------------------------
     // Ticker internals
-    // ---------------------------------------------------------------------------
 
     private void tick() {
         while (true) {

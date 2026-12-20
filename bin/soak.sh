@@ -77,9 +77,7 @@ fail() {
   exit 1
 }
 
-# ---------------------------------------------------------------------------
 # Build + classpath (the demo's step-1 conventions, the §5.1 six-jar fallback)
-# ---------------------------------------------------------------------------
 echo "build: mvn -B compile + classpath"
 if ! mvn -B compile >"$DIR/mvn-compile.log" 2>&1; then
   tail -n 20 "$DIR/mvn-compile.log" >&2
@@ -105,9 +103,7 @@ else
 fi
 CP="raftcache-core/target/classes:raftcache-client/target/classes:raftcache-server/target/classes:raftcache-cli/target/classes:$DEPS"
 
-# ---------------------------------------------------------------------------
 # Nodes: N NodeMains, -Xmx$XMX each (default 512m), one log + pidfile per node
-# ---------------------------------------------------------------------------
 declare -a NODE_PIDS=()
 
 stop_all_nodes() {
@@ -160,9 +156,7 @@ client() {
   RC=$rc
 }
 
-# ---------------------------------------------------------------------------
 # Readiness: the first put resolves within 30 s (a write needs a leader + a quorum)
-# ---------------------------------------------------------------------------
 READY_RC=1
 deadline=$((SECONDS + 30))
 while :; do
@@ -176,11 +170,9 @@ while :; do
 done
 echo "ready (t=$(now)s): first write accepted"
 
-# ---------------------------------------------------------------------------
 # Sampler (background): every 10 s one line → samples.txt
 #   t=<s>s pid<port>=rss<kB>/hwm<kB> … avail=<MB>
 # A dead node samples as pid<port>=dead — the churn is part of the data.
-# ---------------------------------------------------------------------------
 (
   while :; do
     line="t=$(now)s"
@@ -206,9 +198,7 @@ echo "ready (t=$(now)s): first write accepted"
 SAMPLER_PID=$!
 echo "sampler: pid $SAMPLER_PID (samples.txt, every 10 s)"
 
-# ---------------------------------------------------------------------------
 # Optional mid-run chaos (CHAOS=1): at t/2 kill a random NON-leader, record it
-# ---------------------------------------------------------------------------
 if [ "$CHAOS" = "1" ]; then
   (
     sleep $((DUR / 2))
@@ -280,9 +270,7 @@ if [ "$CHAOS" = "1" ]; then
   echo "chaos: armed (one random non-leader kill at t=$((DUR / 2))s)"
 fi
 
-# ---------------------------------------------------------------------------
 # The bench (foreground — the soak itself)
-# ---------------------------------------------------------------------------
 echo "bench: --duration $DUR --rate $RATE --mix 6:2:1:1 --seed $SEED --threads $THREADS --keyspace $KEYSPACE"
 client bench bench \
   --duration "$DUR" --rate "$RATE" --mix 6:2:1:1 --seed "$SEED" \
@@ -293,9 +281,7 @@ BENCH_RC=$RC
 kill "$SAMPLER_PID" 2>/dev/null || true
 wait "$SAMPLER_PID" 2>/dev/null || true
 
-# ---------------------------------------------------------------------------
 # Teardown (reverse order), then the verdict
-# ---------------------------------------------------------------------------
 echo "teardown"
 for ((i = ${#NODE_PIDS[@]} - 1; i >= 0; i--)); do
   pid="${NODE_PIDS[i]}"

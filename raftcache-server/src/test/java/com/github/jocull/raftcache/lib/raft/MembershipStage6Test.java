@@ -310,7 +310,6 @@ public class MembershipStage6Test {
         }
     }
 
-    // region helpers
 
     /**
      * The term of {@code node} if it is currently a leader, {@code -1} otherwise.
@@ -394,5 +393,4 @@ public class MembershipStage6Test {
         fail(message);
     }
 
-    // endregion
 }

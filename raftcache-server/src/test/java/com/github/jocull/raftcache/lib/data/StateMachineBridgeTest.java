@@ -896,7 +896,6 @@ public class StateMachineBridgeTest {
         assertEquals(3L, laggard.bridge.getLastAppliedIndex());
     }
 
-    // ------------------------------------------------------------------
     // FACADE REBUILD (BUG-3, 2026-12-14): the StressCluster.restart shape. The
     // applied data lives in the PartitionMap that SURVIVES the restart; the bridge
     // is rebuilt fresh over it. The applied position and the applied-write tokens
@@ -906,7 +905,6 @@ public class StateMachineBridgeTest {
     //     payload that does not reflect the boundary -- BUG-3's stranded entries);
     //   - a rebuilt bridge with an empty token set re-applies retries of
     //     pre-rebuild writes (BUG-2's hole, re-opened by the rebuild).
-    // ------------------------------------------------------------------
 
     @Test
     void facadeRebuild_secondBridgeOverTheSameMap_keepsPositionTokensAndSuppression() {

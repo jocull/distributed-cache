@@ -66,9 +66,7 @@ client() {
   RC=$rc
 }
 
-# ---------------------------------------------------------------------------
 # Step 1 — build + classpath
-# ---------------------------------------------------------------------------
 echo "step 1/6: mvn -B compile + classpath"
 if ! mvn -B compile >"$DIR/mvn-compile.log" 2>&1; then
   tail -n 20 "$DIR/mvn-compile.log" >&2
@@ -96,9 +94,7 @@ fi
 CP="raftcache-core/target/classes:raftcache-client/target/classes:raftcache-server/target/classes:raftcache-cli/target/classes:$DEPS"
 pass_step "build + classpath"
 
-# ---------------------------------------------------------------------------
 # Step 2 — start 3 NodeMains; readiness = first put ≤ 20 s
-# ---------------------------------------------------------------------------
 echo "step 2/6: starting nodes :$P1 :$P2 :$P3"
 start_node() {
   local port="$1" peers="$2"
@@ -128,9 +124,7 @@ while :; do
 done
 pass_step "3 nodes up, first write accepted"
 
-# ---------------------------------------------------------------------------
 # Step 3 — client journey (byte-compared get, expire→absent, delete→absent)
-# ---------------------------------------------------------------------------
 echo "step 3/6: client journey"
 GREETING='hello over the wire'
 
@@ -165,9 +159,7 @@ client get-greeting-deleted get greeting
 [ "$RC" -eq 3 ] || fail_step "get greeting after delete must be exit 3, was $RC"
 pass_step "client journey (put/get byte-equal, expire→absent, delete→absent)"
 
-# ---------------------------------------------------------------------------
 # Step 4 — failover through the leader
-# ---------------------------------------------------------------------------
 echo "step 4/6: failover"
 find_leader_port() {
   local port
@@ -210,9 +202,7 @@ client get-after-failover get after-failover
 [ "$RC" -eq 0 ] || fail_step "get after-failover (exit $RC; see $DIR/get-after-failover.err)"
 pass_step "failover: leader killed, surviving quorum accepts + serves writes"
 
-# ---------------------------------------------------------------------------
 # Step 5 — bench
-# ---------------------------------------------------------------------------
 echo "step 5/6: bench --duration 10 --rate 50 --mix 6:2:1:1 --seed 42"
 client bench bench --duration 10 --rate 50 --mix 6:2:1:1 --seed 42
 [ "$RC" -eq 0 ] || fail_step "bench (exit $RC; see $DIR/bench.err)"
@@ -221,9 +211,7 @@ report_line="$(grep 'BenchReport' "$DIR/bench.out" | tail -n 1)"
 echo "report: $report_line"
 pass_step "bench completed, report printed"
 
-# ---------------------------------------------------------------------------
 # Step 6 — teardown in reverse order; ports released
-# ---------------------------------------------------------------------------
 echo "step 6/6: teardown"
 for port in "$P3" "$P2" "$P1"; do
   pidfile="$DIR/node-$port.pid"

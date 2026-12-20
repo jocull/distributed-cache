@@ -148,8 +148,6 @@ class SocketChannelMiddlewareFixedPortTest {
         }
     }
 
-    // -----------------------------------------------------------------------
-
     /* A synthetic wire frame. The codec closes the frame set at the 14 wire types, so
      * transport tests must send a real wire message; VoteResponse's `term` field gives each
      * frame a content-level delivery tag that survives the round-trip. */

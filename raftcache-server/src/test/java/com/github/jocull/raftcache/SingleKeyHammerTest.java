@@ -214,9 +214,7 @@ class SingleKeyHammerTest {
         }
     }
 
-    // ---------------------------------------------------------------------------
     // Round workers
-    // ---------------------------------------------------------------------------
 
     /**
      * A writer's round: the round-start barrier, claim the next global seq, wait the
@@ -414,9 +412,7 @@ class SingleKeyHammerTest {
         }
     }
 
-    // ---------------------------------------------------------------------------
     // Value machinery
-    // ---------------------------------------------------------------------------
 
     /**
      * {@code value(key, seq) = hex(key) ‖ seq ‖ seed} as ASCII — the driver's §4 derivation

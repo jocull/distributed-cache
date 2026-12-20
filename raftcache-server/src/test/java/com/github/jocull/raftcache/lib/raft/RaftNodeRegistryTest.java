@@ -175,8 +175,6 @@ public class RaftNodeRegistryTest {
         assertEquals(0, nodeB.getAcceptedSides().size(), "No side may land on either same-port node");
     }
 
-    // -----------------------------------------------------------------------
-
     /** A recorded {@link ChannelMiddleware.ChannelSide}: the dispatcher pins need no transport. */
     private static final class StubSide implements ChannelMiddleware.ChannelSide {
         private Consumer<Object> installedReceiver;
