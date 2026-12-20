@@ -12,7 +12,7 @@ import java.util.concurrent.atomic.AtomicBoolean;
 /**
  * The REPL's line reader for a real terminal (design §3, REPL quality of life): puts
  * stdin in raw mode with {@code stty} (the only no-dependency way to leave cooked mode —
- * the build is offline and the local Maven repo has no JLine/readline artifact) and
+ * no JLine/readline artifact in the local Maven repo) and
  * feeds every byte to a {@link LineEditor}, so the operator gets arrow-key editing and
  * in-session ↑/↓ history. Rendered input goes to the real stdout; the REPL's result
  * lines go wherever its {@code PrintStream} points.

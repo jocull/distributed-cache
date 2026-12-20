@@ -27,11 +27,11 @@ command -v mvn  >/dev/null 2>&1 || { echo "FAIL: mvn not found on PATH"  >&2; ex
 # Build once; reuse target/classes on later invocations (the REPL would pay for
 # a rebuild on every start otherwise).
 if [ ! -d raftcache-cli/target/classes/com/github ]; then
-  mvn -o -B compile >/dev/null 2>&1 || mvn -B compile
+  mvn -B compile
 fi
 
 DEPS=""
-if mvn -o -B -q dependency:build-classpath -Dmdep.outputFile=target/cp.txt \
+if mvn -B -q dependency:build-classpath -Dmdep.outputFile=target/cp.txt \
      -pl raftcache-core,raftcache-client,raftcache-cli >/dev/null 2>&1 \
    && [ -s raftcache-core/target/cp.txt ] \
    && [ -s raftcache-client/target/cp.txt ] \

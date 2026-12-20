@@ -80,13 +80,13 @@ fail() {
 # ---------------------------------------------------------------------------
 # Build + classpath (the demo's step-1 conventions, the §5.1 six-jar fallback)
 # ---------------------------------------------------------------------------
-echo "build: mvn -o -B compile + classpath"
-if ! mvn -o -B compile >"$DIR/mvn-compile.log" 2>&1; then
+echo "build: mvn -B compile + classpath"
+if ! mvn -B compile >"$DIR/mvn-compile.log" 2>&1; then
   tail -n 20 "$DIR/mvn-compile.log" >&2
-  fail "mvn -o -B compile (see $DIR/mvn-compile.log)"
+  fail "mvn -B compile (see $DIR/mvn-compile.log)"
 fi
 DEPS=""
-if mvn -o -B dependency:build-classpath -Dmdep.outputFile=target/cp.txt \
+if mvn -B dependency:build-classpath -Dmdep.outputFile=target/cp.txt \
      -pl raftcache-core,raftcache-client,raftcache-server >"$DIR/mvn-cp.log" 2>&1 \
    && [ -s raftcache-core/target/cp.txt ] \
    && [ -s raftcache-client/target/cp.txt ] \

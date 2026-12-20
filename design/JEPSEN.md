@@ -52,7 +52,7 @@ subhistories by `jepsen.independent/checker`). Jepsen 0.3.x has **no state check
 (`get-state!` no longer exists) — linearizability is the sole consistency bar.
 
 **Environment.** arm64 Debian 13, 4 CPU, 7.9 GiB RAM, 32 GB free disk. Java 25,
-Maven 3.9.9 (offline-capable; all deps in `~/.m2`), Docker 29 + Compose v5. Passwordless
+Maven 3.9.9 (all deps in `~/.m2`), Docker 29 + Compose v5. Passwordless
 `sudo` (needed for `iptables`). No lein/clj binaries — the harness runs as plain
 `clojure.main` over a Maven-resolved classpath.
 
@@ -316,7 +316,7 @@ acks), and a flag-OFF leader still emits read entries (the wire type stays in us
    read dispatch + client rotation), with unit tests incl. a **mutation proof**:
    serve a read from a lagging follower must make a new strict checker test fail
    (per the `HARDENING-PLAN.md` convention).
-2. `mvn -o -B install` (all modules) → rebuild the `raftcache` image → `docker compose
+2. `mvn -B install` (all modules) → rebuild the `raftcache` image → `docker compose
    -f docker-compose.jepsen.yml up -d` → 5-node smoke (PUT/GET via the client CLI).
 3. Build the `jepsen/` harness module; `register` baseline first.
 4. Suites §5 in order; each green ⇒ keep; red ⇒ diagnose (`.jepsen` + node logs via

@@ -81,7 +81,7 @@ throws).
 
 ## Prerequisites
 
-- Java 17 and Maven (both offline — the build uses `mvn -o`)
+- Java 17 and Maven
 - Docker, with `docker compose` available
 - `sudo` access (the nemesis applies faults from the host via `docker` + `nsenter`)
 
@@ -97,7 +97,7 @@ docker compose -f docker-compose.jepsen.yml ps
 
 # 2. Run the suites (from the jepsen/ directory)
 cd jepsen
-CP="$(mvn -o -B -q dependency:build-classpath -Dmdep.outputFile=/dev/stdout 2>/dev/null):$PWD/src/clj"
+CP="$(mvn -B -q dependency:build-classpath -Dmdep.outputFile=/dev/stdout 2>/dev/null):$PWD/src/clj"
 java -Xmx1g -cp "$CP" clojure.main -m raftcache.runner all
 
 # 3. Generate the report (exits 0 iff every suite is green)
@@ -128,7 +128,7 @@ Build the classpath once (from the `jepsen/` directory):
 
 ```sh
 cd jepsen
-CP="$(mvn -o -B -q dependency:build-classpath -Dmdep.outputFile=/dev/stdout 2>/dev/null):$PWD/src/clj"
+CP="$(mvn -B -q dependency:build-classpath -Dmdep.outputFile=/dev/stdout 2>/dev/null):$PWD/src/clj"
 ```
 
 Run a single suite (or `all`):

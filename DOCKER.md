@@ -12,7 +12,7 @@ host:9103 ─┘            (node1:9101, node2:9102, node3:9103)   └──► 
 ```
 
 **Prerequisites:** Docker with the Compose plugin, a JDK 17+ and Maven on the
-host (the image is assembled from a local offline build; the container itself
+host (the image is assembled from a local build; the container itself
 only needs a JRE), network access to pull `eclipse-temurin:17-jre` (or have it
 already).
 
@@ -45,8 +45,8 @@ bin/docker-image.sh
 or, by hand (what it runs):
 
 ```sh
-mvn -o -B package -DskipTests                          # compile all 4 modules
-mvn -o -B dependency:copy-dependencies \
+mvn -B package -DskipTests                          # compile all 4 modules
+mvn -B dependency:copy-dependencies \
     -DincludeScope=runtime -DoutputDirectory=target/lib \
     -pl raftcache-core,raftcache-client,raftcache-server,raftcache-cli
 docker build -t raftcache .

@@ -8,8 +8,7 @@
          The GAV com.github.jocull:raftcache:0.1-SNAPSHOT is kept so the install-coordinate
          history stays continuous. The spring-boot-starter-parent:2.4.0 parent (EOL) is
          dropped: it was used only for BOM pinning, and its own comment admitted the starter
-         can't even parse this codebase's bytecode (and its 2.5.2 install-plugin pin is
-         exactly what breaks offline installs). -->
+         can't even parse this codebase's bytecode). -->
     <groupId>com.github.jocull</groupId>
     <artifactId>raftcache</artifactId>
     <version>0.1-SNAPSHOT</version>

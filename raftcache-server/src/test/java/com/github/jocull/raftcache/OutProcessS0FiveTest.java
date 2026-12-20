@@ -40,7 +40,7 @@ import java.util.concurrent.TimeUnit;
  * <p>Gated off the default run by {@code -Dstress.n=5} (plan :203–205) to keep the
  * default gate's wall time flat — the default gate runs this class with the property
  * unset and skips it. Run it with:
- * {@code mvn -o -B test -Dtest=OutProcessS0FiveTest -Dstress.n=5}.
+ * {@code mvn -B test -Dtest=OutProcessS0FiveTest -Dstress.n=5}.
  *
  * <p>Mutation proof: N/A — parameterization of an existing bar (the S0 legs already
  * carry the suite's mutation evidence; the 5-node leg adds quorum breadth, not a

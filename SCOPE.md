@@ -23,7 +23,7 @@ Write down your plan, and then begin executing until you reach your goal unatten
 The first three items are approved implementation work — Pre-Vote is a `src/main` protocol
 change and is **explicitly signed off**; item 4 is an investigation/design deliverable
 ("look into"), not necessarily a full implementation. The order is fixed. Commit and test
-as it goes (green `mvn -o -B test` at each step). **Do not push.**
+as it goes (green `mvn -B test` at each step). **Do not push.**
 
 | # | Item | Closes | Delivery |
 |---|---|---|---|
@@ -111,7 +111,7 @@ harness) + long-run soak procedure + triage playbook.
       resolved, **zero abandoned, zero impossible values**, the 2,623-key fold byte-exact
       on all 3 nodes, converged to the leader's applied index, p99 11.0 ms — soft SLO
       MET (reported, not gated, decision #4). **D stage 1 (parallel item) is not started.**
-3. **Gate for every landing:** `mvn -o -B test` green (Maven **offline** — always `-o -B`);
+3. **Gate for every landing:** `mvn -B test` green;
    existing suite untouched (B4 acceptance, flaky/slow-node property); stage-1 suite growth
    ≤ **+1 min**; correctness assertions **hard-fail** the suite with a structured dump;
    SLOs **reported, never gating** (decision #4).

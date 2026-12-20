@@ -2,11 +2,11 @@
 <!-- Jepsen test harness module (design/JEPSEN.md).
      Packaging is pom on purpose: this module compiles nothing. It exists so
      Maven resolves the full Clojure classpath (jepsen 0.3.16 + transitive deps
-     + the in-repo raftcache-client) offline, and the driver sources under
+     + the in-repo raftcache-client), and the driver sources under
      src/clj/ are loaded straight from the classpath by clojure.main:
 
          cd jepsen
-         java -Xmx1g -cp "$(mvn -o -B -q dependency:build-classpath -Dmdep.outputFile=/dev/stdout)..." \
+         java -Xmx1g -cp "$(mvn -B -q dependency:build-classpath -Dmdep.outputFile=/dev/stdout)..." \
              clojure.main -m raftcache.runner <suite>
 
      The Clojure driver is source (not AOT-compiled): every contract in
@@ -78,7 +78,7 @@
             <version>1.5.0</version>
         </dependency>
         <!-- Pin the slf4j API to the version in ~/.m2 (classic 1.5.0 asks for
-             2.0.12, which is not present offline). -->
+             2.0.12, which is not in the local repo). -->
         <dependency>
             <groupId>org.slf4j</groupId>
             <artifactId>slf4j-api</artifactId>

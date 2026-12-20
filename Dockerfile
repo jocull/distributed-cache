@@ -2,12 +2,12 @@
 #   * a cache node    (MAIN_CLASS=com.github.jocull.raftcache.NodeMain, the default)
 #   * the redis-cli-shaped CLI (MAIN_CLASS=com.github.jocull.raftcache.RedisCliMain)
 #
-# The image is assembled from a LOCAL offline Maven build — no Maven, no network,
+# The image is assembled from a LOCAL Maven build — no Maven, no network,
 # no plugin downloads inside the image. Build the project first (or just run
 # bin/docker-image.sh, which does all of it):
 #
-#   mvn -o -B package -DskipTests
-#   mvn -o -B dependency:copy-dependencies -DincludeScope=runtime -DoutputDirectory=target/lib \
+#   mvn -B package -DskipTests
+#   mvn -B dependency:copy-dependencies -DincludeScope=runtime -DoutputDirectory=target/lib \
 #       -pl raftcache-core,raftcache-client,raftcache-server,raftcache-cli
 #   docker build -t raftcache .
 

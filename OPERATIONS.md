@@ -41,8 +41,8 @@ below do.
   invocation):
 
   ```sh
-  mvn -o -B compile
-  mvn -o -B dependency:build-classpath -Dmdep.outputFile=target/cp.txt \
+  mvn -B compile
+  mvn -B dependency:build-classpath -Dmdep.outputFile=target/cp.txt \
        -pl raftcache-core,raftcache-client,raftcache-server
   CP="raftcache-core/target/classes:raftcache-client/target/classes:raftcache-server/target/classes:raftcache-cli/target/classes:$(paste -sd: raftcache-core/target/cp.txt raftcache-client/target/cp.txt raftcache-server/target/cp.txt)"
   java -cp "$CP" com.github.jocull.raftcache.NodeMain --port 9101 --peers "127.0.0.1:9102,127.0.0.1:9103" --id node-9101 &
@@ -68,11 +68,11 @@ below do.
 **In-JVM one-shot demo** (a demonstration run, not a service — it exits when the smoke test
 finishes): `com.github.jocull.raftcache.Main` builds an *N*-node cluster over real loopback
 sockets inside one process (`Main.java:37` — `main` at `Main.java:56`), runs a smoke test, then
-shuts down. Offline build + run:
+shuts down. Build + run:
 
 ```sh
-mvn -o -B compile
-mvn -o -B dependency:build-classpath -Dmdep.outputFile=target/cp.txt \
+mvn -B compile
+mvn -B dependency:build-classpath -Dmdep.outputFile=target/cp.txt \
      -pl raftcache-core,raftcache-client,raftcache-server
 CP="raftcache-core/target/classes:raftcache-client/target/classes:raftcache-server/target/classes:$(paste -sd: raftcache-core/target/cp.txt raftcache-client/target/cp.txt raftcache-server/target/cp.txt)"
 java -cp "$CP" com.github.jocull.raftcache.Main 3     # N ≥ 1; omit the arg for the default of 3 (Main.java:40, 271-280)
@@ -160,7 +160,7 @@ length-prefix framing described in `NETWORKING.md`.
 
 ### Running the test suite
 
-`mvn -o -B test` runs the default suite. Since the 4-module split
+`mvn -B test` runs the default suite. Since the 4-module split
 (`design/MULTI-MODULE-SPLIT.md` §10), the 12 `OutProcess*` scenario tests are
 `@Tag("oop")`-tagged and **excluded by default** (each spawns real `NodeMain`/
 `ClientMain` JVMs — they take ~10 minutes on this machine): the root pom sets

@@ -30,14 +30,13 @@ chaos + soak test bar (558 tests, 0 failures — see `design/HARDENING-PLAN.md`)
 Quick start
 ===========
 
-Requirements: JDK 17+ (any newer works), Maven. All builds below run offline (`-o`);
-the project needs no network to build.
+Requirements: JDK 17+ (any newer works), Maven.
 
 **1. Build**
 
 ```sh
-mvn -o -B package            # → 4 jars in raftcache-{core,client,server,cli}/target/
-mvn -o -B test               # the full suite (long: soak + chaos included)
+mvn -B package            # → 4 jars in raftcache-{core,client,server,cli}/target/
+mvn -B test               # the full suite (long: soak + chaos included)
 ```
 
 **2. Start a live 3-node cluster and use it from an external client** — one command
@@ -76,7 +75,7 @@ absent. Design and the deliberate divergences from real `redis-cli`: `design/RED
 shared network (host ports 9101–9103) plus an in-network `cli` service:
 
 ```sh
-bin/docker-image.sh                        # offline build + docker build
+bin/docker-image.sh                        # local build + docker build
 docker compose up -d
 docker compose run --rm cli --servers node1:9101,node2:9102,node3:9103 PING
 docker compose run --rm cli --servers node1:9101,node2:9102,node3:9103 SET greet hello
@@ -150,7 +149,7 @@ four artifacts (split 2026-12-06, `design/MULTI-MODULE-SPLIT.md`):
 | `raftcache-server` | the node: `NodeMain`, `RaftNode`, the cache, events, `Main` |
 | `raftcache-cli` | the front doors: `ClientMain` (one-shot verbs), `RedisCliMain` (REPL) |
 
-Take the jars from this repo (`mvn -o -B package`) or `mvn -o -B install` them into
+Take the jars from this repo (`mvn -B package`) or `mvn -B install` them into
 your local repository. Consuming the client API is unchanged: depend on the single
 artifact `raftcache-client` and `raftcache-core` arrives transitively — that
 single-dependency story is the point of the split.

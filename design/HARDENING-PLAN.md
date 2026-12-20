@@ -37,8 +37,8 @@ Out of scope (standing decisions): H2 durable store, S7 slow-leader knob, roadma
 Phase 5 (partition ownership) / Phase 6 (repartitioning).
 
 **Conventions (same as existing work):**
-- Every new in-suite test: `@Timeout(2× budget)`, deterministic seed, offline-green
-  `mvn -o -B test` before commit.
+- Every new in-suite test: `@Timeout(2× budget)`, deterministic seed, green
+  `mvn -B test` before commit.
 - **Every new bar ships with a mutation proof**: a red test that breaks the property the
   bar guards (e.g. serve a read from a lagging follower) and shows the bar fires. Then
   remove the mutation, and keep the test as a guard that the bar stays live.
@@ -116,11 +116,11 @@ index-first regression in the real-vote grant path.
 **In-suite (recommended default):**
 
 ```bash
-mvn -o -B test                              # full gate, ~16 min, 558 tests (2 skipped by default)
-mvn -o -B test -Dtest=OutProcessS3Test      # one scenario
-mvn -o -B test -Dtest=StressScenarioS0Test  # in-JVM twin
-mvn -o -B test -Dtest=OutProcessS6Test -Dstress.repeat=1   # fewer churn rounds
-mvn -o -B test -Dtest=OutProcessS0FiveTest -Dstress.n=5    # 5-node S0 (skipped by default)
+mvn -B test                              # full gate, ~16 min, 558 tests (2 skipped by default)
+mvn -B test -Dtest=OutProcessS3Test      # one scenario
+mvn -B test -Dtest=StressScenarioS0Test  # in-JVM twin
+mvn -B test -Dtest=OutProcessS6Test -Dstress.repeat=1   # fewer churn rounds
+mvn -B test -Dtest=OutProcessS0FiveTest -Dstress.n=5    # 5-node S0 (skipped by default)
 ```
 
 Failure dumps land at `target/chaos-dump-<scenario>.txt` (bench report + node log tails +
@@ -129,8 +129,8 @@ client transcript).
 **Manual cluster (no Maven test involved):**
 
 ```bash
-mvn -o -B -q compile
-mvn -o -B dependency:build-classpath -Dmdep.outputFile=target/cp.txt
+mvn -B -q compile
+mvn -B dependency:build-classpath -Dmdep.outputFile=target/cp.txt
 CP="target/classes:$(cat target/cp.txt)"
 
 # 3 nodes on 9401–9403
@@ -184,7 +184,7 @@ design): `src/test/java/com/github/jocull/raftcache/CrossClientRYWTest.java` (in
 **Mutation proof.** Serve B's reads straight from a deliberately-lagging follower (skip
 leader routing); the bar must fire.
 
-**Acceptance.** Both tests green in `mvn -o -B test`; mutation red; commit.
+**Acceptance.** Both tests green in `mvn -B test`; mutation red; commit.
 
 **Landed (2026-12-03, `59f19b9`).** As sketched — `CrossClientRYWTest` (in-JVM) +
 `OutProcessCrossClientRYWTest` (OOP). Both use a *bounded-convergence* bar (B must
@@ -503,7 +503,7 @@ Soak triage inputs: `out/soak-*/` (node logs, bench.out/err, samples.txt).
    timeouts). `rawViolations > 0` → **consistency** — jump to 3. Otherwise → SLO/latency
    only (soft).
 2. **Reproduce deterministically.** Same seed, same scenario:
-   `mvn -o -B test -Dtest=<Scenario> -Dstress.repeat=1`. Chaos is seed-reproducible.
+   `mvn -B test -Dtest=<Scenario> -Dstress.repeat=1`. Chaos is seed-reproducible.
 3. **Consistency failure → follow the key.** From the `impossible value observed for key
    X` line: grep every node log for X's writes; reconstruct per-node (term, index, seq,
    value) order. The bug is a disagreement on (a) commit index, (b) apply order, or
@@ -513,7 +513,7 @@ Soak triage inputs: `out/soak-*/` (node logs, bench.out/err, samples.txt).
 4. **One-leader-per-term** is independently checked from node logs in OOP; if it fails,
    the term lines in all three logs are the whole story.
 5. **Fix loop:** write the failing case as a red test (or mutation) → fix → full
-   `mvn -o -B test` green → commit (code and docs separately).
+   `mvn -B test` green → commit (code and docs separately).
 
 **Build order & stopping rule.** P1 → P2 → P3 → P4 → P5 → P6, one phase per commit
 pair, full gate green before starting the next. If any phase's *mutation proof* fails to

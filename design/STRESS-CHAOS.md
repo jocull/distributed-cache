@@ -130,19 +130,19 @@ tests (S0–S6) run in the default suite. **S7** (slow leader) is deferred by th
 **How to run it today** (Java 17+, dependencies already in the local repo):
 
 ```
-mvn -o -B test -Dtest='com.github.jocull.raftcache.lib.cache.StressScenarioS*'
+mvn -B test -Dtest='com.github.jocull.raftcache.lib.cache.StressScenarioS*'
     # the whole harness, S0–S6 — scenario clocks ~4:00 (S0–S5 ~30 s each, S6 60 s soak),
     # plus per-scenario bring-up, quiesce and verification
 
-mvn -o -B test -Dtest=com.github.jocull.raftcache.lib.cache.StressScenarioS0Test
+mvn -B test -Dtest=com.github.jocull.raftcache.lib.cache.StressScenarioS0Test
     # S0 alone — wall ~45 s (31 s is the test: 30 s workload + bring-up/quiesce/verification)
 
-mvn -o -B test
+mvn -B test
     # full suite — 558 tests / 0 failed / 2 skips (the pre-existing one + the opt-in
     # 5-node S0, gated by -Dstress.n), wall ~16 min. This is the gate for any landing;
     # S0–S6 + the hardening bars run inside it.
 
-mvn -o -B test -Dtest=OutProcessS0FiveTest -Dstress.n=5
+mvn -B test -Dtest=OutProcessS0FiveTest -Dstress.n=5
     # the 5-node S0 (S0F) — skipped in the default run, ~33 s on its own
 ```
 
@@ -378,7 +378,7 @@ winner at scenario start. Pass = all applicable §5 assertions + SLO within budg
 - **Deterministic chaos, seeded RNG, wall-clock phases** (see §4): reproducible flakes are
   the only kind of flake this suite accepts; `@Timeout(2× budget)` on every test so a hung
   scenario fails CI instead of freezing it.
-- **`mvn -o -B test` stays the gate; scenarios run in the default suite** (consistent with
+- **`mvn -B test` stays the gate; scenarios run in the default suite** (consistent with
   B4 already running multi-node socket tests in-suite), with the SLO budgets in §8 chosen
   so the whole harness adds ≤ ~3–4 min of wall time. If a runner cannot hold that, S6
   defaults to R = 1 there via the same `-Dstress.repeat` switch, not a profile split.
@@ -393,9 +393,9 @@ winner at scenario start. Pass = all applicable §5 assertions + SLO within budg
 | Cluster live again after restore (S3/S5) | ≤ 10 s | includes catch-up to convergence |
 | Quorum-lost window: spurious ACKs (S5) | 0 (beyond in-flight grace) | hard |
 | Correctness (durability / no-impossible-value / committed-value-safety / convergence / one-leader-per-term) | 0 violations, **every** scenario | hard, never ratcheted; committed-value-safety applies to the bar-enabled profiles (single-key/single-writer — §5) and is a hard verdict bar in `bin/soak.sh` |
-| Total harness wall (S0–S6 at defaults) | ≤ 3–4 min | soft; budget for `mvn -o -B test` hygiene |
+| Total harness wall (S0–S6 at defaults) | ≤ 3–4 min | soft; budget for `mvn -B test` hygiene |
 
-## 9. Staged plan (each stage lands green: `mvn -o -B test`)
+## 9. Staged plan (each stage lands green: `mvn -B test`)
 
 | Stage | Deliverable | Acceptance bar |
 |---|---|---|

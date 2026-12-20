@@ -3,7 +3,7 @@
 # bin/demo3nodes.sh — REMOTE-CLIENT-D stage 4: the human-facing proof (§5.4).
 #
 # Real OS processes, real loopback ports, real one-shot client invocations:
-#   1. build + classpath (mvn -o -B compile; dependency:build-classpath, six-jar fallback)
+#   1. build + classpath (mvn -B compile; dependency:build-classpath, six-jar fallback)
 #   2. start 3 NodeMain processes, wait for readiness (first `put` ≤ 20 s)
 #   3. client journey: put/get byte-compared, expire + 2.5 s → absent, delete → absent
 #   4. failover: identify the leader (log line `state=LEADER`), kill it,
@@ -69,13 +69,13 @@ client() {
 # ---------------------------------------------------------------------------
 # Step 1 — build + classpath
 # ---------------------------------------------------------------------------
-echo "step 1/6: mvn -o -B compile + classpath"
-if ! mvn -o -B compile >"$DIR/mvn-compile.log" 2>&1; then
+echo "step 1/6: mvn -B compile + classpath"
+if ! mvn -B compile >"$DIR/mvn-compile.log" 2>&1; then
   tail -n 20 "$DIR/mvn-compile.log" >&2
-  fail_step "mvn -o -B compile (see $DIR/mvn-compile.log)"
+  fail_step "mvn -B compile (see $DIR/mvn-compile.log)"
 fi
 DEPS=""
-if mvn -o -B dependency:build-classpath -Dmdep.outputFile=target/cp.txt \
+if mvn -B dependency:build-classpath -Dmdep.outputFile=target/cp.txt \
      -pl raftcache-core,raftcache-client,raftcache-server >"$DIR/mvn-cp.log" 2>&1 \
    && [ -s raftcache-core/target/cp.txt ] \
    && [ -s raftcache-client/target/cp.txt ] \

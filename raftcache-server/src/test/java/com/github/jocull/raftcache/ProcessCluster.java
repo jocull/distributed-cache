@@ -246,7 +246,7 @@ public final class ProcessCluster implements AutoCloseable {
             if (!Files.isRegularFile(p)) {
                 throw new IllegalStateException(scenario + ": the surefire classpath does not resolve "
                         + NODE_MAIN_ENTRY + " and the §5.1 fallback jar is missing: " + p
-                        + " — run the gate as `mvn -o -B test` from the repository root");
+                        + " — run the gate as `mvn -B test` from the repository root");
             }
         }
         LOGGER.warn("{}: surefire classpath unusable for spawned JVMs — using the §5.1 six-jar closure", scenario);
