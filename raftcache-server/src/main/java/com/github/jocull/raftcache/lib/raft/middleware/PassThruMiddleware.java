@@ -130,13 +130,11 @@ public class PassThruMiddleware implements ChannelMiddleware, AutoCloseable {
     // "seal a node" must flip ONLY that node's own side on every pair it touches, and
     // never a neighbour's side.
     //
-    // The pre-fix code ran Pair.interrupt()/Pair.restore(), which set/cleared BOTH sides
-    // of a pair. That meant restoring node X silently cleared the still-sealed side of a
-    // neighbour Y sharing the pair, re-opening the link even though Y was isolated. The
-    // (zombie) leader could then resume retransmitting and re-feed the very node a test
-    // had isolated, defeating partition-based regression pins (Decision #1). Interrupting
-    // a node still closes every link touching it in both directions; only the spurious
-    // cross-node side flip on restore is gone.
+    // Restoring one node must not clear the still-sealed side of a neighbour Y sharing a
+    // pair: that re-opens the link even though Y is isolated, and a (zombie) leader can
+    // then resume retransmitting and re-feed the very node a test had isolated, defeating
+    // partition-based regression pins (Decision #1). Interrupting a node still closes
+    // every link touching it in both directions — only the restore must be side-scoped.
     public void interrupt(NodeAddress nodeAddress) {
         synchronized (connections) {
             connections.forEach(c -> c.interruptFor(nodeAddress));
