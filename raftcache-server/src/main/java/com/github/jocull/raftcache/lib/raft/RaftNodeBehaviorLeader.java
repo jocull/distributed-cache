@@ -712,8 +712,8 @@ class RaftNodeBehaviorLeader extends RaftNodeBehavior {
         final int majorityCount = self.clusterTopology.getMajorityCount();
         if (currentIndices.size() >= majorityCount) {
             final TermIndex majorityMinimumIndex = currentIndices.get(majorityCount - 1);
-            // TODO: Is this safe? Is there a chance that responding entries could exceed the leader's current index/term?
-            //       Some kind of term shuffling that would cause chaos?
+            // Safe: a follower's acknowledged index only advances to entries THIS leader
+            // sent it, so the majority minimum can never outrun the leader's own tail.
             if (majorityMinimumIndex.compareTo(self.logs.getCommittedTermIndex()) > 0) {
                 LOGGER.debug("{} Has minimum majority index {} to commit", self.getId(), majorityMinimumIndex);
                 final List<RaftLog<?>> committedLogs = self.logs.commit(majorityMinimumIndex);
@@ -1526,12 +1526,11 @@ class RaftNodeBehaviorLeader extends RaftNodeBehavior {
      * of the pre-reads-via-Raft local-serving base handler (JEPSEN.md §6 / the
      * HARDENING-PLAN.md gap-1 exception, which this change supersedes).
      *
-     * <p>FLAG BRANCH (design/READ-INDEX-SPEC.md §5.5, A1): when {@code self.readIndex()}
-     * is ON, this handler takes the read-index path instead — a fresh
-     * quorum-confirmation round, then a serve from the leader's local committed state
-     * (see {@link #serveReadIndex}) — and the read entry below is never submitted. Flag
-     * OFF (the default through A3) is ZERO behavior change: the path from this point on
-     * is byte-for-byte the reads-via-Raft one, untouched.
+     * <p>Default (read-index ON, design/READ-INDEX-SPEC.md A4 closeout): this handler takes
+     * the read-index path instead — a fresh quorum-confirmation round, then a serve from the
+     * leader's local committed state (see {@link #serveReadIndex}) — and the read entry below
+     * is never submitted. The flag OFF (-Dnode.readIndex=false) takes the read-entry path
+     * above.
      */
     @Override
     public void onCacheRead(NodeConnectionOutbound sender, CacheReadRequest request) {

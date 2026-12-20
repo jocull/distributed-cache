@@ -240,7 +240,6 @@ class RaftNodeImpl implements RaftNode {
         return behavior;
     }
 
-    @Deprecated // TODO: this should be consolidated somewhere else
     private void rollback(int oldTerm, int newTerm) {
         final TermIndex previousIndex = logs.getCurrentTermIndex();
         final List<RaftLog<?>> rollback = logs.rollback();
@@ -695,9 +694,7 @@ class RaftNodeImpl implements RaftNode {
 
     RaftNodeBehaviorCandidate convertToCandidate(int newTerm) {
         behavior.close();
-        // TODO: Does a rollback need to happen at this state?
-        // final int oldTerm = behavior.getTerm();
-        // rollback(oldTerm, newTerm);
+        // Intentionally no rollback here — see convertToFollowerForVote.
 
         behavior = new RaftNodeBehaviorCandidate(this, newTerm);
         return (RaftNodeBehaviorCandidate) behavior;

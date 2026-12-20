@@ -65,12 +65,12 @@ public interface RaftNode {
      * Tears down a live outbound connection: it is removed from this node's active
      * connections, and the underlying channel is closed — on sockets this ends the peer side
      * of the wire link too, so the peer stops receiving from us as well. Local cleanup
-     * semantics only: the node keeps operating with the remaining quorum and does NOT
-     * auto-reconnect by default; re-establishment is an explicit {@link #connectWithTopology()}
-     * or {@link #connectTo(NodeAddress)} unless the opt-in {@link #setAutoReconnect(boolean)
-     * auto-reconnect policy} (default OFF, {@code NETWORKING.md} 6.1) is enabled, in which case
-     * a dead/limbo channel is evicted and re-dialed by policy. Idempotent: disconnecting a
-     * connection that is already gone succeeds as a no-op.
+     * semantics only: the node keeps operating with the remaining quorum. With the
+     * auto-reconnect policy (default ON, {@code design/AUTO-RECONNECT-SPEC.md} §5.4) the
+     * dead/limbo channel is evicted and re-dialed by policy; with it opted out,
+     * re-establishment is an explicit {@link #connectWithTopology()} or
+     * {@link #connectTo(NodeAddress)}. Idempotent: disconnecting a connection that is
+     * already gone succeeds as a no-op.
      *
      * @param connection the outbound connection to close (as returned by
      *                   {@link #connectWithTopology()}/{@link #connectTo(NodeAddress)}, or a live
@@ -153,11 +153,8 @@ public interface RaftNode {
      * instead of staying a dead channel forever (the {@code NETWORKING.md} §6.1 gap and the
      * defect-#8 root cause).
      *
-     * <p><b>Default OFF</b> (the {@code snapshotStore} opt-in shape, F2-spec §5.5): the
-     * documented "a dead channel stays dead" behavior is preserved, so the partition ITs
-     * (N4/N5), the stage-D IT 7, and {@code RaftNodeDisconnectTest} keep their assertions
-     * untouched. A harness or suite that wants splits to heal themselves (the Jepsen
-     * {@code two-kill-storm} discriminator) turns this ON; the flag is the system under test.
+     * <p>Default ON (A5); set {@code false} to opt out and preserve the
+     * "a dead channel stays dead" behavior (the {@code flagOff_*} tests).
      *
      * <p>The policy only ever SUPPLIES connectivity (eviction + re-dial); it adds no vote
      * gate, no new wire message, and no persistent refusal state (spec §2).

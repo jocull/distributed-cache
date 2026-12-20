@@ -201,8 +201,7 @@ class RaftLogs {
         if (rawLog == null) {
             throw new IllegalArgumentException("append entry must not be null (pointer " + termIndex + ")");
         }
-        // Closes the profiling TODO that was above: the old append walked the WHOLE log
-        // from the seed for every entry, O(log length) per append. The deque is index
+        // The deque is index
         // ordered and, by construction, its terms are non-decreasing along it: a
         // successful append only lodges a term at least as high as the record it
         // replaced or extended (the walk below ISE'd otherwise), and compact and rollback

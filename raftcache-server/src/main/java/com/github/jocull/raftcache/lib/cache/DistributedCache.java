@@ -51,9 +51,9 @@ import java.util.stream.Collectors;
  * be directly accessible (as in the in-process test cluster) -- but the same commit path is
  * also exposed over the wire for remote clients (Client B §3.4): the constructor wires the
  * node it owns with this cache's state machine via {@link RaftNode#setCacheReader(java.util.function.Function)}
- * (local-serving reads) and the leader behavior serves remote write verbs by submitting them
- * through {@link RaftNode#submit(Object)}, so remote and local writes commit and apply
- * identically.
+ * (the leader serves resolved remote reads from this state machine) and the leader behavior
+ * serves remote write verbs by submitting them through {@link RaftNode#submit(Object)}, so
+ * remote and local writes commit and apply identically.
  */
 public class DistributedCache implements AutoCloseable {
     private final List<RaftNode> nodes;
@@ -82,9 +82,9 @@ public class DistributedCache implements AutoCloseable {
                 .forEach(node -> {
                     node.setSnapshotSupplier(stateMachineBridge::getSnapshot);
                     // Client B §3.4 (2026-11-25): the same owned-node filter supplies the
-                    // local-serving read view for remote reads over the wire — remote
-                    // CacheReadRequests reaching this node are answered from THIS facade's
-                    // PartitionMap, exactly like {@link #get(String)} does in-process.
+                    // read-serve view — remote CacheReadRequests reaching this node are
+                    // answered from THIS facade's PartitionMap, exactly like
+                    // {@link #get(String)} does in-process.
                     node.setCacheReader(key -> partitionMap.getData(key).orElse(null));
                 });
     }

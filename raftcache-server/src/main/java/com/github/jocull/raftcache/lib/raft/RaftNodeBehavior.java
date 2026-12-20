@@ -475,17 +475,17 @@ abstract class RaftNodeBehavior implements NodeCommunicationReceiver {
     }
 
     /**
-     * READS-VIA-RAFT (JEPSEN.md §6, 2026-12-09): a cache read reaching a node that is NOT
-     * the leader is a typed retryable error — the leader alone can commit the read entry,
-     * and only a committed read has a position in the total order (commit index ⇒ value).
-     * A local-serving reply here is exactly the stale-read hole this change closes: a
-     * demoted-but-undiscovered leader (or any lagging follower) would serve its own view,
-     * which may trail the log the cluster has already agreed on.
+     * A cache read reaching a node that is NOT the leader is a typed retryable error —
+     * only the leader can resolve a read (a quorum round at its committed state by
+     * default; the readIndex opt-out's committed read entry), so a read served here
+     * would trail the log the cluster has already agreed on: a demoted-but-undiscovered
+     * leader (or any lagging follower) serving its own view is the stale-read hole this
+     * contract closes.
      *
      * <p>Reply NOT_LEADER (and warn), with a leader hint when this node's view names one
      * ({@link #leaderHint()}), mirroring the write verbs' contract; the client abandons
      * the leadership claim and rotates to the next candidate. The leader-side handler
-     * overrides this and commits the read instead ({@code RaftNodeBehaviorLeader}).
+     * overrides this and resolves the read instead ({@code RaftNodeBehaviorLeader}).
      */
     @Override
     public void onCacheRead(NodeConnectionOutbound sender, CacheReadRequest request) {
