@@ -967,9 +967,8 @@ class RaftNodeBehaviorLeader extends RaftNodeBehavior {
 
         LOGGER.debug("{} received AcknowledgeEntries from {} moving index {} -> {} @ term {}", self.getId(), sender.getRemoteNodeId(), sender.getTermIndex(), acknowledgeEntries.getCurrentTermIndex(), acknowledgeEntries.getTerm());
         // NO-REWIND (bug #2, 2026-12-09): the same stale-answer guard as the refusal branch
-        // above (the former TODO at this spot) -- a success ack reporting a tail lower than
-        // the one this peer already reported is out-of-order delivery, not progress; adopt
-        // forward-only.
+        // above -- a success ack reporting a tail lower than the one this peer already
+        // reported is out-of-order delivery, not progress; adopt forward-only.
         adoptIfNotLower(sender, acknowledgeEntries.getCurrentTermIndex());
 
         // VERIFIED MATCH INDEX (endurance-hot WGL, 2026-12-13): a SUCCESS ack is the peer's

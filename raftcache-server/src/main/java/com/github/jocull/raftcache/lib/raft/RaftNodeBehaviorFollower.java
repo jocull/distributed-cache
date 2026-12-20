@@ -531,20 +531,24 @@ class RaftNodeBehaviorFollower extends RaftNodeBehavior {
 
         final TermIndex incomingTermIndex = new TermIndex(appendEntries.getPreviousLogTermIndex().getTerm(), appendEntries.getPreviousLogTermIndex().getIndex());
         if (!self.logs.containsStartPoint(incomingTermIndex)) {
-            // TODO: A chance to get stuck here? What happens if indexes get out of sync?
-            //       How should we reset? Will the election timeout take care of it?
+            // Not stuck: this refusal reports our tail, and a follower below the leader's
+            // start point is routed to snapshot catch-up by the leader's laggard gate.
             LOGGER.warn("{} Received append entries from {} term {} with invalid index: {} vs {}", self.getId(), sender.getRemoteNodeId(), appendEntries.getTerm(), appendEntries.getPreviousLogTermIndex(), self.logs.getCurrentTermIndex());
             sender.sendAcknowledgeEntries(new AcknowledgeEntries(term, false, currentTermIndexMessage));
             return;
         }
         if (leaderId != null && !leaderId.equals(sender.getRemoteNodeId())) {
-            // TODO: Does this matter...?
+            // It matters: a same-term append from a node that is not our leader is a
+            // stepped-down (or forged) carrier — the term above guarantees it cannot be a
+            // legitimate new leader, so refusing is the only safe answer.
             LOGGER.warn("{} Append entries request from {} who is not known leader {}", self.getId(), sender.getRemoteNodeId(), leaderId);
             sender.sendAcknowledgeEntries(new AcknowledgeEntries(term, false, currentTermIndexMessage));
             return;
         }
 
-        // TODO: Move this code to self.convertToFollowerForNewLeader ?
+        // First-contact adoption: deliberately NOT convertToFollowerForNewLeader — that
+        // path rolls back the uncommitted tail, which we keep until the leader's prev-log
+        // check overwrites it.
         if (leaderId == null) {
             leaderId = sender.getRemoteNodeId();
             LOGGER.info("{} Made follower of {}", self.getId(), sender.getRemoteNodeId());
@@ -567,7 +571,6 @@ class RaftNodeBehaviorFollower extends RaftNodeBehavior {
             LOGGER.debug("{} Received heartbeat from {} @ term {}", self.getId(), sender.getRemoteNodeId(), appendEntries.getTerm());
         }
 
-        // TODO: Probably not efficient - pass entire set of new logs and insert them in sequence instead?
         appendEntries.getEntries().forEach(r -> {
             final TermIndex newTermIndex = new TermIndex(r.getTermIndex().getTerm(), r.getTermIndex().getIndex());
             self.logs.appendLog(newTermIndex, r.getEntry());

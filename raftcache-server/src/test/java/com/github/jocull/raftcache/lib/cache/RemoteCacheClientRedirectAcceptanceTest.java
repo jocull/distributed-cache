@@ -57,9 +57,10 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
  *   <li><b>t4</b> — a scripted cyclic hint (A→B→C→A) terminates in a clean
  *       {@link NoLeaderException} under the per-verb anti-loop bound — every node dialed at
  *       most once, no spin;</li>
- *   <li><b>t5</b> — reads stay LOCAL-SERVING: a client that never wrote (and so never cached
- *       a leader) is served by the FIRST bootstrap node, once the seeded key has converged
- *       there — the read path has no discovery or redirect at all.</li>
+*   <li><b>t5</b> — a read-only client's reads still resolve: a client that never wrote
+*       dials the FIRST bootstrap node — a follower, in this ordering — and the
+*       follower's NOT_LEADER + hint carries the read to the leader, which serves the
+*       CONVERGED value; a miss stays a miss.</li>
  * </ul>
  */
 class RemoteCacheClientRedirectAcceptanceTest {
@@ -560,30 +561,31 @@ class RemoteCacheClientRedirectAcceptanceTest {
     }
 
     // ---------------------------------------------------------------------------
-    // §4.5 bullet 5 — reads stay local-serving
+    // §4.5 bullet 5 — a read-only client's reads resolve (follower-first bootstrap)
     // ---------------------------------------------------------------------------
 
     /**
-     * C §4.5 (5): a client that has ONLY read never caches a leader, and its reads are served
-     * by the FIRST bootstrap node — no discovery, no leader routing. With a follower first in
-     * the bootstrap order, a seeded key that has merely CONVERGED (local-serving is the
-     * follower's job) already reads back byte-exact, and a miss is a miss — a read never
-     * touches the leader path.
+     * C §4.5 (5): a client that has ONLY read still gets its reads resolved — with a
+     * FOLLOWER first in the bootstrap order, the read's first hop lands on a non-leader,
+     * which never serves reads (NOT_LEADER + hint), and the client follows the hint to
+     * the leader, which serves the CONVERGED value. A miss is a miss: the redirect must
+     * not fabricate a value.
      */
     @Test
-    void readsStayLocalServingWithoutLeaderRouting() {
+    void readOnlyClientReadsResolveFollowerFirst() {
         try (ClusterKit kit = new ClusterKit()) {
             final RaftNode leader = kit.awaitLeader("C5: no leader up after the cluster build", WAIT, UNIT);
             final int leaderIdx = kit.indexOf(leader);
 
-            // Pick a FOLLOWER and put it FIRST in the bootstrap order — if reads were leader-
-            // routed, the first node to serve them would be the leader, not this follower.
+            // Pick a FOLLOWER and put it FIRST in the bootstrap order, so the read's first
+            // hop lands on a non-leader: the NOT_LEADER + hint redirect is what must carry
+            // the read to the leader.
             final int f = (leaderIdx + 1) % kit.nodeCount();
             final List<NodeAddress> followerFirst = new ArrayList<>(allAddresses(kit));
             followerFirst.add(0, followerFirst.remove(kit.indexOf(kit.node(f)))); // f -> position 0
 
-            // Seed through the cache layer itself (client C is read-only here): the value lands
-            // on the leader, then converges to the follower that will serve the read.
+            // Seed through the cache layer itself (client C is read-only here): the value
+            // lands on the leader, then converges across the cluster.
             kit.cache(leaderIdx).put("seed", data()).join();
             final long deadline = System.currentTimeMillis() + UNIT.toMillis(WAIT);
             while (!kit.localHas(f, "seed")) {
@@ -595,12 +597,12 @@ class RemoteCacheClientRedirectAcceptanceTest {
             try (RemoteCacheClient client =
                          new RemoteCacheClient(followerFirst, Duration.ofSeconds(5L))) {
                 final KeyDataOutput got = client.get("seed").join().orElseThrow(
-                        () -> new AssertionError("the seeded key must read back from the first bootstrap node (the follower)"));
+                        () -> new AssertionError("the seeded key must read back (follower-first bootstrap: the NOT_LEADER hint must have carried the read to the leader)"));
                 assertEquals("seed", got.getKey(), "the read must name the key it served");
                 assertArrayEquals(FIELD_VALUE, got.getData().get("field"),
-                        "the follower must serve the converged value byte-exact — local-serving, not leader-fetching");
+                        "the converged value must come back byte-exact (served by the leader after the follower's NOT_LEADER redirect)");
                 assertTrue(client.get("absent").join().isEmpty(),
-                        "an absent key reads as a clean miss from the local follower");
+                        "an absent key reads as a clean miss (the redirect must not fabricate a value)");
             }
         }
     }

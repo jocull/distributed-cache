@@ -1745,8 +1745,8 @@ class RaftNodeBehaviorLeaderInstallSnapshotTest {
             final RaftNodeImpl node = newLeader(raftManager);
             final RaftNodeBehaviorLeader leader = (RaftNodeBehaviorLeader) node.currentReceiver();
 
-            // Same stale-answer shape on the SUCCESS branch (the former TODO at that spot):
-            // a success ack reporting index 1 from a peer that already reported 6. The seed
+            // Same stale-answer shape on the SUCCESS branch: a success ack reporting
+            // index 1 from a peer that already reported 6. The seed
             // models that earlier ack having VERIFIED the tail (the peer accepted entries up
             // to 6 back then), which is what the commit quorum now counts.
             final RecordingConnection follower = new RecordingConnection("follower", new TermIndex(TERM, LAST_INDEX));

@@ -263,8 +263,6 @@ class RaftNodeImpl implements RaftNode {
     }
 
     private List<NodeConnectionOutbound> newTopologyConnections() {
-        // TODO: Optimize.
-        //  New connections could be made in the background and then joined with the main executor thread safely.
         final List<NodeAddress> nodeAddresses = topologyDiscovery.discoverNodes();
         return nodeAddresses.stream()
                 .filter(remoteAddress -> {
@@ -284,8 +282,6 @@ class RaftNodeImpl implements RaftNode {
     }
 
     private NodeConnectionOutbound newConnection(NodeAddress remoteAddress) {
-        // TODO: Optimize.
-        //  New connections could be made in the background and then joined with the main executor thread safely.
         if (hasNodeConnection(remoteAddress)) {
             throw new IllegalStateException("Node " + remoteAddress.getAddress() + " already has a connection");
         }
