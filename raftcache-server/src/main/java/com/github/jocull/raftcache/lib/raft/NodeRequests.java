@@ -26,7 +26,7 @@ class NodeRequests {
             throw new IllegalArgumentException("response class must not be null");
         }
         // Prepare the request's timeout
-        final Executor delayedExecutor = CompletableFuture.delayedExecutor(5, TimeUnit.SECONDS); // TODO: Is this timeout appropriate?
+        final Executor delayedExecutor = CompletableFuture.delayedExecutor(5, TimeUnit.SECONDS);
         final CompletableFuture<Void> requestCancellation = CompletableFuture.runAsync(() -> {
             synchronized (pendingRequests) {
                 final CompletableFuture<?> requestToCancel = pendingRequests.remove(request.getRequestId());
@@ -69,7 +69,6 @@ class NodeRequests {
         synchronized (pendingRequests) {
             pending = pendingRequests.get(response.getRequestId());
             if (pending == null) {
-                // LOGGER.debug("{} State response from {} had no pending request {}", owner.getId(), remoteNodeId, response.getRequestId());
                 return;
             }
         }
