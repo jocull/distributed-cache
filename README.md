@@ -118,7 +118,8 @@ Guarantees and the hard boundary
 - **Apply-then-ack**: an acknowledged write is committed by a majority *and* applied —
   read-your-own-write holds, and no acknowledged write is ever lost.
 - **1 of 3 nodes down, everything works**: the surviving quorum elects a new leader
-  and keeps committing; reads are served from each node's local committed view.
+  and keeps committing; reads are served from the leader's local committed view
+  (a non-leader replies NOT_LEADER with the leader hint, and the client follows it).
 - **Durability is Raft-committed, not disk**: the log is in-memory. A node crash
   loses its unreplicated tail; a *quorum* loss is unrecoverable in software. This is
   a deliberate deferral, not a gap — `OPERATIONS.md` §4 states the boundary.

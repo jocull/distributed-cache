@@ -111,7 +111,7 @@ var client = new RemoteCacheClient(List.of(
 
 // verbs (RemoteCacheClient.java:186-250 — put :186, delete :200, expire :212, get :234)
 CompletableFuture<Void> put    = client.put("k", Map.of("f", new byte[] { 1, 2, 3 }));
-CompletableFuture<Optional<...>> get = client.get("k");   // served by any live node; absent/expired → Optional.empty(), not an error
+CompletableFuture<Optional<...>> get = client.get("k");   // served by the leader (a non-leader replies NOT_LEADER + hint, the client follows); absent/expired → Optional.empty(), not an error
 CompletableFuture<Void> delete = client.delete("k");
 CompletableFuture<Void> expire = client.expire("k", java.time.Duration.ofSeconds(10));
 
@@ -125,9 +125,11 @@ Semantics (`RemoteCacheClient.java:186-250`):
   a majority **and apply** to the state machine (apply-then-acknowledge,
   `RemoteCacheClient.java:176-185`, `DistributedCache.java:27-36`). A completed `put` is
   read-your-own-write-safe.
-- **Read** — served from the answering node's *local* committed-log view
-  (`DistributedCache.java:38-41`); it may lag a very recent commit by milliseconds
-  (`DistributedCache.java:40-41`).
+- **Read** — served by the leader from its *local* committed view: the leader first
+  confirms its commit position to a quorum (read-index, the default), so a read is
+  linearizable and never lags a committed write. A non-leader replies NOT_LEADER + leader
+  hint, and the client follows it. (The in-process `DistributedCache#get` is a separate
+  local-view read that may briefly lag a follower's async apply.)
 - **Retry safety** — `put` is last-writer-wins; `delete`/`expire` on an absent key is a no-op and
   still completes normally (`RemoteCacheClient.java:200-217`, `SCOPE.md:565`). All four verbs are
   therefore **safe to retry blindly** on failure.
@@ -221,9 +223,10 @@ work).
   client's put/get still resolve after re-discovery; the read path specifically by
   `RemoteCacheClientTest.java:462` — a sealed leader death re-elects and the *next* read is
   served by a live node within one call).
-- **Reads are unaffected by a leader change** — they come from each node's local committed view
-  (`DistributedCache.java:38-41`); only leader-dependent ops (writes) stall for the election
-  window.
+- **Reads wait out a leader change like writes** — they are leader-served (a non-leader
+  replies NOT_LEADER + hint), so both stall for the election window; the client's rotation
+  (hint first, then bootstrap order) carries the read to the new leader and it resolves in
+  the same call.
 - **The client self-recovers.** On a `NoLeaderException` the client re-probes the bootstrap set
   (`RemoteCacheClient.java:353-380`). A redirected or dead leader is followed to the hinted node
   (`attemptWrite`, `RemoteCacheClient.java:494-542`) without a full re-discovery. Reads are no

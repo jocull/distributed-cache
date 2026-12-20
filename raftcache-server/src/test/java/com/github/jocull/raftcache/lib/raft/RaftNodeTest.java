@@ -134,7 +134,7 @@ public class RaftNodeTest {
                 return null;
             });
 
-            // Some super hacks to deal with eventual consistency of in-memory leader/followers vs query state
+            // the in-memory node state and the queried view converge asynchronously — poll until they agree
             final AtomicReference<Throwable> lastThrowable = new AtomicReference<>();
             try {
                 assertWithinTimeout("Queried cluster state did not align with node states", 5, TimeUnit.SECONDS, () -> {
