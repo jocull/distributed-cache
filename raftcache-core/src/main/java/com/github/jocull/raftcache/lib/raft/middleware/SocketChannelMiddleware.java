@@ -105,11 +105,9 @@ public class SocketChannelMiddleware implements ChannelMiddleware, AutoCloseable
      * KERNEL retry the SYN for 60–127 s (tcp_syn_retries) — and {@code openChannel} runs on
      * the node's single executor in the auto-reconnect re-dial
      * ({@code RaftNodeImpl#reconnectPeers}), so an unbounded connect freezes the WHOLE node:
-     * heartbeats stop, peer handshakes stall ("introduction still in flight"), pre-vote
-     * replies go late and are dropped — the 2026-12-17 A3 staging, where one staged 2v3
-     * partition held the majority side leaderless for 30+ minutes. 100 ms (A4 trim from
-     * 200, 2026-12-17) is ≫ a healthy in-cluster dial (single-digit milliseconds on the
-     * docker bridge) and ≪ the follower election timeout (150–300 ms,
+     * heartbeats stop, peer handshakes stall, pre-vote replies go late and are dropped.
+     * 100 ms is ≫ a healthy in-cluster dial (single-digit milliseconds on the docker bridge)
+     * and ≪ the follower election timeout (150–300 ms,
      * {@code RaftNodeBehaviorFollower}), so even a failed re-dial dial — at most one per
      * tick ({@code ReconnectPolicy.MAX_DIALS_PER_TICK}) — blocks the node executor too
      * briefly to starve a heartbeat or a pre-vote reply; a {@code SocketTimeoutException}
@@ -136,9 +134,7 @@ public class SocketChannelMiddleware implements ChannelMiddleware, AutoCloseable
      * frame. Bounded backpressure, not the old unbounded blocking write: a healthy peer
      * never makes the caller wait at all (the queue never fills), while a peer that cannot
      * drain (a SIGSTOPped process) costs the caller at most this many milliseconds PER
-     * OVERFLOW FRAME — the raft executor can never wedge for seconds on one stalled peer,
-     * which is exactly the 8.5 s leader freeze captured in the OOP S4 post-mortem
-     * (2026-12-02).
+     * OVERFLOW FRAME — the raft executor can never wedge for seconds on one stalled peer.
      */
     static final long SEND_OFFER_TIMEOUT_MS = 10;
 
@@ -162,8 +158,8 @@ public class SocketChannelMiddleware implements ChannelMiddleware, AutoCloseable
 
     /**
      * Pay the codec's one-time protocol-buffers class-initialization cost HERE, on the setup
-     * thread, before the first wire frame can be encoded (incident 2026-11-29): class
-     * loading + descriptor-pool bootstrap takes a few hundred ms, and if the first
+     * thread, before the first wire frame can be encoded: class loading +
+     * descriptor-pool bootstrap takes a few hundred ms, and if the first
      * KeyData-bearing encode paid it on the node executor thread mid-send-pass, replication
      * stalls long enough for a healthy peer to elect a new leader — failing the in-flight
      * client write. Static init precedes every {@code serialize}, so no hot path ever

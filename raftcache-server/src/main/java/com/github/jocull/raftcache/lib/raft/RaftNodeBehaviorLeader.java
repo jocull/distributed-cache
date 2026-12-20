@@ -75,11 +75,10 @@ class RaftNodeBehaviorLeader extends RaftNodeBehavior {
      * Minimum spacing between re-sends of the SAME in-flight snapshot chunk to a laggard
      * that has not replied yet. {@code sentOffset} only ever moves on a follower reply,
      * so a chunk re-sent without a reply since is byte-for-byte what the wire already
-     * holds: re-sending it at every pacing tick (the 2026-12-02 OOP S4 capture — ~10 full
-     * 64 KB re-sends/sec into a SIGSTOPped peer's full kernel buffer) burns bandwidth and
-     * fills the outbound queue for nothing. A NEW chunk (sentOffset advanced by a reply)
-     * and the first send of a transfer are never paced. Generous on purpose: the follower
-     * only needs ONE copy of a chunk to land, and its offset reply re-anchors the cursor.
+     * holds: re-sending it at every pacing tick burns bandwidth and fills the outbound
+     * queue for nothing. A NEW chunk (sentOffset advanced by a reply) and the first send
+     * of a transfer are never paced. Generous on purpose: the follower only needs ONE copy
+     * of a chunk to land, and its offset reply re-anchors the cursor.
      */
     static volatile long SNAPSHOT_RESEND_PACE_MS = 500;
 
@@ -98,15 +97,11 @@ class RaftNodeBehaviorLeader extends RaftNodeBehavior {
 
     /**
      * Committed entries that may accumulate behind the start point before a
-     * compaction/snapshot fires (SNAPSHOTS.md stage 6b; 2026-12-03 soak RC8).
-     * <p>The 2026-12-03 900 s CHAOS=1 soak captured a per-commit compaction storm:
-     * the old guard ("committed point is strictly past the start point") is re-true
-     * the moment the NEXT entry commits, so every single commit re-ran the snapshot
-     * supplier, re-serialized the payload, re-saved it to disk (atomic write-to-temp +
-     * rename) and re-compacted the log — ~75 times/sec at 200 ops/s (67,893
-     * compactions in 15 min on the leader), all serialized on the single raft executor.
-     * That saturated the 50 ms heartbeat pacing and pushed followers past their
-     * randomized 150–300 ms election timeout: three spurious elections in one run.
+     * compaction/snapshot fires (SNAPSHOTS.md stage 6b; the fix is RC8 in
+     * design/SOAK-POSTMORTEM-2026-12-03.md). The old guard ("committed point is strictly
+     * past the start point") is re-true the moment the NEXT entry commits, so every
+     * commit re-ran the whole snapshot/serialize/save/compact cycle on the single raft
+     * executor, starving heartbeat pacing and pushing followers into spurious elections.
      * <p>Compacting once per {@code COMPACTION_TRIGGER_ENTRIES} newly-committed entries
      * bounds the log between snapshots to a few seconds of history at this workload
      * (512 entries ≈ 2.5 s at 200 ops/s) while leaving laggard catch-up to the replay /
@@ -505,11 +500,9 @@ class RaftNodeBehaviorLeader extends RaftNodeBehavior {
         // any world where the leader's only live connections are clients:
         // (a) the shortcut never fires, so on a single-node cluster with a client attached
         //     nothing ever drives updateCommittedIndex and the write hangs until shutdown
-        //     fails it with NOT_LEADER (captured 2026-12-01, REMOTE-CLIENT-D stage-3 run 1:
-        //     put in flight 11 s, failed 1 ms after the node's failUncommitted); and
+        //     fails it with NOT_LEADER; and
         // (b) the delay min below lands on the client's EPOCH lastEntriesSent -> 0 ms
-        //     reschedule -> ~20k/s heartbeat spin on the single node executor (229,258
-        //     "Heartbeat interval fired" lines in 11.3 s in that same run); on a
+        //     reschedule -> a heartbeat spin on the single node executor; on a
         //     multi-node cluster the same EPOCH pins the pacing of the REAL replicas.
         // updateCommittedIndex() itself is safe with client witnesses in the list: the
         // leader's own tail is always added and the majority is taken over the TOPOLOGY's
@@ -555,10 +548,8 @@ class RaftNodeBehaviorLeader extends RaftNodeBehavior {
 
         // After appending, reset the next heartbeat. Snapshot the reference ONCE: a racing
         // drive's onHeartbeatTimeout can null the field between a passing null check and the
-        // dereference, which NPEs (Captured 2026-11-28: NPE in cancel(boolean) on a null
-        // this.heartbeatTimeout, thrown into the test thread from test:318 — the second field
-        // read saw the concurrent null write). The captured local keeps the check and the cancel
-        // acting on one reference; a stale or null read now just skips the cancel.
+        // dereference, which NPEs. The captured local keeps the check and the cancel acting
+        // on one reference; a stale or null read now just skips the cancel.
         final CompletableFuture<?> scheduledHeartbeat = heartbeatTimeout;
         if (scheduledHeartbeat != null && !scheduledHeartbeat.isDone()) {
             scheduledHeartbeat.cancel(false);
@@ -576,11 +567,9 @@ class RaftNodeBehaviorLeader extends RaftNodeBehavior {
         // pin the min and collapse the reschedule to 0 ms: with a 0 ms delay the single
         // node executor then runs onHeartbeatTimeout -> appendEntries back-to-back,
         // ~100k iterations/s, each logging the wait/pace lines and re-scheduling at 0 ms
-        // again. Captured 2026-12-02 (STRESS-CHAOS.md §9 S6, node-9302-1.log):
-        // 14,487,608 lines / 2.7 GB in 5 min — enough to starve disk I/O and stall the
-        // harness' own log scans (a 15 s election deadline took 4+ min to poll). This
-        // floor costs nothing: the pass above ALREADY retried every stale replica this
-        // cycle (or held it behind the 500 ms snapshot-pace cap), and the next pass —
+        // again, starving disk I/O and the harness' own log scans. This floor costs
+        // nothing: the pass above ALREADY retried every stale replica this cycle (or held
+        // it behind the 500 ms snapshot-pace cap), and the next pass —
         // one full heartbeat period later — retries it again, exactly the heartbeat
         // cadence the 50 ms timeout was chosen for. A healthy acking replica always has
         // a future retry target, so prompt sub-50 ms rescheduling for live replicas is
@@ -744,17 +733,15 @@ class RaftNodeBehaviorLeader extends RaftNodeBehavior {
         // RC8 (2026-12-03 soak): "something to drop" is a THRESHOLD (>=
         // COMPACTION_TRIGGER_ENTRIES newly committed), not a strict positive gap -- the
         // strict "committed > start" test was re-true on the very next commit and drove a
-        // full supplier/serialize/save/compact cycle per commit (~75/sec at 200 ops/s in
-        // the soak), saturating the raft executor and starving heartbeat pacing.
+        // full supplier/serialize/save/compact cycle per commit, saturating the raft
+        // executor and starving heartbeat pacing.
         //
         // Over REPLICAS ONLY (bound connections), the same filter the commit/heartbeat
         // paths above use: an unbound client connection (a wire client that never
         // introduced itself) sits at termIndex (0,0) and never acks, so it would fail the
-        // allMatch below forever and block compaction for the life of the session. That is
-        // exactly what the failed 2026-12-03 soak captured: a steady 200 ops/s client
-        // attached, five compaction events all-run (startup, election storm, teardown),
-        // zero in the 80-minute service window, the log growing to ~167k records and the
-        // O(n) commit/range reads saturating the node.
+        // allMatch below forever and block compaction for the life of the session — the
+        // log then grows unbounded and the O(n) commit/range reads saturate the node
+        // (RC2 in design/SOAK-POSTMORTEM-2026-12-03.md).
         // LIVENESS WITNESS GATE (bug #2, 2026-12-09): the same live-witness filter the
         // commit quorum above uses. A wedged-but-not-EOF'd laggard (half-open TCP, frozen
         // process) otherwise fails the allMatch below forever and blocks compaction for the

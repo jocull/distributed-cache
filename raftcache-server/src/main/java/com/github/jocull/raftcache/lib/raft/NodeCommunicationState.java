@@ -92,9 +92,7 @@ public interface NodeCommunicationState {
      * {@link #isCommitWitness(Instant)}'s window is tuned for. The one "acked recently"
      * signal reads that slowness as "not alive" and kicks a live, progressing peer out of the
      * commit quorum — with the peer's verified position excluded, the leader can no longer
-     * reach its majority and the cluster tears itself apart in elections (the 2026-12-17
-     * two-kill-storm RED: "Witness node-3 is not live (last ack 213 ms ago) - excluding"
-     * directly after "Follower node-3 installed to 16545 - resuming appends"). A peer the
+     * reach its majority and the cluster tears itself apart in elections. A peer the
      * leader is literally exchanging bytes with is, by construction, alive: counting it is
      * safe because the commit quorum counts its VERIFIED position (a real position of the
      * leader's own log, or the epoch, which merely caps the commit), never its self-reported

@@ -88,11 +88,7 @@ public final class WireCodec {
      * the raw {@code KeyDataOutput} payload), purely to pay the one-time cost of the
      * protocol-buffers machinery: the generated message classes are lazily initialized,
      * so the FIRST call that touches any of them pays for class loading and the
-     * descriptor-pool bootstrap — a few hundred ms on a cold JVM (incident 2026-11-29:
-     * the leader's first KeyData-bearing send stalled ~190 ms on the node executor
-     * thread, heartbeats halted, a healthy peer elected a new leader mid-replication
-     * and the in-flight client write failed with
-     * "Stepped down from leader before entry was committed").
+     * descriptor-pool bootstrap — a few hundred ms on a cold JVM.
      *
      * <p>Moves that cost to whichever thread runs it — {@code SocketChannelMiddleware}'s
      * static initializer calls it on setup, before the first wire frame can be encoded —

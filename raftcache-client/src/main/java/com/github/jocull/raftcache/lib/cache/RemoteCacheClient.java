@@ -445,8 +445,7 @@ public final class RemoteCacheClient implements AutoCloseable {
                 // A probe the peer never answered within the budget either never left (silently
                 // dropped on a dead side) or left and never came back: the wire — or the peer
                 // behind it — is suspect. Drop the cached side so the NEXT probe dials fresh,
-                // exactly as the read/write paths do (2026-12-08: a restarted node left a dead
-                // cached side the diagnostics kept re-using, reporting "unreachable" forever).
+                // exactly as the read/write paths do.
                 if (terminalCause(failure) instanceof TimeoutException) {
                     dropSide(target);
                 }
@@ -853,8 +852,7 @@ public final class RemoteCacheClient implements AutoCloseable {
                 // The request went out and never came back within the budget: the wire — or
                 // the peer behind it — is suspect. Drop the cached side so the NEXT attempt
                 // dials a fresh connection instead of re-using one that is wedged behind an
-                // unresponsive peer (2026-12-02 OOP S4: the leader's send path parked behind
-                // a SIGSTOP'd follower, and every retry re-sent down the same clogged channel).
+                // unresponsive peer.
                 dropSide(target);
             }
             throw unwrap(failure);

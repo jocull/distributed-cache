@@ -68,8 +68,7 @@ class RaftNodeBehaviorCandidate extends RaftNodeBehavior {
                 // awaitLeader / at-most-one-leader-per-term mining) keys off exactly
                 // this shape. A boot self-vote (a node whose peer dials failed still
                 // sees a 1-of-1 topology and can legally elect itself) that skipped it
-                // was invisible to that mining: S4 failed 2026-12-02 with a healthy
-                // 9302-led cluster because its boot election took THIS path.
+                // would be invisible to that mining.
                 LOGGER.info("{} Became leader of term {} with {}/{} votes", self.getId(), term, votes.size(), self.clusterTopology.getClusterCount());
             }, self.nodeExecutor);
             return;
