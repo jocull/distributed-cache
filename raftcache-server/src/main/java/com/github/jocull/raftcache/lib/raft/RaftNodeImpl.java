@@ -84,13 +84,11 @@ class RaftNodeImpl implements RaftNode {
     private volatile Function<String, Object> cacheReader = null;
 
     // Auto-reconnect (transport liveness) policy, design/AUTO-RECONNECT-SPEC.md §5.4.
-    // ON BY DEFAULT (A5): bound connections that are not-live (dead, or ack-stale beyond
-    // NOT_LIVE_PERIOD, or stuck in an incomplete handshake) are evicted by the node so they
-    // can be replaced and re-dialed (A1 eviction; A2 re-dial) — a healed split re-links
-    // without operator action. When explicitly set to false the documented "a dead channel
-    // stays dead" behavior is preserved exactly (the leader evicts only dead connections; a
-    // limbo channel — isDead() false but never delivering — is never evicted, the
-    // NETWORKING.md §6.1 gap).
+    // ON BY DEFAULT (A5): not-live links (dead, ack-stale beyond NOT_LIVE_PERIOD, or
+    // stuck-handshake) are evicted so they can be replaced and re-dialed — a healed split
+    // re-links without operator action. Set false to preserve "a dead channel stays dead"
+    // exactly (only dead links evicted; a limbo channel — isDead() false but never
+    // delivering — is never).
     // volatile: set from outside the node executor (the harness / facade), read on it.
     private volatile boolean autoReconnect = true;
     // READ-INDEX (design/READ-INDEX-SPEC.md §5.5): the flag-gated read path. Default true —
@@ -144,14 +142,9 @@ class RaftNodeImpl implements RaftNode {
         // All nodes start in FOLLOWER state until they hear from a leader or start an election
         behavior.close();
 
-        // SEED (SNAPSHOTS.md stage 6b): before the follower begins replaying the log,
-        // re-adopt any snapshot we persisted into the state machine (via the same
-        // SnapshotInstalled event the follower install path publishes, so the
-        // state-machine bridge is the single adopter) and compact the log to that
-        // boundary. The order mirrors an install (S4): adopt first, then compact -- and,
-        // as on the install path, a failed reload leaves the log untouched so no entries
-        // are lost. Runs on the node executor (start() schedules us there), before the
-        // follower behavior is constructed, so no replay has started yet.
+        // SEED (SNAPSHOTS.md stage 6b): adopt the persisted snapshot before the follower
+        // begins replaying the log — before the follower behavior is constructed, so no
+        // replay has started yet (see seedFromSnapshotStore for the order and fallback).
         seedFromSnapshotStore();
 
         // MEMBERSHIP.md stage 2 (restart discriminator): reconstruct the membership map
@@ -208,14 +201,11 @@ class RaftNodeImpl implements RaftNode {
         // MEMBERSHIP.md stage 2: unsubscribe the fold before the executor dies (ordering
         // vs. bus publishers on other nodes), without touching the shutdown block above.
         membershipFold.close();
-        // Close the channels THIS node owns before its executor dies. A node-initiated close
-        // lands the peer's reader in the loop's "shutdown, not failure" path
-        // (SocketChannelMiddleware: EOF / SocketException), so channel recycling no longer
-        // depends on a dispatch into a dying executor throwing RejectedExecutionException at
-        // the delivering reader thread (the former "MEGA WEIRD" teardown path). This runs on
-        // the very task about to shut the pool down, but disconnectFromInternal is idempotent,
-        // swallows close failures, and close() touches only the channel -- not the executor --
-        // so it is safe here while the executor is still alive.
+        // Close the channels THIS node owns before its executor dies: a node-initiated close
+        // lands the peer's reader in the "shutdown, not failure" path (EOF /
+        // SocketException), so channel recycling does not depend on a dispatch into a dying
+        // executor. Safe to run on the very task that shuts the pool: disconnectFromInternal
+        // is idempotent and close() touches only the channel, not the executor.
         final List<NodeConnectionOutbound> connections;
         synchronized (activeConnections) {
             connections = List.copyOf(activeConnections);
@@ -223,10 +213,8 @@ class RaftNodeImpl implements RaftNode {
         for (NodeConnectionOutbound connection : connections) {
             disconnectFromInternal(connection);
         }
-        // stop is TERMINAL: nodeExecutor is created once in the constructor as a one-shot pool,
-        // so after this any later start() re-submits into a shut-down executor and fails. A node
-        // cannot be restarted once stopped -- that is an accepted, deliberate constraint, now
-        // stated here instead of flagged as "MEGA WEIRD".
+        // stop is TERMINAL: nodeExecutor is a one-shot pool, so any later start() re-submits
+        // into a shut-down executor and fails — a node cannot be restarted once stopped.
         nodeExecutor.shutdownNow();
     }
 
@@ -303,22 +291,11 @@ class RaftNodeImpl implements RaftNode {
     }
 
     private NodeConnectionOutbound onNewConnection(ChannelMiddleware.ChannelSide incoming) {
-        // A5 policy fix (design/AUTO-RECONNECT-SPEC.md §8.1, the reach-out liveness
-        // defect): the double-dial reconciliation used to run HERE, at accept time, keyed
-        // on the presented socket address — and a presented address is untrustworthy. The
-        // wire test client presents a NON-target member's address as its own
-        // (ClientBWireServiceTest.openClient), and the B4 production client presents its
-        // OWN bound address: when this node happened to hold a live link to the presented
-        // address, the accept-time close tore down a live CLIENT (its PUT died, 7/7 RED),
-        // and it could equally strand a racing member re-dial. Every incoming is therefore
-        // ACCEPTED now, unconditionally — flag ON or OFF (the flag-OFF shape is the pure
-        // accept, so zero behavior change, spec §5.4).
-        //
-        // The §8.1 reconciliation itself moved to BIND time, where the only trustworthy
-        // identity on the channel is available: the Introduction's sender. See
-        // {@link #reconcileIncomingBind} (invoked from RaftNodeBehavior#onIntroduction):
-        // only a connection that introduces a MEMBER can trigger it, so clients (no
-        // Introduction, unbound) are never closed, never evicted.
+        // Accept unconditionally, never reconcile at accept time: the presented socket
+        // address is untrustworthy (clients can present an address that is not their own),
+        // so keying a close on it would tear down a live client. Reconciliation runs at
+        // BIND time, where the Introduction's sender is the trustworthy identity — see
+        // {@link #reconcileIncomingBind} (design/AUTO-RECONNECT-SPEC.md §8.1).
         LOGGER.debug("{} Incoming connection from {}", id, incoming.getAddress());
         final NodeConnectionOutbound connection = new NodeConnectionOutboundImpl(
                 fnReceiver -> CompletableFuture.runAsync(() -> fnReceiver.accept(behavior), nodeExecutor),
@@ -328,31 +305,28 @@ class RaftNodeImpl implements RaftNode {
     }
 
     /**
-     * A5 policy fix (design/AUTO-RECONNECT-SPEC.md §8.1, the bind-time reconciliation) —
-     * the double-dial race, resolved where the identity is trustworthy: the
-     * {@code presented} address is the member the sender's Introduction names (the
-     * sender of the Introduction is the one fact a channel cannot forge, unlike the
-     * socket address it presented at accept time). Invoked from
+     * §8.1 double-dial reconciliation, run at BIND time where the identity is trustworthy:
+     * {@code presented} is the member the sender's Introduction names, which a channel
+     * cannot forge (unlike the socket address it presented at accept time). Invoked from
      * {@code RaftNodeBehavior#onIntroduction} BEFORE the bind, on the node executor,
      * against this node's existing links to that member:
      * <ul>
-     *   <li>THE LIVE ONE WINS THE BIND: an existing WORKING link (bound, not dead, not
-     *       not-live — {@link #liveConnectionTo}) is kept; the redundant incoming is
-     *       torn down WITHOUT a reply or a bind (the dialer's side then sees EOF, its
-     *       own backoff re-dials, and the pair converges on the live channel — the
-     *       pre-A5 accept-time close, same effect, right key).</li>
-     *   <li>INCOMING SUPERSEDES A NOT-LIVE OUTBOUND: a limbo link to the member (acked
-     *       then silent beyond the not-live period) is torn down so the fresh link —
-     *       which just proved a path — wins the bind ({@link #evictNotLiveConnectionsTo}).</li>
-     *   <li>AN IN-FLIGHT HANDSHAKE NEVER WINS AND IS NEVER EVICTED (the 2026-12-17
-     *       staging ping-pong breaker, pinned in AutoReconnectRedialTest): a
-     *       never-acked, still-handshaking outbound is neither "live" (the bound
-     *       requirement) nor notLive (the never-acked guard) — it is left alone and the
-     *       incoming is accepted alongside it; the pair converges the same bounded way.</li>
+     *   <li>THE LIVE ONE WINS THE BIND: an existing working link ({@link #liveConnectionTo})
+     *       is kept; the redundant incoming is torn down WITHOUT a reply or a bind — the
+     *       dialer's side sees EOF, its own backoff re-dials, and the pair converges on the
+     *       live channel;</li>
+     *   <li>INCOMING SUPERSEDES A NOT-LIVE OUTBOUND: a limbo link to the member is torn down
+     *       so the fresh link — which just proved a path — wins the bind
+     *       ({@link #evictNotLiveConnectionsTo});</li>
+     *   <li>AN IN-FLIGHT HANDSHAKE NEVER WINS AND IS NEVER EVICTED: a never-acked,
+     *       still-handshaking outbound is neither "live" (the bound requirement) nor notLive
+     *       (the never-acked guard) — it is left alone and the incoming is accepted
+     *       alongside it (this is what breaks the re-dial ping-pong, pinned in
+     *       AutoReconnectRedialTest).</li>
      * </ul>
      *
-     * <p>Flag OFF: a no-op returning {@code true} — the pre-existing "incoming is
-     * simply bound, nothing is touched" behavior is preserved exactly (spec §5.4).
+     * <p>Flag OFF: a no-op returning {@code true} — the "incoming is simply bound, nothing
+     * is touched" behavior is preserved exactly (spec §5.4).
      *
      * @return {@code false} when the live one won the bind and the incoming was removed
      *         and closed (the caller must NOT bind or reply); {@code true} when the
@@ -377,13 +351,10 @@ class RaftNodeImpl implements RaftNode {
     /**
      * A link to this address this node can currently USE: not dead and live (not
      * {@code notLive} — the A1 predicate; channel-less test stubs report live via the
-     * interface default). A never-acked, in-flight handshake link counts (its
-     * {@code lastEntriesAcknowledged} is the epoch and the stuck-handshake branch of
-     * {@code notLive} has not yet elapsed), so a handshake in progress already suppresses
-     * a redundant re-dial of the same peer — but only while it is in flight: a handshake
-     * STALLED beyond the not-live period (the A4 half-open re-dial shape) is not usable,
-     * which is what lets the policy schedule the pair's next re-dial instead of blocking on
-     * the zombie forever.
+     * interface default). An in-flight (never-acked) handshake still counts — it
+     * suppresses a redundant re-dial of the same peer mid-handshake; one STALLED beyond
+     * the not-live period no longer does, which is what lets the policy schedule the
+     * pair's next re-dial instead of blocking on the zombie forever.
      */
     private boolean hasUsableConnectionTo(NodeAddress remote) {
         final Instant now = Instant.now();
@@ -403,20 +374,13 @@ class RaftNodeImpl implements RaftNode {
      * A link to this address that counts as LIVE for the §8.1 bind decision: a completed
      * handshake (BOUND — {@code remoteNodeId != null}), not dead, and not notLive.
      *
-     * <p>The bound requirement is the double-dial ping-pong breaker (observed 2026-12-17,
-     * A3 staging): when BOTH sides of a pair re-dial, each side holds its own
-     * never-acknowledged, still-handshaking outbound while the peer's fresh dial arrives as
-     * the incoming. If an in-flight handshake counted as "live", each side closed the
-     * peer's fresh link ("the live one wins the bind") — both links died, both sides
-     * re-dialed, and the pair looped forever without ever completing a handshake. A
-     * never-acked link is not a working link; the incoming — which proves a path the peer
-     * just dialed — is at least as good and is therefore accepted. The in-flight outbound
-     * is left alone (the A1 predicate still protects it from limbo eviction) and either
-     * binds or dies on its own; any duplicate a racing handshake leaves behind is cleaned
-     * by the existing dead/limbo discipline, so the pair converges within one not-live
-     * period + one dial step (bounded, spec §8.1). Note {@link #hasUsableConnectionTo} is
-     * UNCHANGED: an in-flight handshake still counts as usable THERE, suppressing a
-     * redundant re-dial of the same peer mid-handshake.
+     * <p>Bound is the ping-pong breaker: if an in-flight handshake counted as live, a pair
+     * where both sides re-dial would each close the peer's fresh link ("the live one wins
+     * the bind") — both links die, both sides re-dial, and the pair loops forever without
+     * ever completing a handshake. A never-acked link is not a working link; the incoming,
+     * which proves a path the peer just dialed, is accepted alongside it.
+     * (Unlike {@link #hasUsableConnectionTo}, where an in-flight handshake still counts,
+     * suppressing a redundant re-dial of the same peer mid-handshake.)
      */
     private NodeConnectionOutbound liveConnectionTo(NodeAddress remote) {
         final Instant now = Instant.now();
@@ -475,12 +439,8 @@ class RaftNodeImpl implements RaftNode {
             activeConnections.removeIf(c -> c == connection);
         }
         LOGGER.debug("{} Disconnecting from {}", id, remote.getAddress());
-        // close() is an implementation-level teardown kept deliberately off the four-line
-        // NodeConnectionOutbound interface (NodeConnectionOutboundImpl), so connections that
-        // are not real channels -- the test stubs injected into activeConnections to drive
-        // the send path -- have nothing to close and are skipped, not cast to a class they
-        // never were (that cast threw a ClassCastException, WARN-logged, for every stub
-        // when stopInternal walked the list).
+        // close() is off the NodeConnectionOutbound interface: test stubs injected into
+        // activeConnections are not real channels and have nothing to close.
         if (connection instanceof NodeConnectionOutboundImpl impl) {
             try {
                 impl.close();
@@ -493,25 +453,22 @@ class RaftNodeImpl implements RaftNode {
     /**
      * Evicts the connections this node can no longer use, from {@link #activeConnections}:
      * <ul>
-     *   <li>When {@code includeDead} is true, DEAD connections ({@code isDead()}) are always
-     *       evicted — the leader's pre-existing behavior (a dead channel can never deliver, and
-     *       lingering it keeps {@link #hasNodeConnection} reporting "already connected" forever
-     *       and its stale tail poisons a new snapshot transfer — S6).</li>
-     *   <li>When the auto-reconnect policy is ON, bound connections that are NOT-LIVE
-     *       (dead, or that have acknowledged and then gone silent beyond
+     *   <li>when {@code includeDead} is true, DEAD connections ({@code isDead()}) are always
+     *       evicted — a dead channel can never deliver, and lingering it keeps
+     *       {@link #hasNodeConnection} reporting "already connected" forever and its stale
+     *       tail poisons a new snapshot transfer (S6);</li>
+     *   <li>when the auto-reconnect policy is ON, NOT-LIVE links (ack-stale beyond
      *       {@code NodeConnectionOutboundImpl.NOT_LIVE_PERIOD} — the defect-#8 "limbo" shape)
-     *       are evicted too, so the {@link #newConnection} "already has a connection" guard is
-     *       unblocked and the channel can be replaced. Unbound (B4 wire client) connections
-     *       ({@code remoteNodeId == null}) are always excluded — they are not raft peers and
-     *       their liveness is the client's own business (spec §8.5).</li>
+     *       and stuck-handshake links (a dial whose Introduction never completed) are
+     *       evicted too, so the {@link #newConnection} "already has a connection" guard is
+     *       unblocked and the channel can be replaced. The B4 wire client is the one
+     *       exception: it never sends an Introduction, so it never matches (spec §8.5).</li>
      * </ul>
      *
-     * <p>When the policy is OFF and {@code includeDead} is false, this is a NO-OP (nothing is
-     * evicted), so a default-OFF node's behavior is unchanged on every call site — the
-     * flag-OFF zero-behavior-change guarantee (spec §5.4). Removal mirrors
-     * {@link #disconnectFromInternal}: drop under the list monitor, close OUTSIDE it, with the
-     * same instanceof guard so channel-less test stubs tear down cleanly. Returns the evicted
-     * connections (already removed and closed).
+     * <p>Policy OFF and {@code includeDead} false: a NO-OP, the flag-OFF zero-behavior-change
+     * guarantee (spec §5.4). Removal mirrors {@link #disconnectFromInternal}: drop under the
+     * list monitor, close OUTSIDE it, instanceof guard for channel-less stubs. Returns the
+     * evicted connections (already removed and closed).
      */
     /* package-private-for-test */ List<NodeConnectionOutbound> evictUnusableConnections(boolean includeDead) {
         final boolean policyOn = autoReconnect;
@@ -557,40 +514,28 @@ class RaftNodeImpl implements RaftNode {
     /**
      * A2 (design/AUTO-RECONNECT-SPEC.md §5.3): one tick of the re-dial policy, called right
      * after {@link #evictUnusableConnections} from the SAME two existing ticks (the
-     * leader's send pass, the follower's election timeout) — no new timer, no new thread
-     * (spec A4), and the eviction that unblocks the re-dial (A1) runs in the same task, so
-     * the "already has a connection" guard is already clear when we dial.
+     * leader's send pass, the follower's election timeout) — no new timer, no new thread,
+     * and the eviction that unblocks the re-dial runs in the same task, so the "already has
+     * a connection" guard is already clear when we dial.
      *
-     * <p>Flag OFF (the default): a NO-OP — no policy, no dials; the documented "a dead
-     * channel stays dead" behavior and every existing assertion are unchanged (spec §5.4).
+     * <p>Flag OFF: a NO-OP — no policy, no dials (the flag-OFF zero-behavior-change
+     * guarantee, spec §5.4). Flag ON: for every registered peer this node has no USABLE link
+     * to (an in-flight handshake counts, so a handshake in progress never gets a redundant
+     * dial), the policy's per-peer backoff decides whether a re-dial is DUE now (100 ms base
+     * → 2 s cap, jitter). A usable link to a peer RESETS its backoff slot: a healed pair is
+     * never re-dialed while its link holds, and a LATER loss of it starts the ramp at the
+     * base again, not the cap.
      *
-     * <p>Flag ON: for every registered peer this node has no USABLE link to (no
-     * non-dead, live connection — an in-flight handshake counts, so a handshake in
-     * progress never gets a redundant dial), the policy's per-peer backoff decides
-     * whether a re-dial is DUE now (100 ms base → 2 s cap, jitter). A dial to a peer that
-     * is genuinely down fails (connection refused, or the 3 s handshake budget) and costs
-     * EXACTLY one dial per backoff step — bounded, and with no "is the peer down?" oracle
-     * (spec §5.3: a killed peer and a split peer are indistinguishable from the ack
-     * signal). A usable link to a peer RESETS its backoff slot: a healed pair is never
-     * re-dialed while its link holds (the stop condition), and a LATER loss of it starts
-     * the ramp at the base again, not the cap.
+     * <p>A dial to a peer that is genuinely down fails and costs EXACTLY one dial per
+     * backoff step — no "is the peer down?" oracle (spec §5.3: a killed peer and a split
+     * peer are indistinguishable from the ack signal).
      *
-     * <p>Runs on the node executor (both call sites do), so {@link #newConnection} is
-     * safe here exactly as in {@code connectWithTopology}. Each dial blocks this task for
-     * at most the CONNECT budget ({@code SocketChannelMiddleware.CONNECT_TIMEOUT_MS},
-     * 100 ms) plus, only for a peer that accepts but stalls, the 3 s handshake budget —
-     * the same established bootstrap discipline as {@code NodeMain}'s explicit
-     * {@code connectTo}, and the spec's accepted cost ("one handshake per not-live peer
-     * per backoff step, ≤ 3 s budget"). Two bounds keep the executor from freezing (the
-     * OOP S4 8.5 s leader freeze, and the 2026-12-17 A3 staging, where an UNBOUNDED
-     * connect to a DROP-partitioned peer kernel-retried for minutes and starved
-     * heartbeats, handshakes, and pre-vote replies on a healthy node — spec A4's
-     * "zero steady-state cost" pin in its blocking form): the connect budget is ≪ the
-     * follower election timeout (150–300 ms), so even a failed dial cannot delay a
-     * heartbeat past an election; and the policy's fan-out cap
-     * ({@code ReconnectPolicy.MAX_DIALS_PER_TICK}) dials at most ONE peer per tick, so a
-     * tick never stacks several of those blocks back to back (a tick with several
-     * due-but-down peers dials exactly one, and the rest stay due for the next ticks).
+     * <p>Two bounds keep the executor from freezing (spec A4, pinned in
+     * AutoReconnectSteadyStateGuardTest): the connect budget (100 ms) is well under the
+     * follower election timeout, so even a failed dial cannot delay a heartbeat past an
+     * election (the 3 s handshake budget applies only to a peer that accepts and stalls);
+     * and the fan-out cap ({@code ReconnectPolicy.MAX_DIALS_PER_TICK}) dials at most ONE
+     * peer per tick, so a tick never stacks several of those blocks back to back.
      *
      * @return the connections established by this tick (empty when the flag is OFF or no
      *         re-dial is due)
@@ -616,12 +561,10 @@ class RaftNodeImpl implements RaftNode {
                 LOGGER.debug("{} Re-dial of {} skipped - the existing link wins the bind: {}",
                         id, remote.getAddress(), e.getMessage());
             } catch (final Throwable t) {
-                // A dial to a genuinely DOWN peer fails (connection refused, or the 3 s
-                // handshake budget elapses). That is exactly the cost the policy budgets —
-                // "one dial per backoff step" (spec §5.3): no oracle, no retry storm. The
-                // slot the tick already scheduled gates the next attempt. It must NOT
-                // propagate: this tick runs inside the leader's heartbeat / the follower's
-                // election-timeout task, and an escape would kill the rescheduling loop.
+                // Expected cost of a down peer (one dial per backoff step, spec §5.3). It
+                // must NOT propagate: this tick runs inside the leader's heartbeat / the
+                // follower's election-timeout task, and an escape would kill the
+                // rescheduling loop.
                 LOGGER.warn("{} Re-dial of {} failed (the peer is down or unreachable; the backoff schedules the next attempt): {}",
                         id, remote.getAddress(), t.toString());
             }
@@ -790,24 +733,19 @@ class RaftNodeImpl implements RaftNode {
 
     @Override
     public CompletableFuture<Optional<StateResponse>> getLeader() {
-        // JEPSEN.md §6 hardening (2026-12-09): the leader query is PEER-TOLERANT. It fans
-        // out the same StateRequest poll as getClusterNodeStates(), and a single
-        // non-responding connection — a killed peer still sitting in activeConnections, or
-        // a client side that never answers a StateRequest at all — is simply absent from
-        // the answers; the leader is resolved from the responders (plus our own state,
-        // exactly as before).
+        // PEER-TOLERANT (JEPSEN.md §6 hardening, 2026-12-09): the leader query is the same
+        // StateRequest fan-out as getClusterNodeStates(); a non-responding connection — a
+        // killed peer still sitting in activeConnections, or a client side that never
+        // answers a StateRequest — is simply absent from the answers, and the leader is
+        // resolved from the responders (plus our own state).
         //
-        // EAGER SETTLE (S1 canary fix, 2026-12-09): the query completes the MOMENT any
-        // responder reports LEADER, instead of the old allOf() gate that held the answer
-        // hostage to the SLOWEST fanned-out future. That gate is exactly what stalled the
-        // S1 canary: the follower's NOT_LEADER reply (with its leader hint) only left the
-        // node after the killed peer's 5 s request timeout fired, outliving the client's
-        // 5 s read budget. A leader answer IS the answer — it is unique per term; the
-        // highest-term one seen settles (a stale self-proclaimed leader is at worst a
-        // wasted redirect: its read cannot commit without quorum, and the client rotates
-        // on the typed failure, exactly as before). Only when NO responder is a leader do
-        // we wait for every future to settle (each bounded by the 5 s request timeout)
-        // and resolve empty.
+        // EAGER SETTLE (S1 canary fix): the moment any responder reports LEADER we settle —
+        // holding the answer hostage to the slowest fanned-out future is what stalled the
+        // canary read behind a killed peer's 5 s request timeout. A leader answer is unique
+        // per term; the highest-term one seen wins (a stale self-proclaimed leader is at
+        // worst a wasted redirect: it cannot commit without quorum, and the client rotates
+        // on the typed failure). Only when NO responder is a leader do we wait for every
+        // future to settle (each bounded by the 5 s request timeout) and resolve empty.
         return CompletableFuture.completedFuture(null)
                 .thenComposeAsync(_void -> {
                     final StateResponse self = behavior.getStateResponse(new StateRequest());
