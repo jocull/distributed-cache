@@ -126,7 +126,11 @@ liveness gap is the one that was measured to be the worse.
 **Leader catches up the committed prefix before serving (the safety-only,
 no-persistence variant).** On becoming leader, the leader queries all peers
 for their committed points, fetches up to the max from the holder, and serves
-reads only after. **Considered, not adopted.** It closes #7 (the behind leader
+reads only after. **Considered as an F2 alternative; now a standalone spec** —
+`design/LEADER-CATCHUP-SPEC.md` (flag-gated, pending sign-off) — because it
+closes #7 in the reachable-holder shape with no disk writes and no §8.6
+livelock. As an *F2 alternative* it is the weaker option, and the comparison
+stands: it closes #7 (the behind leader
 pulls E from n1/n4 before serving) with no per-node persistence and without the
 §8.6 livelock (the leader stays leader rather than stepping down). But it is
 bounded by the same reachability limit that bounds F2 for the disk-death / H2
