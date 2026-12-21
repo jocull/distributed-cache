@@ -1,6 +1,7 @@
 # Leader catch-up on takeover (spec)
 
-**Status:** SPEC — **PROPOSED** (not implemented; pending user sign-off). A
+**Status:** SPEC — **APPROVED** (sign-off 2026-12-21; the five design decisions
+are recorded in §11). Not yet implemented. A
 no-persistence, no-disk-write fix for the defect-#7 read-staleness shape,
 complementary to (not a substitute for) Follow-up #2 (the durable log). It
 closes #7 in the **reachable-holder** shape — the shape `endurance-storm`
@@ -59,10 +60,14 @@ On takeover, let the leader's committed index be `C`. Query all peers; let
 itself).
 
 - **If `M > C`:** fetch log entries `[C+1 .. M]` from a reachable peer that
-  holds them, append to the in-memory log (replacing any conflicting
-  uncommitted entries at those indices — committed data wins; the existing
-  `RaftLogs` conflict-replacement handles it), advance the committed index to
-  `M`, then serve.
+  holds them. First `RaftLogs.rollback()` — discard the leader's own uncommitted
+  records beyond `C` (never client-acked; committed data wins). Then append the
+  fetched range and advance committed to `M` through the full `commit()` →
+  `LogsCommitted` → `notifyCommitted()` sequence, then serve. The append-path
+  ISE guard holds by commit monotonicity (committed terms are non-decreasing
+  along the log), so no term-axis exception arises; if that invariant were ever
+  broken the append fails loudly, not silently. Client writes arriving during
+  the window are refused retryable (write-gate, §4).
 - **If no reachable peer is above `C` (`M == C`):** serve what the leader has.
 
 Two notes:
@@ -91,18 +96,36 @@ before its election); no new entry is created and no term changes.
 - **Hook point:** `RaftNodeImpl#convertToLeader` (the role swap), before the
   leader's first read is served. The catch-up runs once, on the node executor,
   before the read path (`serveReadIndex`) is enabled for this term.
-- **Two new wire directions** (neither exists today — the leader sends,
-  followers receive; this adds the reverse):
-  - **Committed-point query** — a read-only RPC returning a peer's committed
-    `TermIndex`. Side-effect-free on the responder: no term bump, no vote
-    burned, no state change. (The committed point is already on the wire in
-    `VoteResponse` field 2, `RaftNodeBehaviorFollower:314` — this generalizes
-    it to a dedicated, side-effect-free query.)
-  - **Log-fetch** — the leader requests log entries `[C+1 .. M]` from a holder;
-    the holder serves them from its in-memory log (read-only on the holder
-    side).
+- **Gate the takeover window:** the behavior holds a `catchUpFuture`. Client
+  writes arriving during the window are refused retryable (write-gate) — this
+  is what keeps the fetch's appends from colliding with freshly appended local
+  proposals (a local proposal can carry a term the fetched entry does not
+  exceed, which the append guard ISEs on). Reads chain behind the future
+  (`thenCompose`), so a read arriving mid-catch-up waits — bounded by the
+  request timeout — instead of serving stale. A failed/timed-out catch-up
+  completes the future; reads then proceed with the leader's own `C`
+  (documented residual).
+- **Wire directions:**
+  - **Committed-point query: reuse `StateRequest`/`StateResponse`** — no new
+    wire types. `StateResponse` already carries the committed `TermIndex`
+    (proto field 6) and the responder path (`getStateResponse`) is a pure read
+    in every behavior — no term bump, no vote, no state change — so the §8.6
+    standing rule holds by construction. The fan-out + 5 s request-timeout
+    correlation already exists (`getClusterNodeStates` shape).
+  - **Log-fetch: one new request/response pair** — the only new wire types
+    (`WireMessage` variants appended at 25/26; field numbers 1–24 frozen). The
+    leader requests `[C+1 .. M]`; the holder serves them from its in-memory log
+    (read-only on the holder side) and reports honestly what it served (its
+    snapshot boundary + committed point).
   Both are bounded (one query fan-out, one contiguous fetch) and happen once
   per takeover.
+- **Compaction edge:** a holder whose snapshot boundary is past `C` cannot serve
+  `[C+1 .. M]` from its log. The catch-up advances committed to `M` only when a
+  reachable holder covered the full range; otherwise it logs, emits a metric
+  line, and proceeds with its own `C` (the documented-residual class).
+  Inverse-InstallSnapshot (snapshot-based catch-up) is the proper fix for that
+  residual — a follow-up trigger if the endurance gate shows compacted holders
+  hitting it.
 - **Apply/commit:** the fetched entries are appended to `RaftLogs` and the
   committed index advanced to `M`. Because they are committed entries, the
   bridge applies them to the state machine exactly as a normal commit would —
@@ -137,7 +160,10 @@ before its election); no new entry is created and no term changes.
 - Unit (object-level, PassThru): a lagging leader elected by a minority of
   wiped nodes, with a reachable higher-committed holder, catches up and serves
   the committed value; with no reachable higher-committed holder, proceeds and
-  serves what it has (the documented residual).
+  serves what it has (the documented residual). Plus the collision discriminator:
+  the lagging leader holds an uncommitted local record beyond `C` at a term the
+  fetched entries do not exceed — truncate-first adoption must still land the
+  committed range (the old conflict-replacement claim ISEs there).
 - Integration (real wire, 3-node and 5-node): re-run the #7 shape (2/5 holders,
   3/5 wiped) and assert no stale read after a committed write; assert no lost
   writes; assert one leader.
@@ -156,11 +182,18 @@ unchanged, with no throughput regression. Then flip default ON and record the
 closeout. This keeps the protocol change reversible and isolated, consistent
 with the AUTO-RECONNECT / READ-INDEX rollout.
 
+Catch-up-ON leaders emit the new fetch frames, which un-upgraded peers cannot
+use; **ON requires an upgraded fleet.** Rollout order: upgrade the fleet first
+(flag OFF everywhere = zero behavior change), then flip per node. An ON leader
+fetching from an un-upgraded holder gets no usable response and degrades to the
+proceed path (logged) — degradation, not a torn connection.
+
 ## 9. Risks / open questions
 
-- **Two new wire directions** (query + fetch) are the main implementation
-  surface. They must stay side-effect-free on the responder (no term bump, no
-  vote, no state change) to avoid re-introducing an §8.6-shaped refusal.
+- **One new wire pair (fetch)** is the main implementation surface; the query
+  reuses the existing state probe. Both must stay side-effect-free on the
+  responder (no term bump, no vote, no state change) to avoid re-introducing an
+  §8.6-shaped refusal.
 - **Concurrent takeover:** the catch-up runs once, on the node executor,
   before the read path is enabled for the term; a mid-catch-up step-down
   (higher term observed) must discard the in-progress fetch and let the new
@@ -176,3 +209,28 @@ with the AUTO-RECONNECT / READ-INDEX rollout.
 - `ENDURANCE-EXTREME-WGL-POSTMORTEM-2026-12-14.md` §8.6 (the standing rule).
 - `READ-INDEX-SPEC.md` (the read path this gates).
 - `JEPSEN.md` §6–7 (read model, defect ledger).
+
+## 11. Recorded decisions (sign-off 2026-12-21)
+
+1. **The query reuses `StateRequest`/`StateResponse`** — no new wire types for
+   the committed-point query. The committed point is already on the wire
+   (`StateResponse` field 6) and the responder path is a pure read in every
+   behavior, so the §8.6 rule holds by construction.
+2. **Conflict handling is truncate-first, not conflict-replacement.** The
+   original claim (existing `RaftLogs` conflict-replacement handles colliding
+   uncommitted entries) is only true for strictly-higher-term collisions; the
+   same-or-lower-term case ISEs. Takeover instead does `rollback()` (discard
+   uncommitted garbage beyond `C`), then appends the fetched range — correct
+   under every term configuration by commit monotonicity, failing loudly if
+   that invariant is ever broken.
+3. **The takeover window is write-gated and read-gated.** Writes are refused
+   retryable until the catch-up settles (kills the racing-proposal collision
+   class); reads chain behind a `catchUpFuture` — no new threading, bounded by
+   the existing request timeout.
+4. **Compaction edge: honest reporting + documented residual.** The fetch
+   responder reports its served range; committed advances to `M` only on full
+   coverage, else proceed-with-`C` (logged + metric). Inverse-InstallSnapshot
+   is the follow-up trigger, not in scope.
+5. **Mixed-version: default-OFF flag; ON requires an upgraded fleet.** Fetch
+   frames from an ON leader are unusable by old peers → degrade to the proceed
+   path, logged.
