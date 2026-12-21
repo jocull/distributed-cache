@@ -108,6 +108,35 @@ hollow after mass restart), self-livelocked (~20k terms, −62% throughput), and
 exactly the §8.6 shape that "can never expire, so it is a liveness bomb under
 mass restart".
 
+**Candidate step-down on the observed committed point (the "n2 cancels on
+rejection" shape).** The candidate wins, reads a voter's higher committed point
+out of the `VoteResponse` (wire field 2, populated on both grant and deny —
+`RaftNodeBehaviorFollower:314`), and steps down. **Not adopted — already built
+and removed.** This is the former BUG-4 gate, recorded in the candidate's own
+vote path (`RaftNodeBehaviorCandidate:177-186`: "A post-majority step-down …
+livelocked the cluster (observe-based refusal after winning) and has been
+removed"). It is the §8.6 shape: a refusal keyed on an observation (the voter's
+committed point) that never expires, because it is real data the voter holds.
+Under mass restart the best node is a *follower* (it holds the data but waits
+for a leader); the low-state candidates keep winning out of rubber-stamp votes
+and stepping down, and nobody leads — an election storm. It is implementable on
+the current wire, but it trades a safety gap for a liveness gap, and the
+liveness gap is the one that was measured to be the worse.
+
+**Leader catches up the committed prefix before serving (the safety-only,
+no-persistence variant).** On becoming leader, the leader queries all peers
+for their committed points, fetches up to the max from the holder, and serves
+reads only after. **Considered, not adopted.** It closes #7 (the behind leader
+pulls E from n1/n4 before serving) with no per-node persistence and without the
+§8.6 livelock (the leader stays leader rather than stepping down). But it is
+bounded by the same reachability limit that bounds F2 for the disk-death / H2
+shape (holders down → it cannot fetch, and either blocks the read — liveness —
+or serves stale — safety), and it does nothing for the durability invariant
+(no lost writes) or the H2 total-loss stage. F2 supplies the data *to the
+acker* (durable in the acker), the premise both the safety and the durability
+invariants need; this variant supplies it only to the leader, only on takeover,
+only while a holder is reachable.
+
 **The WAL restores the premise instead of adding a gate:** after replay, the
 node's log and committed reference are what the node **holds**, so the
 *unchanged* vote rule is the enforcement. A node that lost its WAL (or never
@@ -288,10 +317,46 @@ the checker, client, nemesis, and `negctl`.
 
 The hot path gains one buffered append + flush per replication batch (follower)
 and per submit (leader), plus one commit record per commit advance. Flush ≠
-fsync (page cache). The 2026-12-16 re-run proved the earlier collapse was
-election churn, not disk I/O — but because that distinction cost a 75-minute
-run to learn, **acceptance criterion A3 is an explicit throughput guard**
-(§6).
+fsync (page cache) — the write lands in the OS page cache at memory speed, and
+`force()` (the physical-disk write) is default OFF, scoped to "survives
+process/container restart" (the nemesis is `docker kill`, whose page cache
+survives), not host crash. That per-batch flush-before-ack is the *minimum* I/O
+the §3 invariant allows: the durability point is the ack, so the flush must
+precede it, and deferring it past the ack is the §4 commit-time-only rejection;
+the physical-disk writeback is background and asynchronous, not on the hot path
+— so F2 adds no hot-path disk I/O. The 2026-12-16 re-run proved the earlier
+collapse was election churn, not disk I/O — but because that distinction cost a
+75-minute run to learn, **acceptance criterion A3 is an explicit throughput
+guard** (§6). Note the page cache *delays* the physical write, it does not
+remove it: on media with a finite write budget (SD card, consumer flash) the
+deferred writeback still burns PE cycles, so the binding budget there is total
+bytes-written, not hot-path I/O — see §5.10.
+
+### 5.10 Design consideration: write endurance of the deployment target
+
+Not all disks are meant to be write-heavy. The page cache delays physical
+writeback; it does not remove it. On media with a finite write budget (SD
+card, consumer flash) total bytes written over the device's life is a
+first-order constraint, and F2's pattern — continuous small appends per
+replication batch plus a bursty suffix-rewrite per compaction (write to temp
++ rename, the `FileSnapshotStore` precedent) — is among the heaviest an
+append-only store has. The §5.9 answer is therefore correct for *latency* but
+not for *wear*: on such media the binding budget is total bytes written, and
+the mechanism that protects against restart loss also accelerates the
+disk-death failure F2 does not protect against.
+
+Consequences for the design:
+
+- The F2 vs. safety-only-variant (§4) choice is partly a function of the
+  target's endurance, not only of the invariant: on high-endurance storage the
+  write cost is negligible; on low-endurance media it may dominate the
+  device's life, and the trade shifts toward the no-per-node-write variant.
+- A ring-buffer WAL (instead of truncation-rewrite) removes the heaviest
+  pattern, the rewrite burst; that is the preferred store shape on any
+  constrained medium.
+- On a specific target, compare measured bytes-written/day at the real
+  workload to the medium's endurance rating before committing — the number,
+  not the hardware label, decides.
 
 ## 6. GOALS — implementation (the #7 closeout)
 
