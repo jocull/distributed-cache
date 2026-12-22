@@ -18,6 +18,8 @@ import com.github.jocull.raftcache.lib.raft.messages.FailoverResponse;
 import com.github.jocull.raftcache.lib.raft.messages.InstallSnapshot;
 import com.github.jocull.raftcache.lib.raft.messages.InstallSnapshotResponse;
 import com.github.jocull.raftcache.lib.raft.messages.Introduction;
+import com.github.jocull.raftcache.lib.raft.messages.LogFetchRequest;
+import com.github.jocull.raftcache.lib.raft.messages.LogFetchResponse;
 import com.github.jocull.raftcache.lib.raft.messages.PreVoteRequest;
 import com.github.jocull.raftcache.lib.raft.messages.PreVoteResponse;
 import com.github.jocull.raftcache.lib.raft.messages.StateRequest;
@@ -859,6 +861,15 @@ class RaftNodeBehaviorReadIndexTest {
 
         @Override
         public void sendFailoverResponse(FailoverResponse response) {
+        }
+
+        @Override
+        public CompletableFuture<LogFetchResponse> sendLogFetchRequest(LogFetchRequest request) {
+            return CompletableFuture.completedFuture(null);
+        }
+
+        @Override
+        public void sendLogFetchResponse(LogFetchResponse response) {
         }
 
         // -- NodeCommunicationState: the witness/liveness seams the round reads.

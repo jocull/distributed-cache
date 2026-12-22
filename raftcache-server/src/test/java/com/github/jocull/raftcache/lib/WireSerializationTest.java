@@ -24,6 +24,8 @@ import com.github.jocull.raftcache.lib.raft.messages.FailoverStatus;
 import com.github.jocull.raftcache.lib.raft.messages.InstallSnapshot;
 import com.github.jocull.raftcache.lib.raft.messages.InstallSnapshotResponse;
 import com.github.jocull.raftcache.lib.raft.messages.Introduction;
+import com.github.jocull.raftcache.lib.raft.messages.LogFetchRequest;
+import com.github.jocull.raftcache.lib.raft.messages.LogFetchResponse;
 import com.github.jocull.raftcache.lib.raft.messages.PreVoteRequest;
 import com.github.jocull.raftcache.lib.raft.messages.PreVoteResponse;
 import com.github.jocull.raftcache.lib.raft.messages.Request;
@@ -465,12 +467,13 @@ class WireSerializationTest {
 
     @Test
     void closedWireSetMatchesTheEnvelopeVariants() throws Exception {
-        // (1) The envelope is a closed set of exactly 24 variants, field numbers 1..24 —
+        // (1) The envelope is a closed set of exactly 26 variants, field numbers 1..26 —
         // this pin freezes the numbering a cross-language sender (the Task 2 client)
         // would rely on. 22 (cache_flush_request) was added by FLUSHALL (2026-12-07);
-        // 23/24 (failover_request/failover_response) by FAILOVER (2026-12-08).
+        // 23/24 (failover_request/failover_response) by FAILOVER (2026-12-08);
+        // 25/26 (log_fetch_request/log_fetch_response) by LEADER-CATCHUP (2026-12-21).
         WireMessage.MessageCase[] variants = WireMessage.MessageCase.values();
-        assertEquals(25, variants.length, "MESSAGE_NOT_SET + 24 frozen variants");
+        assertEquals(27, variants.length, "MESSAGE_NOT_SET + 26 frozen variants");
         Map<WireMessage.MessageCase, Integer> expected = new java.util.EnumMap<>(WireMessage.MessageCase.class);
         expected.put(WireMessage.MessageCase.ACKNOWLEDGE_ENTRIES, 1);
         expected.put(WireMessage.MessageCase.ANNOUNCE_CLUSTER_TOPOLOGY, 2);
@@ -496,7 +499,9 @@ class WireSerializationTest {
         expected.put(WireMessage.MessageCase.CACHE_FLUSH_REQUEST, 22);
         expected.put(WireMessage.MessageCase.FAILOVER_REQUEST, 23);
         expected.put(WireMessage.MessageCase.FAILOVER_RESPONSE, 24);
-        assertEquals(24, expected.size());
+        expected.put(WireMessage.MessageCase.LOG_FETCH_REQUEST, 25);
+        expected.put(WireMessage.MessageCase.LOG_FETCH_RESPONSE, 26);
+        assertEquals(26, expected.size());
         for (WireMessage.MessageCase variant : variants) {
             if (variant == WireMessage.MessageCase.MESSAGE_NOT_SET) {
                 continue;
@@ -552,13 +557,24 @@ class WireSerializationTest {
                 new FailoverRequest(),
                 new FailoverResponse(new FailoverRequest(), FailoverStatus.INITIATED),
                 new FailoverResponse(new FailoverRequest(), FailoverStatus.ALREADY_LEADER),
-                new FailoverResponse(new FailoverRequest(), FailoverStatus.REJECTED))) {
+                new FailoverResponse(new FailoverRequest(), FailoverStatus.REJECTED),
+                // LEADER-CATCHUP (2026-12-21): the fetch pair (variants 25/26) — the
+                // committed prefix the leader is missing and the holder's honest reply
+                // (covered true with its entries, or covered false when it compacted
+                // the range away — each coverage shape gets its own frame).
+                new LogFetchRequest(new TermIndex(1, 41), new TermIndex(2, 45)),
+                new LogFetchResponse(new LogFetchRequest(new TermIndex(1, 41), new TermIndex(2, 45)), true,
+                        List.of(new AppendEntries.RaftLog(new TermIndex(1, 42),
+                                new KeyDataInput("k", Map.of("f", new byte[]{1})))),
+                        new TermIndex(2, 45)),
+                new LogFetchResponse(new LogFetchRequest(new TermIndex(1, 41), new TermIndex(2, 45)), false,
+                        List.of(), new TermIndex(2, 40)))) {
             Object back = WireCodec.deserialize(WireCodec.serialize(frame));
             assertEquals(frame.getClass(), back.getClass(),
                     frame.getClass().getName() + " must round-trip to its exact class");
-            // The envelope's type tag must be a valid frozen variant (no drift outside 1..24).
+            // The envelope's type tag must be a valid frozen variant (no drift outside 1..26).
             int number = WireMessage.parseFrom(WireCodec.serialize(frame)).getMessageCase().getNumber();
-            assertTrue(number >= 1 && number <= 24,
+            assertTrue(number >= 1 && number <= 26,
                     frame.getClass().getName() + " must carry a valid envelope tag, got " + number);
         }
         // The 1:1 wire value mapping pins (field values, not just the class): the request's

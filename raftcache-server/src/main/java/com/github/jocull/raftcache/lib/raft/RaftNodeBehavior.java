@@ -7,6 +7,7 @@ import com.github.jocull.raftcache.lib.topology.NodeIdentifier;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
+import java.util.ArrayList;
 import java.util.List;
 import java.util.Optional;
 import java.util.concurrent.CompletableFuture;
@@ -355,6 +356,43 @@ abstract class RaftNodeBehavior implements NodeCommunicationReceiver {
     public void onStateRequest(NodeConnectionOutbound sender, StateRequest stateRequest) {
         final StateResponse response =getStateResponse(stateRequest);
         sender.sendStateResponse(response);
+    }
+
+    // LEADER-CATCHUP (2026-12-21, LEADER-CATCHUP-SPEC.md §8.6): serve the requested
+    // committed range read-only. No term bump, no vote, no state change — the handler
+    // touches only the in-memory log's read surface, so it is safe in every role and
+    // re-entrant with an in-flight AppendEntries (the synchronized reads serialize on
+    // the log lock, then release before any mutation could run).
+    @Override
+    public void onLogFetchRequest(NodeConnectionOutbound sender, LogFetchRequest request) {
+        final LogFetchResponse response = getLogFetchResponse(request);
+        sender.sendLogFetchResponse(response);
+    }
+
+    LogFetchResponse getLogFetchResponse(LogFetchRequest request) {
+        final long fromIndex = request.getFrom().getIndex();
+        final long toIndex = request.getTo().getIndex();
+        final TermIndex start = self.logs.getStartTermIndex();
+        final TermIndex committed = self.logs.getCommittedTermIndex();
+        // The holder serves [from..to] only if the whole range is present content AND
+        // already committed: the start seed (epoch or snapshot boundary) is never served
+        // as content, so the boundary must sit strictly BELOW `from` — a boundary at or
+        // past `from` means the holder compacted the range away (the §11.4 compaction
+        // edge: answer covered=false and let the leader degrade).
+        final boolean covered = start.getIndex() < fromIndex && committed.getIndex() >= toIndex;
+        final List<AppendEntries.RaftLog> entries = new ArrayList<>();
+        if (covered) {
+            final long count = toIndex - fromIndex + 1;
+            for (RaftLog<?> record : self.logs.getLogRange(new TermIndex(0, fromIndex - 1), (int) count)) {
+                entries.add(new AppendEntries.RaftLog(
+                        new com.github.jocull.raftcache.lib.raft.messages.TermIndex(
+                                record.getTermIndex().getTerm(), record.getTermIndex().getIndex()),
+                        record.getEntry()));
+            }
+        }
+        final com.github.jocull.raftcache.lib.raft.messages.TermIndex committedWire =
+                new com.github.jocull.raftcache.lib.raft.messages.TermIndex(committed.getTerm(), committed.getIndex());
+        return new LogFetchResponse(request, covered, entries, committedWire);
     }
 
     /**

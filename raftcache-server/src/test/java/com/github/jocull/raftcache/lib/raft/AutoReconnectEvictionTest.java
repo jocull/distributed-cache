@@ -783,6 +783,16 @@ class AutoReconnectEvictionTest {
             throw unsupported();
         }
 
+        @Override
+        public CompletableFuture<LogFetchResponse> sendLogFetchRequest(LogFetchRequest request) {
+            throw unsupported();
+        }
+
+        @Override
+        public void sendLogFetchResponse(LogFetchResponse response) {
+            throw unsupported();
+        }
+
         private static UnsupportedOperationException unsupported() {
             return new UnsupportedOperationException("the stub connection is not a transport");
         }

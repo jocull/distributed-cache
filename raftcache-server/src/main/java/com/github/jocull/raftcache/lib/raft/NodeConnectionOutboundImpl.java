@@ -299,6 +299,17 @@ class NodeConnectionOutboundImpl implements NodeConnectionOutbound {
             receiverProvider.run(receiver -> receiver.onInstallSnapshotResponse(this, (InstallSnapshotResponse) message));
             return;
         }
+        // LEADER-CATCHUP (2026-12-21): the fetch pair — peer traffic between introduced
+        // nodes (post-introduction, like the replication frames), response completes the
+        // leader's pending request.
+        if (message instanceof LogFetchRequest) {
+            receiverProvider.run(receiver -> receiver.onLogFetchRequest(this, (LogFetchRequest) message));
+            return;
+        }
+        if (message instanceof LogFetchResponse) {
+            receiverProvider.run(receiver -> requests.completeRequest((LogFetchResponse) message));
+            return;
+        }
 
         throw new UnsupportedOperationException("Unknown message type: " + message.getClass().getName());
     }
@@ -443,6 +454,19 @@ class NodeConnectionOutboundImpl implements NodeConnectionOutbound {
 
     @Override
     public void sendFailoverResponse(FailoverResponse response) {
+        send(response);
+    }
+
+    // LEADER-CATCHUP (2026-12-21, LEADER-CATCHUP-SPEC.md): the fetch pair.
+    @Override
+    public CompletableFuture<LogFetchResponse> sendLogFetchRequest(LogFetchRequest request) {
+        final CompletableFuture<LogFetchResponse> response = requests.getRequestFuture(request, LogFetchResponse.class);
+        send(request);
+        return response;
+    }
+
+    @Override
+    public void sendLogFetchResponse(LogFetchResponse response) {
         send(response);
     }
 

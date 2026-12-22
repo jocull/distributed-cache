@@ -41,4 +41,8 @@ public interface NodeCommunicationReceiver {
     // FAILOVER (2026-12-08, design/FAILOVER.md): operator-initiated leader handover —
     // the receiving node triggers its own pre-vote round (the sane-default election).
     void onFailoverRequest(NodeConnectionOutbound sender, FailoverRequest request);
+
+    // LEADER-CATCHUP (2026-12-21, LEADER-CATCHUP-SPEC.md §8.6): serve the requested
+    // committed range read-only — no term bump, no vote, no state change, ever.
+    void onLogFetchRequest(NodeConnectionOutbound sender, LogFetchRequest request);
 }

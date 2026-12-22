@@ -50,4 +50,10 @@ public interface NodeCommunicationSender {
     CompletableFuture<FailoverResponse> sendFailoverRequest(FailoverRequest request);
 
     void sendFailoverResponse(FailoverResponse response);
+
+    // LEADER-CATCHUP (2026-12-21, LEADER-CATCHUP-SPEC.md): the takeover catch-up's
+    // missing committed prefix — the leader asks, the holder serves (read-only).
+    CompletableFuture<LogFetchResponse> sendLogFetchRequest(LogFetchRequest request);
+
+    void sendLogFetchResponse(LogFetchResponse response);
 }
