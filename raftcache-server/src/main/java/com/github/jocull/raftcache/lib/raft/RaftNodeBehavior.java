@@ -1,12 +1,16 @@
 package com.github.jocull.raftcache.lib.raft;
 
 import com.github.jocull.raftcache.lib.communication.KeyDataOutput;
+import com.github.jocull.raftcache.lib.data.Snapshot;
 import com.github.jocull.raftcache.lib.raft.messages.*;
 import com.github.jocull.raftcache.lib.topology.NodeAddress;
 import com.github.jocull.raftcache.lib.topology.NodeIdentifier;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
+import java.io.ByteArrayOutputStream;
+import java.io.IOException;
+import java.io.ObjectOutputStream;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Optional;
@@ -381,6 +385,8 @@ abstract class RaftNodeBehavior implements NodeCommunicationReceiver {
         // edge: answer covered=false and let the leader degrade).
         final boolean covered = start.getIndex() < fromIndex && committed.getIndex() >= toIndex;
         final List<AppendEntries.RaftLog> entries = new ArrayList<>();
+        byte[] snapshotPayload = null;
+        long snapshotAppliedIndex = 0;
         if (covered) {
             final long count = toIndex - fromIndex + 1;
             for (RaftLog<?> record : self.logs.getLogRange(new TermIndex(0, fromIndex - 1), (int) count)) {
@@ -389,10 +395,33 @@ abstract class RaftNodeBehavior implements NodeCommunicationReceiver {
                                 record.getTermIndex().getTerm(), record.getTermIndex().getIndex()),
                         record.getEntry()));
             }
+        } else {
+            // LEADER-CATCHUP §4 (compaction-edge fallback, 2026-12-22): the range is
+            // compacted away, but this node's state machine still HOLDS that state in
+            // memory (it applied past `from`). Offer it: capture is a pure read (the §8.6
+            // side-effect rule holds by construction) and nothing is written anywhere —
+            // the leader adopts in memory, disk-write-free. Only a state this leader
+            // can adopt (a Snapshot) is offered; a foreign payload would just burn bytes.
+            final Object state = self.snapshotSupplier() == null ? null : self.snapshotSupplier().get();
+            if (state instanceof Snapshot snapshot) {
+                snapshotPayload = serializeSnapshotPayload(snapshot);
+                snapshotAppliedIndex = snapshot.index();
+            }
         }
         final com.github.jocull.raftcache.lib.raft.messages.TermIndex committedWire =
                 new com.github.jocull.raftcache.lib.raft.messages.TermIndex(committed.getTerm(), committed.getIndex());
-        return new LogFetchResponse(request, covered, entries, committedWire);
+        return new LogFetchResponse(request, covered, entries, committedWire,
+                snapshotPayload, snapshotAppliedIndex);
+    }
+
+    private static byte[] serializeSnapshotPayload(Snapshot snapshot) {
+        final ByteArrayOutputStream out = new ByteArrayOutputStream();
+        try (ObjectOutputStream oos = new ObjectOutputStream(out)) {
+            oos.writeObject(snapshot);
+        } catch (IOException e) {
+            throw new IllegalStateException("Failed to serialize snapshot payload " + snapshot, e);
+        }
+        return out.toByteArray();
     }
 
     /**

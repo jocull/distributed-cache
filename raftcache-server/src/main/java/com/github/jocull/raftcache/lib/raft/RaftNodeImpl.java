@@ -1,8 +1,10 @@
 package com.github.jocull.raftcache.lib.raft;
 
 import com.github.jocull.raftcache.lib.AsyncUtilities;
+import com.github.jocull.raftcache.lib.data.Snapshot;
 import com.github.jocull.raftcache.lib.event.EventBus;
 import com.github.jocull.raftcache.lib.raft.events.LogsCommitted;
+import com.github.jocull.raftcache.lib.raft.events.SnapshotInstalled;
 import com.github.jocull.raftcache.lib.raft.messages.AppendEntries;
 import com.github.jocull.raftcache.lib.raft.messages.Introduction;
 import com.github.jocull.raftcache.lib.raft.messages.LogFetchRequest;
@@ -17,6 +19,8 @@ import com.github.jocull.raftcache.lib.topology.TopologyDiscovery;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
+import java.io.ByteArrayInputStream;
+import java.io.ObjectInputStream;
 import java.time.Instant;
 import java.util.*;
 import java.util.concurrent.CompletableFuture;
@@ -781,7 +785,85 @@ class RaftNodeImpl implements RaftNode {
                 }
             });
         }
-        return covered.thenComposeAsync(response -> applyFetched(committed, best, response), nodeExecutor);
+        final CompletableFuture<Void> applied =
+                covered.thenComposeAsync(response -> applyFetched(committed, best, response), nodeExecutor);
+        // LEADER-CATCHUP §4 (compaction-edge fallback, 2026-12-22): the entries path
+        // failed — no holder could serve [C+1..M] as log entries (its log is compacted
+        // past `C+1`). But a compacted holder still HOLDS that committed state in memory
+        // (it applied it): the first responder whose applied position reached M offers it,
+        // and the leader adopts it — the follower install path minus the disk write.
+        return applied.handle((ignored, error) -> {
+            if (error == null) {
+                return CompletableFuture.<Void>completedFuture(null);
+            }
+            final LogFetchResponse holder = fetchFutures.stream()
+                    .filter(f -> f.isDone() && !f.isCompletedExceptionally())
+                    .map(CompletableFuture::join)
+                    .filter(r -> r != null && r.getSnapshotPayload() != null
+                            && r.getSnapshotAppliedIndex() >= best.getIndex())
+                    .findFirst()
+                    .orElse(null);
+            if (holder == null) {
+                return CompletableFuture.<Void>failedFuture(error);
+            }
+            final CompletableFuture<Void> adopted = new CompletableFuture<>();
+            CompletableFuture.runAsync(() -> {
+                try {
+                    adoptFromSnapshot(committed, best, holder);
+                    adopted.complete(null);
+                } catch (RuntimeException e) {
+                    adopted.completeExceptionally(e);
+                }
+            }, nodeExecutor);
+            return adopted;
+        })
+        .thenCompose(future -> future);
+    }
+
+    /**
+     * The compaction-edge fallback (spec §4, endurance-storm #7): adopt the reachable
+     * holder's in-memory state, re-anchoring log, state machine, and committed point to
+     * its boundary — the exact S4 sequence the follower uses to install a leader's
+     * snapshot (adopt state first, compact the log second), driven by the catching-up
+     * leader. No {@code FileSnapshotStore} save: the state lives and stays in memory
+     * (disk-write-free by constraint; a leader crash before its next compaction reverts
+     * to its own durable boundary — the documented trade).
+     */
+    private void adoptFromSnapshot(TermIndex committed, TermIndex best, LogFetchResponse response) {
+        // A mid-catch-up step-down discards the in-progress adopt (spec §9): the same
+        // race-free check as applyFetched — a role change is a node-executor task.
+        if (behavior.state != NodeStates.LEADER) {
+            LOGGER.info("{} Leader catch-up: stepped down mid-fetch — discarding the snapshot state", id);
+            return;
+        }
+        final Object payload;
+        try (ObjectInputStream ois = new ObjectInputStream(new ByteArrayInputStream(response.getSnapshotPayload()))) {
+            payload = ois.readObject();
+        } catch (Exception e) {
+            throw new IllegalStateException("the holder's snapshot state is not deserializable", e);
+        }
+        if (!(payload instanceof Snapshot snapshot)) {
+            throw new IllegalStateException("the holder's snapshot state of type "
+                    + (payload == null ? "null" : payload.getClass().getName()) + " is not adoptable");
+        }
+        if (snapshot.index() < best.getIndex()) {
+            throw new IllegalStateException("the holder's snapshot is at " + snapshot.index()
+                    + ", below the committed point " + best.getIndex());
+        }
+        // Truncate-first (spec §11.2), as applyFetched: discard our uncommitted tail
+        // (never client-acked here — an entry acked anywhere was committed by a quorum,
+        // hence inside [C+1..M] and already reflected in the adopted state).
+        logs.rollback();
+        // S4 order: adopt the state machine FIRST, then compact the log to the boundary.
+        final int boundaryTerm = (int) snapshot.term();
+        final long boundaryIndex = snapshot.index();
+        eventBus.publish(new SnapshotInstalled(boundaryTerm, boundaryIndex, payload));
+        logs.compact(new TermIndex(boundaryTerm, boundaryIndex), payload);
+        // compact does not advance committed (it refuses past it, which holds: C < boundary);
+        // the boundary is now the tail, so committing to it is exactly the catch-up.
+        logs.commit(new TermIndex(boundaryTerm, boundaryIndex));
+        LOGGER.info("{} Leader catch-up: adopted the holder's snapshot state ({} entries, committed {} -> {})",
+                id, snapshot.size(), committed, new TermIndex(boundaryTerm, boundaryIndex));
     }
 
     private CompletableFuture<Void> applyFetched(TermIndex committed, TermIndex best, LogFetchResponse response) {

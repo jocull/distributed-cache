@@ -568,7 +568,12 @@ class WireSerializationTest {
                                 new KeyDataInput("k", Map.of("f", new byte[]{1})))),
                         new TermIndex(2, 45)),
                 new LogFetchResponse(new LogFetchRequest(new TermIndex(1, 41), new TermIndex(2, 45)), false,
-                        List.of(), new TermIndex(2, 40)))) {
+                        List.of(), new TermIndex(2, 40)),
+                // The compaction-edge fallback (2026-12-22): covered false but the
+                // holder offers its in-memory state — the payload rides as opaque bytes
+                // with its applied boundary.
+                new LogFetchResponse(new LogFetchRequest(new TermIndex(1, 41), new TermIndex(2, 45)), false,
+                        List.of(), new TermIndex(2, 40), new byte[]{1, 2, 3}, 40L))) {
             Object back = WireCodec.deserialize(WireCodec.serialize(frame));
             assertEquals(frame.getClass(), back.getClass(),
                     frame.getClass().getName() + " must round-trip to its exact class");

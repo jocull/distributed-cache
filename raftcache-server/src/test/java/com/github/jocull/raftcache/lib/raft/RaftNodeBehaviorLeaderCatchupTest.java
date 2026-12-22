@@ -2,8 +2,11 @@ package com.github.jocull.raftcache.lib.raft;
 
 import com.github.jocull.raftcache.lib.communication.KeyDataInput;
 import com.github.jocull.raftcache.lib.communication.KeyDataOutput;
+import com.github.jocull.raftcache.lib.data.DataVersion;
+import com.github.jocull.raftcache.lib.data.Snapshot;
 import com.github.jocull.raftcache.lib.event.EventSubscriber;
 import com.github.jocull.raftcache.lib.raft.events.LogsCommitted;
+import com.github.jocull.raftcache.lib.raft.events.SnapshotInstalled;
 import com.github.jocull.raftcache.lib.raft.messages.AcknowledgeEntries;
 import com.github.jocull.raftcache.lib.raft.messages.AppendEntries;
 import com.github.jocull.raftcache.lib.raft.messages.AnnounceClusterTopology;
@@ -396,6 +399,146 @@ class RaftNodeBehaviorLeaderCatchupTest {
                         "the leader must have asked the only candidate holder");
                 assertEquals(2L, node.logs.getCommittedTermIndex().getIndex(),
                         "no full coverage: the leader degrades to proceeding with its own C (the §11.4 residual)");
+            } finally {
+                leaderOf(node).close();
+            }
+        }
+    }
+
+    // the §4 compaction-edge fallback (2026-12-22): a compacted holder that HOLDS the
+    // state in memory offers it, and the leader adopts it — disk-write-free
+
+    private static byte[] serializeSnapshot(Snapshot snapshot) {
+        final java.io.ByteArrayOutputStream out = new java.io.ByteArrayOutputStream();
+        try (java.io.ObjectOutputStream oos = new java.io.ObjectOutputStream(out)) {
+            oos.writeObject(snapshot);
+        } catch (java.io.IOException e) {
+            throw new AssertionError("serialize snapshot", e);
+        }
+        return out.toByteArray();
+    }
+
+    /** The holder's state (applied == committed == 5): the range [3..5] the leader misses. */
+    private static Snapshot holderStateAtFive() {
+        return new Snapshot(TERM, 5L, Map.of(
+                "keyC", new DataVersion(Map.of("f", new byte[]{3}), 1L),
+                "keyD", new DataVersion(Map.of("f", new byte[]{4}), 1L),
+                "keyE", new DataVersion(Map.of("f", new byte[]{5}), 1L)));
+    }
+
+    @Test
+    void compactedHolder_offersInMemoryState_aCoveredOneDoesNot() {
+        try (final PassThruMiddleware middleware = new PassThruMiddleware();
+             final RaftManager raftManager = new RaftManager(new InMemoryTopologyDiscovery(), middleware)) {
+            final Snapshot state = holderStateAtFive();
+            // A holder whose log is compacted past the wanted range but whose state
+            // machine applied the same range (the endurance-storm #7 shape).
+            final RaftNodeImpl holder = (RaftNodeImpl) raftManager.newNode("holder", new NodeAddress("holder-addr"));
+            middleware.addNode(holder);
+            holder.start().join();
+            for (int i = 1; i <= 5; i++) {
+                holder.logs.appendLog(TERM, new KeyDataInput("key" + (char) ('A' + i - 1), Map.of("f", new byte[]{(byte) i})));
+            }
+            holder.logs.commit(new TermIndex(TERM, 5L));
+            holder.logs.compact(new TermIndex(TERM, 5L), state);
+            holder.setSnapshotSupplier(() -> state);
+
+            final LogFetchRequest request = new LogFetchRequest(wire(0, 3L), wire(TERM, 5L));
+            final LogFetchResponse response =
+                    ((RaftNodeBehavior) holder.currentReceiver()).getLogFetchResponse(request);
+            assertFalse(response.isCovered(), "a compacted holder must not claim coverage (the §11.4 honesty)");
+            assertNotNull(response.getSnapshotPayload(), "the holder must offer its in-memory state");
+            assertEquals(5L, response.getSnapshotAppliedIndex(), "the applied boundary must ride the reply");
+            final Object back;
+            try (java.io.ObjectInputStream ois = new java.io.ObjectInputStream(
+                    new java.io.ByteArrayInputStream(response.getSnapshotPayload()))) {
+                back = ois.readObject();
+            } catch (Exception e) {
+                throw new AssertionError("the offered payload must be JDK-deserializable", e);
+            }
+            assertTrue(back instanceof Snapshot);
+            assertEquals(5L, ((Snapshot) back).index(), "the payload must be bound to its applied boundary");
+            // byte[] has no value equality — compare the bytes, as assertEntry does.
+            assertEquals(1, ((Snapshot) back).entry("keyD").getData().size());
+            assertTrue(Arrays.equals(new byte[]{4}, ((Snapshot) back).entry("keyD").getData().get("f")),
+                    "the payload must carry the holder's data");
+
+            // The fast path is untouched: a covered holder serves entries and offers
+            // no state (the fallback must not burn bytes on the common case).
+            final RaftNodeImpl fresh = (RaftNodeImpl) raftManager.newNode("fresh", new NodeAddress("fresh-addr"));
+            middleware.addNode(fresh);
+            fresh.start().join();
+            for (int i = 1; i <= 3; i++) {
+                fresh.logs.appendLog(TERM, new KeyDataInput("key" + (char) ('A' + i - 1), Map.of("f", new byte[]{(byte) i})));
+            }
+            fresh.logs.commit(new TermIndex(TERM, 3L));
+            fresh.setSnapshotSupplier(() -> new Snapshot(TERM, 3L, Map.of()));
+            final LogFetchResponse covered = ((RaftNodeBehavior) fresh.currentReceiver())
+                    .getLogFetchResponse(new LogFetchRequest(wire(0, 1L), wire(TERM, 3L)));
+            assertTrue(covered.isCovered(), "a non-compacted holder serves the range as entries");
+            assertNull(covered.getSnapshotPayload(), "a covered holder offers no state — the fast path is unchanged");
+        }
+    }
+
+    @Test
+    void compactedHolderSnapshot_adoptAdvancesCommits_servesStateValue() {
+        try (final PassThruMiddleware middleware = new PassThruMiddleware();
+             final RaftManager raftManager = new RaftManager(new InMemoryTopologyDiscovery(), middleware)) {
+            final KeyDataInput keyA = new KeyDataInput("keyA", Map.of("f", new byte[]{1}));
+            final KeyDataInput keyB = new KeyDataInput("keyB", Map.of("f", new byte[]{2}));
+            // The compacted holder: covered=false (its log is re-anchored past [3..5]),
+            // but it offers its in-memory state, applied exactly to M.
+            final PeerConnection holder = new PeerConnection("holder");
+            holder.setStateResponse(state("holder", 5L));
+            holder.setFetchResponse(new LogFetchResponse(
+                    new LogFetchRequest(wire(0, 3L), wire(TERM, 5L)), false, List.of(), wire(TERM, 5L),
+                    serializeSnapshot(holderStateAtFive()), 5L));
+
+            final Map<String, KeyDataOutput> map = new HashMap<>();
+            final RaftNodeImpl node = newLaggingCandidate(middleware, raftManager,
+                    List.of(keyA, keyB), List.of(holder), map, "peerA", "peerB");
+            // The state-machine half of the adopt (the real system's bridge does this):
+            // a SnapshotInstalled event installs the offered state into the view.
+            node.getEventBus().subscribe(new EventSubscriber() {
+                @Override
+                public void onEvent(Object event) {
+                    if (event instanceof SnapshotInstalled) {
+                        final Object payload = ((SnapshotInstalled) event).getPayload();
+                        if (payload instanceof Snapshot snapshot) {
+                            for (final Map.Entry<String, DataVersion> e : snapshot.entries().entrySet()) {
+                                map.put(e.getKey(), new KeyDataOutput(e.getKey(),
+                                        e.getValue().getData(), e.getValue().getVersion()));
+                            }
+                        }
+                    }
+                }
+            });
+            try {
+                node.setLeaderCatchup(true);
+                node.convertToLeader();
+                awaitSettled(leaderOf(node));
+
+                assertEquals(new TermIndex(TERM, 5L), node.logs.getCommittedTermIndex(),
+                        "the committed point must advance to the holder's M via the adopted state");
+                assertEquals(new TermIndex(TERM, 5L), node.logs.getCurrentTermIndex(),
+                        "the log must be re-anchored on the adopted boundary");
+                assertEntry(map.get("keyC"), "keyC", (byte) 3);
+                assertEntry(map.get("keyE"), "keyE", (byte) 5);
+
+                // And the read path serves what the adopt brought in (the #7 stale read
+                // is the one this closes).
+                node.setCacheReader(key -> map.get(key));
+                final PeerConnection witness = new PeerConnection("peerA");
+                witness.setVerified(new TermIndex(TERM, 6L));
+                witness.setFreshAck(true);
+                addConnection(node, witness);
+                final PeerConnection client = new PeerConnection(null);
+                leaderOf(node).onCacheRead(client, new CacheReadRequest("keyD"));
+                final CacheReadResponse reply = awaitReply(client, AWAIT_MS);
+                assertEquals(CacheStatus.OK, reply.getStatus(),
+                        "the adopted-state read is served — not failed (got " + reply.getStatus() + ")");
+                assertTrue(reply.isFound());
+                assertEntry(reply.getValue(), "keyD", (byte) 4);
             } finally {
                 leaderOf(node).close();
             }
