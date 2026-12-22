@@ -88,3 +88,18 @@ degrades to the proceed path — no worse than before the change.
   no regression. The still-open residual after this change is narrower: a
   holder whose *applied* position is below M **and** whose log is compacted
   (committed-but-unapplied prefix), plus the holders-down class (H2, F2's).
+
+## Gate results (2026-12-22, flag ON, this build)
+
+- `endurance-storm` (the 75-min gate, 234 nemesis ops): **GREEN** — full
+  time box (4530 s), 178,240 reads / 178,895 writes all `:ok` (0 `:fail`,
+  302 `:info` aborts), `:failures []`, all 200 registers WGL-valid. The
+  29-stale-read band (RED 2026-12-15, RED 2026-12-22 pre-fix) is closed.
+  Throughput 78.96 ops/s — above the 40.8 flag-OFF baseline (no regression;
+  the pre-fix flag-ON run measured 137.15 under a different load mix).
+- `two-kill-storm` (the non-majority boundary, 30-min gate): **GREEN** —
+  full time box (1800 s), all 53 checks valid, 0 `:fail` ops (10 `:info`
+  aborts), throughput 106.40 ops/s vs the 106.7 baseline (no regression).
+- `storm-smoke` (the endurance-storm path, ~7 min): **GREEN** — `:valid? true`,
+  75k ops, 14 nemesis ops.
+
