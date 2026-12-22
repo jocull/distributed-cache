@@ -252,4 +252,28 @@ public interface RaftNode {
     default boolean readIndex() {
         return true;
     }
+
+    /**
+     * LEADER-CATCHUP (design/LEADER-CATCHUP-SPEC.md §8): whether a newly-elected leader
+     * catches up on takeover — querying reachable peers for the highest committed point and,
+     * when one is ahead, fetching the missing committed prefix from a holder that still has
+     * it before serving. The takeover window is write-gated (writes refused retryable) and
+     * read-gated (reads chain behind the catch-up); every failure shape degrades to
+     * proceeding with the leader's own committed point.
+     *
+     * <p>Default is a no-op: {@link RaftNode} implementations that carry no catch-up
+     * (test doubles) simply never act on the flag.
+     */
+    default void setLeaderCatchup(boolean enabled) {
+        // Intentionally empty: see above.
+    }
+
+    /**
+     * Whether leader catch-up on takeover is enabled on this node. Default {@code false}
+     * (spec §8: default OFF initially; the #7 battery gates the flip to ON, and ON requires
+     * an upgraded fleet — fetch frames are unusable to old peers, §11.5).
+     */
+    default boolean leaderCatchup() {
+        return false;
+    }
 }

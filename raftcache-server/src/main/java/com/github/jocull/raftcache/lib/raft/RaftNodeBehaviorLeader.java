@@ -171,6 +171,12 @@ class RaftNodeBehaviorLeader extends RaftNodeBehavior {
 
     private final EventSubscriber entriesSubscriber;
 
+    // LEADER-CATCHUP (2026-12-21, LEADER-CATCHUP-SPEC.md §4/§11.3): the takeover window —
+    // a settled future means the catch-up is done (or the flag is OFF). Writes arriving
+    // while it is pending are refused retryable; reads chain behind it.
+    // Package-visible (not private) so same-package unit tests can await the window.
+    final CompletableFuture<Void> catchUp;
+
     // Package-visible (not private) so same-package unit tests can drive the send path
     // deterministically without waiting on the node executor.
     enum AppendEntriesTrigger {
@@ -182,7 +188,12 @@ class RaftNodeBehaviorLeader extends RaftNodeBehavior {
     }
 
     public RaftNodeBehaviorLeader(RaftNodeImpl self, int term) {
+        this(self, term, CompletableFuture.completedFuture(null));
+    }
+
+    public RaftNodeBehaviorLeader(RaftNodeImpl self, int term, CompletableFuture<Void> catchUp) {
         super(self, NodeStates.LEADER, term);
+        this.catchUp = catchUp;
 
         entriesSubscriber = new EventSubscriber() {
             @Override
@@ -1208,6 +1219,14 @@ class RaftNodeBehaviorLeader extends RaftNodeBehavior {
         appendEntries(AppendEntriesTrigger.CONTINUATION);
     }
 
+    // LEADER-CATCHUP (spec §11.3): the takeover window is still open. Writes are refused
+    // retryable — a racing local proposal could land an entry the fetched committed range
+    // cannot conflict-replace (the §5.3 ISE shape); reads chain behind the future instead
+    // of serving stale.
+    private boolean catchUpPending() {
+        return !catchUp.isDone();
+    }
+
     // Client B §3.4 (2026-11-25, B2) — cache write verbs over the wire
 
     /**
@@ -1226,6 +1245,12 @@ class RaftNodeBehaviorLeader extends RaftNodeBehavior {
     @Override
     public void onCachePut(NodeConnectionOutbound sender, CachePutRequest request) {
         final KeyDataInput payload = request.getPayload();
+        if (catchUpPending()) {
+            LOGGER.warn("{} CachePut (key={}) arrived before the takeover catch-up settled — replying NOT_LEADER (retryable)",
+                    self.getId(), payload.getKey());
+            sender.sendCacheWriteResponse(new CacheWriteResponse(request, CacheStatus.NOT_LEADER, null));
+            return;
+        }
         LOGGER.debug("{} CachePutRequest from {} (key={}) — submitting to the commit log",
                 self.getId(), sender.getRemoteNodeId(), payload.getKey());
         self.submit(payload)
@@ -1244,6 +1269,12 @@ class RaftNodeBehaviorLeader extends RaftNodeBehavior {
     @Override
     public void onCacheDelete(NodeConnectionOutbound sender, CacheDeleteRequest request) {
         final KeyDataDeleteInput payload = request.getPayload();
+        if (catchUpPending()) {
+            LOGGER.warn("{} CacheDelete (key={}) arrived before the takeover catch-up settled — replying NOT_LEADER (retryable)",
+                    self.getId(), payload.getKey());
+            sender.sendCacheWriteResponse(new CacheWriteResponse(request, CacheStatus.NOT_LEADER, null));
+            return;
+        }
         LOGGER.debug("{} CacheDeleteRequest from {} (key={}) — submitting to the commit log",
                 self.getId(), sender.getRemoteNodeId(), payload.getKey());
         self.submit(payload)
@@ -1262,6 +1293,12 @@ class RaftNodeBehaviorLeader extends RaftNodeBehavior {
     @Override
     public void onCacheExpire(NodeConnectionOutbound sender, CacheExpireRequest request) {
         final KeyDataExpireInput payload = request.getPayload();
+        if (catchUpPending()) {
+            LOGGER.warn("{} CacheExpire (key={}) arrived before the takeover catch-up settled — replying NOT_LEADER (retryable)",
+                    self.getId(), payload.getKey());
+            sender.sendCacheWriteResponse(new CacheWriteResponse(request, CacheStatus.NOT_LEADER, null));
+            return;
+        }
         LOGGER.debug("{} CacheExpireRequest from {} (key={}) — submitting to the commit log",
                 self.getId(), sender.getRemoteNodeId(), payload.getKey());
         self.submit(payload)
@@ -1519,6 +1556,15 @@ class RaftNodeBehaviorLeader extends RaftNodeBehavior {
     @Override
     public void onCacheRead(NodeConnectionOutbound sender, CacheReadRequest request) {
         final String key = request.getKey();
+        if (catchUpPending()) {
+            // The future always settles (each fan-out stage is bounded by the request
+            // timeout), so the read answers within its own window — and only after the
+            // caught-up committed state is in place (or the documented-residual proceed).
+            LOGGER.debug("{} CacheRead (key={}) arrived before the takeover catch-up settled — chaining behind it",
+                    self.getId(), key);
+            catchUp.whenComplete((ignored, error) -> onCacheRead(sender, request));
+            return;
+        }
         if (self.readIndex()) {
             serveReadIndex(key, sender, request);
             return;
@@ -1568,6 +1614,12 @@ class RaftNodeBehaviorLeader extends RaftNodeBehavior {
     // verbs, with the empty marker entry as the log payload (no key, no data).
     @Override
     public void onCacheFlush(NodeConnectionOutbound sender, CacheFlushRequest request) {
+        if (catchUpPending()) {
+            LOGGER.warn("{} CacheFlush arrived before the takeover catch-up settled — replying NOT_LEADER (retryable)",
+                    self.getId());
+            sender.sendCacheWriteResponse(new CacheWriteResponse(request, CacheStatus.NOT_LEADER, null));
+            return;
+        }
         LOGGER.debug("{} CacheFlushRequest from {} — submitting the flush entry to the commit log",
                 self.getId(), sender.getRemoteNodeId());
         self.submit(new KeyDataFlushInput())

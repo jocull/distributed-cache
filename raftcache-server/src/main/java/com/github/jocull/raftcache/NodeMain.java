@@ -224,6 +224,23 @@ public final class NodeMain {
                             + "(design/READ-INDEX-SPEC.md, JEPSEN.md §6)");
         }
 
+        // LEADER-CATCHUP (design/LEADER-CATCHUP-SPEC.md §8) — OFF BY DEFAULT until the #7
+        // battery gate closes (spec §8 rollout): on takeover the leader queries reachable
+        // peers for the highest committed point and, when one is ahead, fetches the missing
+        // committed prefix from a holder that still has it before serving — closing the
+        // defect-#7 reachable-holder shape without touching the durability invariant.
+        // Enable per node JVM with -Dnode.leaderCatchup=true (ON requires an upgraded
+        // fleet, §11.5) — the same -D convention as the two above. Read here, before
+        // start(), so the node executor never reads the field before it is written.
+        final String leaderCatchupProp = System.getProperty("node.leaderCatchup");
+        final boolean leaderCatchup = leaderCatchupProp == null ? false : Boolean.parseBoolean(leaderCatchupProp);
+        node.setLeaderCatchup(leaderCatchup);
+        if (leaderCatchup) {
+            LOGGER.warn("leader catch-up on takeover ENABLED (-Dnode.leaderCatchup=true): a newly-elected leader "
+                            + "queries peers for the highest committed point and fetches the missing committed prefix "
+                            + "before serving (design/LEADER-CATCHUP-SPEC.md)");
+        }
+
         // Phase 2 (Main.java:140-149) — peers from the D2 flags; self is already excluded
         // at parse time (skipped with a WARN), and the node is registered on its own
         // middleware so the server-side handshake resolves it.

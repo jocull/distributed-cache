@@ -2,8 +2,11 @@ package com.github.jocull.raftcache.lib.raft;
 
 import com.github.jocull.raftcache.lib.AsyncUtilities;
 import com.github.jocull.raftcache.lib.event.EventBus;
+import com.github.jocull.raftcache.lib.raft.events.LogsCommitted;
 import com.github.jocull.raftcache.lib.raft.messages.AppendEntries;
 import com.github.jocull.raftcache.lib.raft.messages.Introduction;
+import com.github.jocull.raftcache.lib.raft.messages.LogFetchRequest;
+import com.github.jocull.raftcache.lib.raft.messages.LogFetchResponse;
 import com.github.jocull.raftcache.lib.raft.messages.StateRequest;
 import com.github.jocull.raftcache.lib.raft.messages.StateResponse;
 import com.github.jocull.raftcache.lib.raft.middleware.ChannelMiddleware;
@@ -97,6 +100,12 @@ class RaftNodeImpl implements RaftNode {
     // -Dnode.readIndex=false (the reads-via-Raft log-entry path, JEPSEN.md §6) — same -D
     // convention as autoReconnect.
     private volatile boolean readIndex = true;
+    // LEADER-CATCHUP (design/LEADER-CATCHUP-SPEC.md §8): the once-per-takeover catch-up —
+    // query reachable peers for the highest committed point, fetch the missing committed
+    // prefix from a holder that still has it, then serve. Default OFF: ON requires an
+    // upgraded fleet (fetch frames are unusable to old peers — they degrade to proceed,
+    // §11.5).
+    private volatile boolean leaderCatchup = false;
 
     // A2 re-dial policy state (per-peer backoff slots), design/AUTO-RECONNECT-SPEC.md §5.3.
     // Touched ONLY on the node executor (reconnectPeers is called from the two existing
@@ -640,8 +649,172 @@ class RaftNodeImpl implements RaftNode {
         behavior.close();
 
         final int term = behavior.term;
-        behavior = new RaftNodeBehaviorLeader(this, term);
+        final CompletableFuture<Void> catchUp = new CompletableFuture<>();
+        behavior = new RaftNodeBehaviorLeader(this, term, catchUp);
+        // Start the catch-up ONLY after the behavior assignment: the executor's
+        // happens-before edge (task submitted after the write) is what lets the task see
+        // the leader behavior. Submitting before the assignment lets the task read the
+        // stale previous behavior — the applyFetched role check then degrades a valid
+        // catch-up (and a step-down check against the wrong behavior is unsound).
+        if (!leaderCatchup) {
+            // Default OFF: no fan-out, no fetch — the gates are no-ops and the takeover
+            // is bit-identical to the pre-feature one.
+            catchUp.complete(null);
+        } else {
+            runLeaderCatchup().whenComplete((ignored, error) -> {
+                // The degrade point (spec §3/§11.4/§11.5): logged, the gate is still
+                // settled, the leader stays leader — a read chained behind it cannot hang.
+                if (error != null) {
+                    LOGGER.warn("{} Leader catch-up degraded ({}: {}) — proceeding with the leader's own committed point",
+                            id, error.getClass().getSimpleName(), error.getMessage());
+                }
+                catchUp.complete(null);
+            });
+        }
         return (RaftNodeBehaviorLeader) behavior;
+    }
+
+    // LEADER-CATCHUP (2026-12-21, LEADER-CATCHUP-SPEC.md §3–§4): the once-per-takeover
+    // catch-up. Query every peer for its committed point (StateRequest — a pure read on
+    // the responder side, so the §8.6 standing rule holds by construction), take M = the
+    // highest committed point seen, and when it is ahead of ours fetch [C+1..M] from the
+    // first holder that covers the range. Every failure shape (no responders, no
+    // coverage, a mid-flight step-down) degrades to proceeding with our own C — the
+    // documented residual — and never steps down; the future always settles, so a read
+    // chained behind it cannot hang.
+    private CompletableFuture<Void> runLeaderCatchup() {
+        // C — our committed point. A fresh log (nothing committed) has nothing to catch
+        // up to on the index axis.
+        final TermIndex committed = logs.getCommittedTermIndex();
+        if (committed == null) {
+            return CompletableFuture.completedFuture(null);
+        }
+        // (2) The committed-point query fan-out. Each future is bounded by the 5 s
+        // request timeout; a non-responding peer is simply absent from the answers
+        // (the getLeader shape) and must not sink the whole query — the wedged-laggard
+        // shape.
+        final List<NodeConnectionOutbound> peers;
+        synchronized (activeConnections) {
+            peers = List.copyOf(activeConnections);
+        }
+        if (peers.isEmpty()) {
+            LOGGER.info("{} Leader catch-up: no peer connections — proceeding with committed {}", id, committed);
+            return CompletableFuture.completedFuture(null);
+        }
+        final List<CompletableFuture<StateResponse>> stateFutures = peers.stream()
+                .map(peer -> peer.sendStateRequest(new StateRequest()))
+                .map(future -> future.handle((response, failure) -> response))
+                .collect(Collectors.toList());
+        return AsyncUtilities.sequence(stateFutures)
+                .thenComposeAsync(stateResponses -> {
+                    // M = the highest committed point among the responders; self is the
+                    // floor. The term axis of the wire point is informational, the index
+                    // axis is the wire.
+                    TermIndex best = committed;
+                    for (final StateResponse response : stateResponses) {
+                        if (response == null || response.getCommittedTermIndex() == null) {
+                            continue;
+                        }
+                        final TermIndex candidate = new TermIndex(
+                                response.getCommittedTermIndex().getTerm(),
+                                response.getCommittedTermIndex().getIndex());
+                        if (candidate.compareTo(best) > 0) {
+                            best = candidate;
+                        }
+                    }
+                    if (best.compareTo(committed) <= 0) {
+                        // The holders-down shape (spec §3): the committed data is on peers
+                        // that are not reachable. Proceed — liveness preserved, the
+                        // documented #7/H2 residual accepted.
+                        LOGGER.info("{} Leader catch-up: no reachable peer committed beyond {} — proceeding",
+                                id, committed);
+                        return CompletableFuture.completedFuture(null);
+                    }
+                    LOGGER.info("{} Leader catch-up: reachable peers committed to {} (leader at {}) — fetching [{}..{}]",
+                            id, best, committed, committed.getIndex() + 1, best.getIndex());
+                    return fetchAndApply(committed, best, peers, stateResponses);
+                }, nodeExecutor);
+    }
+
+    private CompletableFuture<Void> fetchAndApply(TermIndex committed, TermIndex best,
+                                                  List<NodeConnectionOutbound> peers,
+                                                  List<StateResponse> stateResponses) {
+        // Candidates: the responders at or above M. The coverage decision belongs to the
+        // holder — a compacted holder answers covered=false honestly (§11.4), an
+        // un-upgraded peer just times out (§11.5), and neither should hold the answer
+        // hostage to the others: fan out and take the first covered=true (the getLeader
+        // eager-settle shape).
+        final List<NodeConnectionOutbound> candidates = new ArrayList<>();
+        for (int i = 0; i < peers.size(); i++) {
+            final StateResponse response = stateResponses.get(i);
+            if (response != null && response.getCommittedTermIndex() != null
+                    && response.getCommittedTermIndex().getIndex() >= best.getIndex()) {
+                candidates.add(peers.get(i));
+            }
+        }
+        if (candidates.isEmpty()) {
+            throw new IllegalStateException("no reachable holder is at the committed point "
+                    + best.getIndex());
+        }
+        // The from-point's term is meaningless (the holder serves by index axis); 0 says
+        // so. to carries M's real term.
+        final LogFetchRequest fetch = new LogFetchRequest(
+                new com.github.jocull.raftcache.lib.raft.messages.TermIndex(0, committed.getIndex() + 1),
+                new com.github.jocull.raftcache.lib.raft.messages.TermIndex(best.getTerm(), best.getIndex()));
+        final List<CompletableFuture<LogFetchResponse>> fetchFutures = candidates.stream()
+                .map(peer -> peer.sendLogFetchRequest(fetch))
+                .collect(Collectors.toList());
+        final CompletableFuture<LogFetchResponse> covered = new CompletableFuture<>();
+        for (final CompletableFuture<LogFetchResponse> future : fetchFutures) {
+            future.whenComplete((response, failure) -> {
+                if (failure == null && response != null && response.isCovered()
+                        && covered.complete(response)) {
+                    return;
+                }
+                if (covered.isDone()) {
+                    return;
+                }
+                if (fetchFutures.stream().allMatch(CompletableFuture::isDone)) {
+                    covered.completeExceptionally(new IllegalStateException(
+                            "no reachable holder covered the committed range ["
+                                    + (committed.getIndex() + 1) + ".." + best.getIndex() + "]"));
+                }
+            });
+        }
+        return covered.thenComposeAsync(response -> applyFetched(committed, best, response), nodeExecutor);
+    }
+
+    private CompletableFuture<Void> applyFetched(TermIndex committed, TermIndex best, LogFetchResponse response) {
+        // A mid-catch-up step-down discards the in-progress fetch (spec §9): a role
+        // change is itself a node-executor task, so this check immediately before the
+        // first mutation is race-free.
+        if (behavior.state != NodeStates.LEADER) {
+            LOGGER.info("{} Leader catch-up: stepped down mid-fetch — discarding the fetched range", id);
+            return CompletableFuture.completedFuture(null);
+        }
+        // Honest coverage — do not trust covered alone (§11.4): the served count must
+        // be exactly [C+1..M].
+        final int expected = (int) (best.getIndex() - committed.getIndex());
+        if (response.getEntries().size() != expected) {
+            throw new IllegalStateException("holder served " + response.getEntries().size()
+                    + " entries for [" + (committed.getIndex() + 1) + ".." + best.getIndex() + "]");
+        }
+        // Truncate-first (spec §11.2): discard our own uncommitted tail (never
+        // client-acked; the committed prefix wins), then append the fetched range. The
+        // append-path guard holds by commit monotonicity and ISEs loudly if that
+        // invariant is ever broken — it must fail loudly, not silently.
+        logs.rollback();
+        for (final AppendEntries.RaftLog entry : response.getEntries()) {
+            logs.appendLog(new TermIndex(entry.getTermIndex().getTerm(), entry.getTermIndex().getIndex()),
+                    entry.getEntry());
+        }
+        // The full commit sequence — apply-then-acknowledge, exactly as the quorum path.
+        final List<RaftLog<?>> newlyCommitted = logs.commit(best);
+        eventBus.publish(new LogsCommitted(newlyCommitted));
+        logs.notifyCommitted(newlyCommitted);
+        LOGGER.info("{} Leader catch-up: committed advanced {} -> {} ({} entries adopted)",
+                id, committed, best, newlyCommitted.size());
+        return CompletableFuture.completedFuture(null);
     }
 
 
@@ -838,6 +1011,16 @@ class RaftNodeImpl implements RaftNode {
     @Override
     public boolean readIndex() {
         return readIndex;
+    }
+
+    @Override
+    public void setLeaderCatchup(boolean enabled) {
+        this.leaderCatchup = enabled;
+    }
+
+    @Override
+    public boolean leaderCatchup() {
+        return leaderCatchup;
     }
 
     @Override
