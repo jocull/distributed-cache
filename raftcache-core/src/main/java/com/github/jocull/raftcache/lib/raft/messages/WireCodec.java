@@ -173,6 +173,11 @@ public final class WireCodec {
                 new AppendEntries.RaftLog(new TermIndex(1, 3L),
                         new KeyDataDeleteInput("warm"))), new TermIndex(1, 3L)));
         roundTrip(new LogFetchResponse(new Request(), false, List.of(), new TermIndex(1, 2L)));
+        // The compaction-edge fallback (2026-12-22): covered=false but the
+        // holder offers its in-memory state — the payload crosses as opaque
+        // bytes (the same shape InstallSnapshot's payload takes).
+        roundTrip(new LogFetchResponse(new Request(), false, List.of(), new TermIndex(1, 2L),
+                new byte[]{1, 2, 3, 4}, 2L));
         // The read payload is not a frame variant — it crosses as raw bytes (B §3.2),
         // so round-trip it through its own pair.
         decodeKeyDataOutput(serialize(new KeyDataOutput("warm", Map.of("d", new byte[]{1}), 1L)));
@@ -889,6 +894,11 @@ public final class WireCodec {
                         .setCovered(response.isCovered())
                         .setCommittedTermIndex(toProto(response.getCommittedTermIndex()));
         response.getEntries().forEach(entry -> builder.addEntries(toProto(entry)));
+        final byte[] snapshotPayload = response.getSnapshotPayload();
+        if (snapshotPayload != null) {
+            builder.setSnapshotPayload(ByteString.copyFrom(snapshotPayload))
+                    .setSnapshotAppliedIndex(response.getSnapshotAppliedIndex());
+        }
         return builder.build();
     }
 
@@ -910,8 +920,15 @@ public final class WireCodec {
         for (com.github.jocull.raftcache.lib.raft.messages.proto.RaftLog entry : response.getEntriesList()) {
             entries.add(fromProto(entry));
         }
+        // The offered state (compaction-edge fallback): absence decodes to no
+        // offer (null payload) — the pre-2026-12-22 frame shape — so an old
+        // holder degrades exactly as before.
+        final byte[] snapshotPayload = response.getSnapshotPayload().isEmpty()
+                ? null
+                : response.getSnapshotPayload().toByteArray();
         return new LogFetchResponse(new Request(UUID.fromString(response.getRequestId())),
-                response.getCovered(), entries, fromProto(response.getCommittedTermIndex()));
+                response.getCovered(), entries, fromProto(response.getCommittedTermIndex()),
+                snapshotPayload, response.getSnapshotAppliedIndex());
     }
 
     private static VoteRequest fromProto(com.github.jocull.raftcache.lib.raft.messages.proto.VoteRequest vote) {

@@ -390,6 +390,12 @@ message LogFetchResponse {
   bool           covered              = 2;  // false = the full range was not in the holder's log (compacted past `from`, or below `to`)
   repeated RaftLog entries            = 3;  // the served [from..to], in index order
   TermIndex      committed_term_index = 4;  // the holder's own committed point (honest reporting)
+  // LEADER-CATCHUP §4 compaction-edge fallback (2026-12-22): when the range is
+  // compacted away, the holder still HOLDS that state in memory — it offers it
+  // (JDK-serialized, the same payload shape InstallSnapshot carries) so the
+  // leader can adopt the state instead of degrading. Absent/0 = not offered.
+  bytes          snapshot_payload       = 5;  // the holder's in-memory state (absent when covered, or no snapshot source)
+  int64          snapshot_applied_index = 6;  // the applied boundary of the payload (0 = absent); the leader adopts it only when it reaches `to`
 }
 
 // ---------------------------------------------------------------------------
