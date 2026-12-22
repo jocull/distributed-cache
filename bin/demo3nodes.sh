@@ -15,6 +15,7 @@
 # with the failing step named. All node/client logs land under out/demo-<timestamp>/.
 #
 # Override the port base (default 9101 → nodes :9101/:9102/:9103) with PORT_BASE=…
+# Override the node JVM options with NODE_OPTS=… (e.g. NODE_OPTS="-Dnode.leaderCatchup=true")
 
 set -euo pipefail
 cd "$(dirname "$0")/.."
@@ -23,6 +24,7 @@ command -v java >/dev/null 2>&1 || { echo "FAIL: java not found on PATH" >&2; ex
 command -v mvn  >/dev/null 2>&1 || { echo "FAIL: mvn not found on PATH"  >&2; exit 1; }
 
 PORT_BASE="${PORT_BASE:-9101}"
+NODE_OPTS="${NODE_OPTS:-}"
 P1="$PORT_BASE"
 P2="$((PORT_BASE + 1))"
 P3="$((PORT_BASE + 2))"
@@ -98,7 +100,8 @@ pass_step "build + classpath"
 echo "step 2/6: starting nodes :$P1 :$P2 :$P3"
 start_node() {
   local port="$1" peers="$2"
-  java -cp "$CP" com.github.jocull.raftcache.NodeMain \
+  # shellcheck disable=SC2086  # NODE_OPTS is meant to word-split into JVM flags
+  java $NODE_OPTS -cp "$CP" com.github.jocull.raftcache.NodeMain \
     --port "$port" --peers "$peers" --id "node-$port" \
     >"$DIR/node-$port.log" 2>&1 &
   echo "$!" >"$DIR/node-$port.pid"
