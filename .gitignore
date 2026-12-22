@@ -5,4 +5,5 @@ out/
 
 # Jepsen harness artifacts (results, timelines, logs)
 jepsen/jepsen-data/
+jepsen/jepsen/
 jepsen/__pycache__/
