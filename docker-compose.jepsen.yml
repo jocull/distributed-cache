@@ -50,7 +50,11 @@ services:
       # path is served by a fresh quorum-confirmation round (read-index) — no per-read
       # log entry, no clock assumption. The A4 Jepsen gate runs with it ON; it becomes
       # the default (opt out: =false) at closeout.
-      JAVA_TOOL_OPTIONS: "-Xmx320m -Xms128m -XX:MaxMetaspaceSize=96m -Dnode.awaitPeersBeforeStart=true -Dnode.autoReconnect=true -Dnode.readIndex=true"
+      # -Dnode.leaderCatchup=true (design/LEADER-CATCHUP-SPEC.md §8): the #7 battery
+      # gate runs with it ON — a newly-elected leader fetches the missing committed
+      # prefix from a reachable holder before serving. Default OFF until this gate
+      # closes; ON requires an upgraded fleet (§11.5).
+      JAVA_TOOL_OPTIONS: "-Xmx320m -Xms128m -XX:MaxMetaspaceSize=96m -Dnode.awaitPeersBeforeStart=true -Dnode.autoReconnect=true -Dnode.readIndex=true -Dnode.leaderCatchup=true"
     ports:
       - "9101:9101"
     networks: [raftcache-jepsen]
@@ -70,7 +74,11 @@ services:
       # path is served by a fresh quorum-confirmation round (read-index) — no per-read
       # log entry, no clock assumption. The A4 Jepsen gate runs with it ON; it becomes
       # the default (opt out: =false) at closeout.
-      JAVA_TOOL_OPTIONS: "-Xmx320m -Xms128m -XX:MaxMetaspaceSize=96m -Dnode.awaitPeersBeforeStart=true -Dnode.autoReconnect=true -Dnode.readIndex=true"
+      # -Dnode.leaderCatchup=true (design/LEADER-CATCHUP-SPEC.md §8): the #7 battery
+      # gate runs with it ON — a newly-elected leader fetches the missing committed
+      # prefix from a reachable holder before serving. Default OFF until this gate
+      # closes; ON requires an upgraded fleet (§11.5).
+      JAVA_TOOL_OPTIONS: "-Xmx320m -Xms128m -XX:MaxMetaspaceSize=96m -Dnode.awaitPeersBeforeStart=true -Dnode.autoReconnect=true -Dnode.readIndex=true -Dnode.leaderCatchup=true"
     ports:
       - "9102:9102"
     networks: [raftcache-jepsen]
@@ -90,7 +98,11 @@ services:
       # path is served by a fresh quorum-confirmation round (read-index) — no per-read
       # log entry, no clock assumption. The A4 Jepsen gate runs with it ON; it becomes
       # the default (opt out: =false) at closeout.
-      JAVA_TOOL_OPTIONS: "-Xmx320m -Xms128m -XX:MaxMetaspaceSize=96m -Dnode.awaitPeersBeforeStart=true -Dnode.autoReconnect=true -Dnode.readIndex=true"
+      # -Dnode.leaderCatchup=true (design/LEADER-CATCHUP-SPEC.md §8): the #7 battery
+      # gate runs with it ON — a newly-elected leader fetches the missing committed
+      # prefix from a reachable holder before serving. Default OFF until this gate
+      # closes; ON requires an upgraded fleet (§11.5).
+      JAVA_TOOL_OPTIONS: "-Xmx320m -Xms128m -XX:MaxMetaspaceSize=96m -Dnode.awaitPeersBeforeStart=true -Dnode.autoReconnect=true -Dnode.readIndex=true -Dnode.leaderCatchup=true"
     ports:
       - "9103:9103"
     networks: [raftcache-jepsen]
@@ -110,7 +122,11 @@ services:
       # path is served by a fresh quorum-confirmation round (read-index) — no per-read
       # log entry, no clock assumption. The A4 Jepsen gate runs with it ON; it becomes
       # the default (opt out: =false) at closeout.
-      JAVA_TOOL_OPTIONS: "-Xmx320m -Xms128m -XX:MaxMetaspaceSize=96m -Dnode.awaitPeersBeforeStart=true -Dnode.autoReconnect=true -Dnode.readIndex=true"
+      # -Dnode.leaderCatchup=true (design/LEADER-CATCHUP-SPEC.md §8): the #7 battery
+      # gate runs with it ON — a newly-elected leader fetches the missing committed
+      # prefix from a reachable holder before serving. Default OFF until this gate
+      # closes; ON requires an upgraded fleet (§11.5).
+      JAVA_TOOL_OPTIONS: "-Xmx320m -Xms128m -XX:MaxMetaspaceSize=96m -Dnode.awaitPeersBeforeStart=true -Dnode.autoReconnect=true -Dnode.readIndex=true -Dnode.leaderCatchup=true"
     ports:
       - "9104:9104"
     networks: [raftcache-jepsen]
@@ -130,7 +146,11 @@ services:
       # path is served by a fresh quorum-confirmation round (read-index) — no per-read
       # log entry, no clock assumption. The A4 Jepsen gate runs with it ON; it becomes
       # the default (opt out: =false) at closeout.
-      JAVA_TOOL_OPTIONS: "-Xmx320m -Xms128m -XX:MaxMetaspaceSize=96m -Dnode.awaitPeersBeforeStart=true -Dnode.autoReconnect=true -Dnode.readIndex=true"
+      # -Dnode.leaderCatchup=true (design/LEADER-CATCHUP-SPEC.md §8): the #7 battery
+      # gate runs with it ON — a newly-elected leader fetches the missing committed
+      # prefix from a reachable holder before serving. Default OFF until this gate
+      # closes; ON requires an upgraded fleet (§11.5).
+      JAVA_TOOL_OPTIONS: "-Xmx320m -Xms128m -XX:MaxMetaspaceSize=96m -Dnode.awaitPeersBeforeStart=true -Dnode.autoReconnect=true -Dnode.readIndex=true -Dnode.leaderCatchup=true"
     ports:
       - "9105:9105"
     networks: [raftcache-jepsen]
