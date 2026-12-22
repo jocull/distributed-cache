@@ -363,6 +363,36 @@ message FailoverResponse {
 }
 
 // ---------------------------------------------------------------------------
+// leader catch-up (LEADER-CATCHUP-SPEC.md, 2026-12-21): the log-fetch pair —
+// the leader, on takeover, requests the committed prefix it is missing and
+// the holder serves it from its in-memory log. The committed-point QUERY
+// direction reuses StateRequest/StateResponse (StateResponse field 6 already
+// carries the committed TermIndex), so this pair is the ONLY new wire.
+// Side-effect-free on the responder by contract (no term bump, no vote, no
+// state change — the §8.6 standing rule, ENDURANCE-EXTREME postmortem).
+// ---------------------------------------------------------------------------
+
+// Leader -> holder: the contiguous committed range to serve, inclusive.
+// Term axes are informational (the responder keys on the index axis); the
+// index axis is the wire. `from` is the first wanted index (the leader's
+// committed index + 1), `to` the last (the holder's committed index).
+message LogFetchRequest {
+  string  request_id = 1;   // Request base: UUID as canonical string
+  TermIndex from      = 2;  // first wanted index, inclusive
+  TermIndex to        = 3;  // last wanted index, inclusive
+}
+
+// Holder -> leader: the served entries (empty when not covered) + honest
+// reporting — the holder's committed point, so the leader can verify the
+// coverage claim without trusting `covered` alone.
+message LogFetchResponse {
+  string         request_id           = 1;  // Response base: echoes the request's id
+  bool           covered              = 2;  // false = the full range was not in the holder's log (compacted past `from`, or below `to`)
+  repeated RaftLog entries            = 3;  // the served [from..to], in index order
+  TermIndex      committed_term_index = 4;  // the holder's own committed point (honest reporting)
+}
+
+// ---------------------------------------------------------------------------
 // cluster membership verb (MEMBERSHIP Stage 1)
 // ---------------------------------------------------------------------------
 
@@ -432,9 +462,11 @@ message Acknowledgement {
 // Field numbers 1–14 are FROZEN (compatibility rule 1); 15–20 were appended by
 // B1 following the same rule; 21 (cluster_join_request) by MEMBERSHIP Stage 1
 // (2026-11-27); 22 (cache_flush_request) by FLUSHALL (2026-12-07);
-// 23–24 (failover_request/failover_response) by FAILOVER (2026-12-08).
+// 23–24 (failover_request/failover_response) by FAILOVER (2026-12-08);
+// 25–26 (log_fetch_request/log_fetch_response) by LEADER-CATCHUP (2026-12-21,
+// LEADER-CATCHUP-SPEC.md).
 // To add a new wire message later: append a new variant with the next unused
-// number (1–24 are already allocated).
+// number (1–26 are already allocated).
 message WireMessage {
   oneof message {
     AcknowledgeEntries        acknowledge_entries         = 1;
@@ -472,5 +504,12 @@ message WireMessage {
     // append-only rule.
     FailoverRequest           failover_request            = 23;
     FailoverResponse          failover_response           = 24;
+    // LEADER-CATCHUP (2026-12-21, LEADER-CATCHUP-SPEC.md): the log-fetch pair —
+    // the leader's takeover catch-up requests its missing committed prefix
+    // from a holder (the query direction reuses state_request/state_response).
+    // The next unused numbers after the FAILOVER append, per the same
+    // append-only rule.
+    LogFetchRequest           log_fetch_request           = 25;
+    LogFetchResponse          log_fetch_response          = 26;
   }
 }

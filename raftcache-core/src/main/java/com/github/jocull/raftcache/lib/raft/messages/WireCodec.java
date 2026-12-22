@@ -46,7 +46,11 @@ import java.util.UUID;
  * (since FLUSHALL, 2026-12-07 — an empty marker payload; the same payload also
  * rides as a {@code RaftLog} entry) — and, since MEMBERSHIP Stage 1 (2026-11-27),
  * the membership verb {@link ClusterJoinRequest} (join/leave of one named member;
- * the same payload also rides as a {@code RaftLog} entry).
+ * the same payload also rides as a {@code RaftLog} entry), the handover pair
+ * {@link FailoverRequest}/{@link FailoverResponse} (since FAILOVER, 2026-12-08),
+ * and the fetch pair {@link LogFetchRequest}/{@link LogFetchResponse} (since
+ * LEADER-CATCHUP, 2026-12-21 — the takeover catch-up's missing committed prefix;
+ * its entries ride the same {@code RaftLog} oneof).
  * Value types ({@link TermIndex}, both {@code NodeIdentifier}s, {@link NodeAddress})
  * and the {@code KeyData*} payloads are NOT frame types — they travel as nested
  * fields of the messages that carry them ({@code RaftLog.oneof entry} and
@@ -78,7 +82,7 @@ import java.util.UUID;
  * package-private wire-reconstruction factories on {@code Request}/{@code StateRequest}.
  */
 public final class WireCodec {
-    private static final int FRAME_VARIANTS = 24;
+    private static final int FRAME_VARIANTS = 26;
 
     private WireCodec() {
     }
@@ -159,6 +163,16 @@ public final class WireCodec {
         // FAILOVER (2026-12-08, FAILOVER.md): the operator-initiated handover frame pair.
         roundTrip(new FailoverRequest());
         roundTrip(new FailoverResponse(new Request(), FailoverStatus.INITIATED));
+        // LEADER-CATCHUP (2026-12-21, LEADER-CATCHUP-SPEC.md): the fetch pair —
+        // the covered path (entries ride the shared RaftLog oneof) and the
+        // compacted-edge path (covered=false, no entries).
+        roundTrip(new LogFetchRequest(new TermIndex(1, 1L), new TermIndex(1, 3L)));
+        roundTrip(new LogFetchResponse(new Request(), true, List.of(
+                new AppendEntries.RaftLog(new TermIndex(1, 2L),
+                        new KeyDataInput("warm", Map.of("d", new byte[]{1}))),
+                new AppendEntries.RaftLog(new TermIndex(1, 3L),
+                        new KeyDataDeleteInput("warm"))), new TermIndex(1, 3L)));
+        roundTrip(new LogFetchResponse(new Request(), false, List.of(), new TermIndex(1, 2L)));
         // The read payload is not a frame variant — it crosses as raw bytes (B §3.2),
         // so round-trip it through its own pair.
         decodeKeyDataOutput(serialize(new KeyDataOutput("warm", Map.of("d", new byte[]{1}), 1L)));
@@ -258,6 +272,12 @@ public final class WireCodec {
         if (message instanceof FailoverResponse) {
             return WireMessage.newBuilder().setFailoverResponse(toProto((FailoverResponse) message)).build().toByteArray();
         }
+        if (message instanceof LogFetchRequest) {
+            return WireMessage.newBuilder().setLogFetchRequest(toProto((LogFetchRequest) message)).build().toByteArray();
+        }
+        if (message instanceof LogFetchResponse) {
+            return WireMessage.newBuilder().setLogFetchResponse(toProto((LogFetchResponse) message)).build().toByteArray();
+        }
         if (message instanceof KeyDataOutput) {
             // The read response (B §3.2) — a payload, not a frame: no envelope variant,
             // so the raw protocol-buffers bytes are the wire form. The transport
@@ -330,6 +350,10 @@ public final class WireCodec {
                 return fromProto(message.getFailoverRequest());
             case FAILOVER_RESPONSE:
                 return fromProto(message.getFailoverResponse());
+            case LOG_FETCH_REQUEST:
+                return fromProto(message.getLogFetchRequest());
+            case LOG_FETCH_RESPONSE:
+                return fromProto(message.getLogFetchResponse());
             case MESSAGE_NOT_SET:
             default:
                 throw new com.google.protobuf.InvalidProtocolBufferException(
@@ -843,6 +867,51 @@ public final class WireCodec {
     private static FailoverResponse fromProto(com.github.jocull.raftcache.lib.raft.messages.proto.FailoverResponse response) {
         return new FailoverResponse(new Request(UUID.fromString(response.getRequestId())),
                 fromProto(response.getStatus()));
+    }
+
+    // LEADER-CATCHUP (2026-12-21, LEADER-CATCHUP-SPEC.md): the fetch pair. The
+    // entries reuse the AppendEntries RaftLog conversion verbatim (the same
+    // closed-set oneof); the response's committed point rides the same TermIndex
+    // shape as StateResponse's field 6.
+
+    private static com.github.jocull.raftcache.lib.raft.messages.proto.LogFetchRequest toProto(LogFetchRequest request) {
+        return com.github.jocull.raftcache.lib.raft.messages.proto.LogFetchRequest.newBuilder()
+                .setRequestId(request.getRequestId().toString())
+                .setFrom(toProto(request.getFrom()))
+                .setTo(toProto(request.getTo()))
+                .build();
+    }
+
+    private static com.github.jocull.raftcache.lib.raft.messages.proto.LogFetchResponse toProto(LogFetchResponse response) {
+        com.github.jocull.raftcache.lib.raft.messages.proto.LogFetchResponse.Builder builder =
+                com.github.jocull.raftcache.lib.raft.messages.proto.LogFetchResponse.newBuilder()
+                        .setRequestId(response.getRequestId().toString())
+                        .setCovered(response.isCovered())
+                        .setCommittedTermIndex(toProto(response.getCommittedTermIndex()));
+        response.getEntries().forEach(entry -> builder.addEntries(toProto(entry)));
+        return builder.build();
+    }
+
+    private static LogFetchRequest fromProto(com.github.jocull.raftcache.lib.raft.messages.proto.LogFetchRequest request) {
+        // A well-formed request carries both bounds; no old sender exists (variant 25
+        // is new), so absence means a malformed or hostile frame — fail closed
+        // instead of decoding to a phantom (0,0) EPOCH range.
+        if (!request.hasFrom() || !request.hasTo()) {
+            throw new IllegalArgumentException(
+                    "LogFetchRequest is missing its from/to bounds — a malformed or hostile frame: " + request);
+        }
+        return new LogFetchRequest(UUID.fromString(request.getRequestId()),
+                fromProto(request.getFrom()), fromProto(request.getTo()));
+    }
+
+    private static LogFetchResponse fromProto(com.github.jocull.raftcache.lib.raft.messages.proto.LogFetchResponse response)
+            throws com.google.protobuf.InvalidProtocolBufferException {
+        List<AppendEntries.RaftLog> entries = new ArrayList<>(response.getEntriesCount());
+        for (com.github.jocull.raftcache.lib.raft.messages.proto.RaftLog entry : response.getEntriesList()) {
+            entries.add(fromProto(entry));
+        }
+        return new LogFetchResponse(new Request(UUID.fromString(response.getRequestId())),
+                response.getCovered(), entries, fromProto(response.getCommittedTermIndex()));
     }
 
     private static VoteRequest fromProto(com.github.jocull.raftcache.lib.raft.messages.proto.VoteRequest vote) {
