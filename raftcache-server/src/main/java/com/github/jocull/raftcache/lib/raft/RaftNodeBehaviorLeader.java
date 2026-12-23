@@ -1557,9 +1557,11 @@ class RaftNodeBehaviorLeader extends RaftNodeBehavior {
     public void onCacheRead(NodeConnectionOutbound sender, CacheReadRequest request) {
         final String key = request.getKey();
         if (catchUpPending()) {
-            // The future always settles (each fan-out stage is bounded by the request
-            // timeout), so the read answers within its own window — and only after the
-            // caught-up committed state is in place (or the documented-residual proceed).
+            // The future always settles (the state stage is bounded by the gate peer
+            // deadline, the fetch stage by the request timeout — see RaftNodeImpl's
+            // CATCHUP_*_STAGE constants), so the read answers within its own window — and
+            // only after the caught-up committed state is in place (or the
+            // documented-residual proceed).
             LOGGER.debug("{} CacheRead (key={}) arrived before the takeover catch-up settled — chaining behind it",
                     self.getId(), key);
             catchUp.whenComplete((ignored, error) -> onCacheRead(sender, request));

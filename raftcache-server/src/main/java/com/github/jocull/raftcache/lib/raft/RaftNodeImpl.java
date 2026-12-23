@@ -26,6 +26,7 @@ import java.util.*;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.ScheduledThreadPoolExecutor;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Function;
@@ -106,10 +107,29 @@ class RaftNodeImpl implements RaftNode {
     private volatile boolean readIndex = true;
     // LEADER-CATCHUP (design/LEADER-CATCHUP-SPEC.md §8): the once-per-takeover catch-up —
     // query reachable peers for the highest committed point, fetch the missing committed
-    // prefix from a holder that still has it, then serve. Default OFF: ON requires an
-    // upgraded fleet (fetch frames are unusable to old peers — they degrade to proceed,
-    // §11.5).
-    private volatile boolean leaderCatchup = false;
+    // prefix from a holder that still has it, then serve. Default true — the gate closed
+    // (design/LEADER-CATCHUP-COMPACTION-EDGE-2026-12-22.md): endurance-storm 29→0 stale
+    // reads, two-kill-storm no regression, full battery GREEN. Opt OUT per node JVM with
+    // -Dnode.leaderCatchup=false — same -D convention as readIndex.
+    private volatile boolean leaderCatchup = true;
+    // The takeover gate's state-query peer deadline (LEADER-CATCHUP-SPEC.md §3/§4): how
+    // long one peer may hold the gate — reads chained, writes NOT_LEADER — before it
+    // counts as a non-responder for THIS takeover. Tighter than the 5 s request timeout on
+    // purpose: a live peer answers a pure state read in milliseconds (the repo's own soft
+    // SLO is a 250 ms p99 ack), while a dead peer would otherwise hold the gate for its
+    // full request timeout — the exact stall getLeader's EAGER SETTLE removed (S1 canary,
+    // 2026-12-09). A peer that misses the deadline is the documented §3/M==C residual
+    // (proceed with the best point seen) — the gate still settles deterministically, so a
+    // chained read cannot hang and the §8 "leader up <= 5 s" bar holds.
+    private static final long CATCHUP_STATE_STAGE_DEADLINE_MS = 500L;
+    // The log-fetch stage keeps the full request timeout (NodeRequests' 5 s cancellation),
+    // NOT the state stage's deadline: the holder answers from its log, and under storm load
+    // (snapshot transfers in flight) that response can arrive 500 ms–5 s late — dropping it
+    // at the state stage's pace is exactly the endurance-storm RED of 2026-12-22 (a live
+    // holder missed, the takeover proceeded with a lower point, 23 keys stale). The state
+    // stage is a liveness probe (tight is right); the fetch stage carries real state (the
+    // request-timeout bound, spec §4, is right).
+    private static final long CATCHUP_FETCH_STAGE_TIMEOUT_MS = 5_000L;
 
     // A2 re-dial policy state (per-peer backoff slots), design/AUTO-RECONNECT-SPEC.md §5.3.
     // Touched ONLY on the node executor (reconnectPeers is called from the two existing
@@ -661,11 +681,12 @@ class RaftNodeImpl implements RaftNode {
         // stale previous behavior — the applyFetched role check then degrades a valid
         // catch-up (and a step-down check against the wrong behavior is unsound).
         if (!leaderCatchup) {
-            // Default OFF: no fan-out, no fetch — the gates are no-ops and the takeover
+            // Opted OUT (-Dnode.leaderCatchup=false): no fan-out, no fetch — the takeover
             // is bit-identical to the pre-feature one.
             catchUp.complete(null);
         } else {
-            runLeaderCatchup().whenComplete((ignored, error) -> {
+            final CompletableFuture<Void> fanOut = startLeaderCatchup();
+            fanOut.whenComplete((ignored, error) -> {
                 // The degrade point (spec §3/§11.4/§11.5): logged, the gate is still
                 // settled, the leader stays leader — a read chained behind it cannot hang.
                 if (error != null) {
@@ -676,6 +697,17 @@ class RaftNodeImpl implements RaftNode {
             });
         }
         return (RaftNodeBehaviorLeader) behavior;
+    }
+
+    // The takeover's degrade wrapper (spec §3/§11.4/§11.5): a synchronous throw out of the
+    // fan-out setup becomes a failed future — the leader stays leader, a chained read
+    // cannot hang — instead of escaping convertToLeader() and sinking the takeover.
+    private CompletableFuture<Void> startLeaderCatchup() {
+        try {
+            return runLeaderCatchup();
+        } catch (RuntimeException e) {
+            return CompletableFuture.failedFuture(e);
+        }
     }
 
     // LEADER-CATCHUP (2026-12-21, LEADER-CATCHUP-SPEC.md §3–§4): the once-per-takeover
@@ -693,10 +725,11 @@ class RaftNodeImpl implements RaftNode {
         if (committed == null) {
             return CompletableFuture.completedFuture(null);
         }
-        // (2) The committed-point query fan-out. Each future is bounded by the 5 s
-        // request timeout; a non-responding peer is simply absent from the answers
-        // (the getLeader shape) and must not sink the whole query — the wedged-laggard
-        // shape.
+        // (2) The committed-point query fan-out. Each future is bounded by the state-stage
+        // peer deadline (CATCHUP_STATE_STAGE_DEADLINE_MS) — NOT the 5 s request timeout: a
+        // dead peer must not hold the gate hostage for its full timeout (the getLeader
+        // EAGER SETTLE shape). A non-responding peer is simply absent from the answers (the
+        // getLeader shape) and must not sink the whole query — the wedged-laggard shape.
         final List<NodeConnectionOutbound> peers;
         synchronized (activeConnections) {
             peers = List.copyOf(activeConnections);
@@ -706,8 +739,20 @@ class RaftNodeImpl implements RaftNode {
             return CompletableFuture.completedFuture(null);
         }
         final List<CompletableFuture<StateResponse>> stateFutures = peers.stream()
-                .map(peer -> peer.sendStateRequest(new StateRequest()))
-                .map(future -> future.handle((response, failure) -> response))
+                .map(peer -> {
+                    // A peer that throws synchronously (a closing channel, a stub) is a
+                    // non-responder — the same degrade as a timed-out peer — not an
+                    // exception that escapes convertToLeader() and sinks the takeover.
+                    try {
+                        return peer.sendStateRequest(new StateRequest());
+                    } catch (RuntimeException e) {
+                        final CompletableFuture<StateResponse> failed = new CompletableFuture<>();
+                        failed.completeExceptionally(e);
+                        return failed;
+                    }
+                })
+                .map(future -> future.orTimeout(CATCHUP_STATE_STAGE_DEADLINE_MS, TimeUnit.MILLISECONDS)
+                        .handle((response, failure) -> response))
                 .collect(Collectors.toList());
         return AsyncUtilities.sequence(stateFutures)
                 .thenComposeAsync(stateResponses -> {
@@ -765,8 +810,17 @@ class RaftNodeImpl implements RaftNode {
         final LogFetchRequest fetch = new LogFetchRequest(
                 new com.github.jocull.raftcache.lib.raft.messages.TermIndex(0, committed.getIndex() + 1),
                 new com.github.jocull.raftcache.lib.raft.messages.TermIndex(best.getTerm(), best.getIndex()));
+        // The fetch stage keeps the full request timeout (CATCHUP_FETCH_STAGE_TIMEOUT_MS,
+        // matching NodeRequests' 5 s cancellation) — NOT the state stage's 500 ms: the
+        // holder answers from its log, and under storm load that response can arrive
+        // 500 ms–5 s late. Bounding it at the state stage's pace is the 2026-12-22
+        // endurance-storm RED (a live holder missed at the 500 ms mark, the takeover
+        // proceeded with a lower point, 23 keys stale). A candidate that dies between its
+        // state answer and its fetch answer degrades to a non-responding candidate (the
+        // covered/all-settle logic handles the exceptional future).
         final List<CompletableFuture<LogFetchResponse>> fetchFutures = candidates.stream()
-                .map(peer -> peer.sendLogFetchRequest(fetch))
+                .map(peer -> peer.sendLogFetchRequest(fetch)
+                        .orTimeout(CATCHUP_FETCH_STAGE_TIMEOUT_MS, TimeUnit.MILLISECONDS))
                 .collect(Collectors.toList());
         final CompletableFuture<LogFetchResponse> covered = new CompletableFuture<>();
         for (final CompletableFuture<LogFetchResponse> future : fetchFutures) {

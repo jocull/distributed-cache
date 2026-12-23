@@ -226,19 +226,19 @@ class RaftNodeBehaviorLeaderCatchupTest {
         }
     }
 
-    // the flag's default, and the rollout claim (spec §8: default OFF initially)
+    // the flag's default (ON — the #7 gate closed) and the opt-out round-trip
 
     @Test
-    void flagPlumbing_defaultsOff_andRoundTrips() {
+    void flagPlumbing_defaultsOn_andRoundTrips() {
         try (final PassThruMiddleware middleware = new PassThruMiddleware();
              final RaftManager raftManager = new RaftManager(new InMemoryTopologyDiscovery(), middleware)) {
             final RaftNode node = raftManager.newNode("node", new NodeAddress("node-addr"));
-            assertFalse(node.leaderCatchup(),
-                    "the catch-up flag must default OFF (spec §8: the #7 battery gates the flip)");
-            node.setLeaderCatchup(true);
-            assertTrue(node.leaderCatchup(), "setLeaderCatchup(true) must enable the flag");
+            assertTrue(node.leaderCatchup(),
+                    "the catch-up flag must default ON (the #7 gate closed — design/LEADER-CATCHUP-COMPACTION-EDGE-2026-12-22.md)");
             node.setLeaderCatchup(false);
             assertFalse(node.leaderCatchup(), "setLeaderCatchup(false) must opt the flag out");
+            node.setLeaderCatchup(true);
+            assertTrue(node.leaderCatchup(), "setLeaderCatchup(true) must re-enable the flag");
         }
     }
 
@@ -260,8 +260,9 @@ class RaftNodeBehaviorLeaderCatchupTest {
 
             final RaftNodeImpl node = newLaggingCandidate(middleware, raftManager,
                     List.of(keyA, keyB), List.of(holder), null, "peerA", "peerB");
+            node.setLeaderCatchup(false); // the default is now ON — opt OUT to exercise the flag-OFF path
             try {
-                node.convertToLeader(); // flag default OFF — the takeover is bit-identical to before
+                node.convertToLeader(); // flag OFF — the takeover is bit-identical to the pre-feature one
                 awaitSettled(leaderOf(node));
                 sleep(150L);
 

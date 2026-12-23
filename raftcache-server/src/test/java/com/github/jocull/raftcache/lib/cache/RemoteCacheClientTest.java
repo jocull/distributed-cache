@@ -281,6 +281,12 @@ class RemoteCacheClientTest {
      * B §3.5 bounded retry: while the client still points at the old leader, the cluster has
      * already elected a fresh one — the write lands on the demoted node, gets NOT_LEADER, and
      * the client recovers with a single re-discovery + retry on the new, higher-term leader.
+     *
+     * <p>The acceptance write takes the bounded-retry contract (B §3.5; same as t8/t9): with
+     * leader catch-up ON by default, the fresh leader's bounded takeover gate can cover the
+     * first retry — a documented, retryable NOT_LEADER (LEADER-CATCHUP-SPEC.md §4 write-gate),
+     * not a redirect failure. The redirect choreography itself (NOT_LEADER + hint to the
+     * fresh leader) is still what carries the write.
      */
     @Test
     void t7_notLeaderReplyAbandonsAndRetriesFreshLeaderOnce() {
@@ -298,8 +304,9 @@ class RemoteCacheClientTest {
             kit.awaitSingleLeader("No single leader after restore", WAIT, UNIT); // the old one is demoted now
 
             // The client still points at the demoted node: this write gets NOT_LEADER and must
-            // recover on its own — one re-discovery, one retry, on the higher-term leader.
-            client.put("again", data()).join();
+            // recover on its own — one re-discovery, one retry, on the higher-term leader
+            // (bounded retries: the fresh leader's takeover gate may cover the first one).
+            putEventually(client, "again", 8, 250L);
 
             final int freshIdx = kit.indexOf(freshLeader);
             final long index = kit.cache(freshIdx).getLastAppliedIndex();

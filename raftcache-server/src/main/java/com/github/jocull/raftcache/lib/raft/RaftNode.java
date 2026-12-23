@@ -269,11 +269,11 @@ public interface RaftNode {
     }
 
     /**
-     * Whether leader catch-up on takeover is enabled on this node. Default {@code false}
-     * (spec §8: default OFF initially; the #7 battery gates the flip to ON, and ON requires
-     * an upgraded fleet — fetch frames are unusable to old peers, §11.5).
+     * Whether leader catch-up on takeover is enabled on this node. Default {@code true}
+     * (spec §8 rollout: the #7 battery gate closed — design/LEADER-CATCHUP-COMPACTION-EDGE-2026-12-22.md;
+     * opt out per JVM with {@code -Dnode.leaderCatchup=false}).
      */
     default boolean leaderCatchup() {
-        return false;
+        return true;
     }
 }
