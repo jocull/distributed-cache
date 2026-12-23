@@ -421,7 +421,7 @@ is a natural *consumer* of the Stage-1 artifact: "state → portable object" alr
 2. **`getSnapshot()` global-version TODO** — resolved as designed in Stage 1 (carry `DataVersion`
    through, so version counters survive; the map's global counter is derived on read).
 3. **Compaction threshold N.** etcd defaults to thousands of entries; for a cache workload a much
-   smaller N is defensible since re-apply is cheap. Resolved by delivery — the trigger shipped as `SNAPSHOT_TRIGGER_ENTRIES = 5` at `RaftNodeBehaviorLeader` (Stage 5, `3fd7e6c`/`9f0a705`), so this is no longer an open pick.
+   smaller N is defensible since re-apply is cheap. Resolved by delivery — the trigger shipped as `SNAPSHOT_TRIGGER_ENTRIES = 5` at `RaftNodeBehaviorLeader` (Stage 5, `3fd7e6c`/`9f0a705`), so this is no longer an open pick. *Revisited 2026-12-23:* the small value snapshot-transferred a handful of appendable entries and livelocked a 5-node cluster under leadership rotation — raised to 512 (the compaction retention window) per `design/SNAPSHOT-TRIGGER-LIVENESS-2026-12-23.md`.
 4. **Snapshot retention after all followers catch up** (paper §7.1's "leader discards the snapshot
    when all followers have caught up"). The `RaftLogs` boundary must *stay* (the log still starts
    there); only the byte payload is droppable. Not implemented in the delivered stages — remains an open, deferred design call (retention is a resource-policy choice, not a correctness requirement).

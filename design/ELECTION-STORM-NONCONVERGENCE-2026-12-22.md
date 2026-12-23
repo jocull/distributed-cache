@@ -91,6 +91,14 @@ Liveness lost; **consistency intact** — the cluster refused all writes
 safe (crash at setup, no history, no silent stale serve). No acknowledged write
 was lost: the storm predates this test's first write.
 
+> **Update (2026-12-23):** the small, appendable-gap trigger of this storm — a
+> handful of entries behind the committed point snapshot-transferred — was addressed
+> by `SNAPSHOT-TRIGGER-LIVENESS-2026-12-23.md`: the branch-(b) trigger is raised
+> 5 → 512 (the compaction retention window), so a gap this small takes the append
+> path. That removes the observed incident shape (node5's 5-entry gap, entries still
+> in the log). The transfer's general non-convergence (genuinely large gaps, the
+> defect-#8 class) stands: full closure remains F2.
+
 ## Relation to the ledger and the decision record
 
 - Same residual class as the #7/#8 close (JEPSEN.md §7, 2026-12-17/18 entries):
