@@ -101,10 +101,25 @@ before its election); no new entry is created and no term changes.
   is what keeps the fetch's appends from colliding with freshly appended local
   proposals (a local proposal can carry a term the fetched entry does not
   exceed, which the append guard ISEs on). Reads chain behind the future
-  (`thenCompose`), so a read arriving mid-catch-up waits — bounded by the
-  request timeout — instead of serving stale. A failed/timed-out catch-up
-  completes the future; reads then proceed with the leader's own `C`
-  (documented residual).
+  (`thenCompose`), so a read arriving mid-catch-up waits instead of serving
+  stale. Each fan-out stage is bounded, so the gate always settles:
+  - the **state-query stage** — a liveness probe — by the **gate peer
+    deadline** (500 ms per peer; tighter than the 5 s request timeout on
+    purpose: a dead peer must not hold the takeover gate hostage for its full
+    request timeout — the stall `getLeader`'s EAGER SETTLE removed in the S1
+    canary fix, 2026-12-09). A peer that misses it is a non-responder for
+    this takeover: the same documented residual as a timed-out peer.
+  - the **log-fetch stage** — the holder answering from its log — by the full
+    **request timeout** (5 s). Under storm load (snapshot transfers in flight)
+    that response can arrive 500 ms–5 s late; bounding it at the state stage's
+    pace dropped a live holder in the 2026-12-22 endurance-storm RED (the
+    takeover proceeded with a lower point, 23 keys stale) — the #7 band
+    re-opened. The two stages carry different risks: the state stage's risk is
+    a dead peer holding the gate (tight is right), the fetch stage's risk is a
+    slow live holder carrying the committed state (the request-timeout bound is
+    right).
+  A failed/timed-out catch-up completes the future; reads then proceed with
+  the leader's own `C` (documented residual).
 - **Wire directions:**
   - **Committed-point query: reuse `StateRequest`/`StateResponse`** — no new
     wire types. `StateResponse` already carries the committed `TermIndex`

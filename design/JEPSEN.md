@@ -640,3 +640,17 @@ pre-write** value (write 708 → read 248).
   **both** the 3+-restart shape (#7) and the split 2-kill shape (#8).
   **Reproduction recipe + post-RED cluster state (election storm, terms 5→133+,
   needs full `docker compose down/up` reset):** postmortem §10.4.
+**2026-12-22: the residual class was observed NON-converging.** During the
+  leader-catchup closeout gates, `two-kill-storm` GREEN'd (the storm onset landed
+  inside its last minutes) and the following `endurance-storm` setup crashed on
+  `NoLeaderException` — the post-chaos election storm did not converge: 2 h 45 min,
+  42k+ terms, four simultaneous "Became leader" within 600 ms, the straggler's
+  5-entry gap (at the `SNAPSHOT_TRIGGER_ENTRIES=5` boundary) forcing a 10 MB
+  snapshot whose install was refused every rotation by term inversion ("below our
+  term"), install progress stuck at its start index across all terms. Liveness
+  lost, consistency intact (writes refused, no stale serve; the gate failed safe).
+  The leader-catchup flip is exculpated (catch-up took the M==C no-op path in the
+  window; the straggler never led; the fetch stage never degraded). Same closure
+  path — F2 durable log; do not patch this surface ad hoc (§8.6 precedent).
+  Full record + evidence:
+  `design/ELECTION-STORM-NONCONVERGENCE-2026-12-22.md`.
