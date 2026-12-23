@@ -49,14 +49,27 @@ class RaftNodeBehaviorLeader extends RaftNodeBehavior {
     private final int heartbeatTimeoutMillis = 50;
 
     /**
-     * A follower this far (by index) below the committed point is a "laggard" (SNAPSHOTS.md
-     * stage 5): resending log entries to it is exactly the slow path the snapshot exists to
-     * skip, so it is switched to {@link InstallSnapshot} until acknowledged. Small on
-     * purpose -- this is a low-write cache workload, not a bulk-replication log, so a few
-     * missed entries already qualify; a single entry can never trigger it while progress
-     * is normal.
+     * "Branch (b)" laggard trigger (SNAPSHOTS.md stage 5): a follower this far below the
+     * committed point, whose entries are STILL in the leader's log, is switched to
+     * {@link InstallSnapshot} instead of appends -- the gap is large enough that replay is
+     * the slow path. A follower strictly below the start point (branch (a)) always takes the
+     * snapshot regardless, since its entries are gone and there is nothing to append.
+     * <p>Set to the compaction retention window ({@link #COMPACTION_TRIGGER_ENTRIES}):
+     * the start point only ever advances past a live, acking follower once it is at the
+     * committed point (the compaction all-followers-at-committed gate), so a follower
+     * within the window is at or above the start point and its missing entries are still
+     * in the log -- appendable, and the fast path. A follower beyond it snapshots (a
+     * replay that large is the slow path the snapshot exists for), as does any follower
+     * the start point has overtaken -- which only happens to one excluded from the
+     * witness set, the designed branch-(a) recovery on its return. The old value (5)
+     * was a test-reachability choice that snapshot-transferred a handful of appendable
+     * entries -- a 10 MB, non-converging transfer under leadership rotation that
+     * livelocked a 5-node cluster (design/ELECTION-STORM-NONCONVERGENCE-2026-12-22).
+     * <p>Package-visible (and volatile) so the cross-package
+     * {@code RaftNodeSnapshotRecoveryTest} can shrink it via reflection to exercise the
+     * snapshot path with a small gap (same precedent as {@link #COMPACTION_TRIGGER_ENTRIES}).
      */
-    static final int SNAPSHOT_TRIGGER_ENTRIES = 5;
+    static volatile int SNAPSHOT_TRIGGER_ENTRIES = 512;
 
     /**
      * Bytes per {@link InstallSnapshot} chunk (SNAPSHOTS.md stage 6a). The snapshot
@@ -112,6 +125,14 @@ class RaftNodeBehaviorLeader extends RaftNodeBehavior {
      * class itself is package-private.
      */
     public static volatile int COMPACTION_TRIGGER_ENTRIES = 512;
+
+    /**
+     * Max log entries a single {@link AppendEntries} carries to one follower. A laggard
+     * more than this behind is served in several passes (each reply re-anchors the next
+     * batch at the follower's advanced tail) rather than one oversized RPC. Kept well under
+     * the per-frame wire budget so a batch of entries stays a friendly size.
+     */
+    static volatile int MAX_APPEND_ENTRIES = 200;
 
     /**
      * In-flight snapshot transfer per laggard, keyed by remote node id. The capture is
@@ -463,7 +484,7 @@ class RaftNodeBehaviorLeader extends RaftNodeBehavior {
                 }
             }
 
-            final List<AppendEntries.RaftLog> entries = self.logs.getLogRange(c.getTermIndex(), 200, this::transformLog);
+            final List<AppendEntries.RaftLog> entries = self.logs.getLogRange(c.getTermIndex(), MAX_APPEND_ENTRIES, this::transformLog);
             if (entries.isEmpty() && trigger == AppendEntriesTrigger.CONTINUATION) {
                 // Continuations only send them if there's entries to send, otherwise they stay quiet
                 LOGGER.debug("{} No logs remaining to send on continuation to {}", self.getId(), c.getRemoteNodeId());

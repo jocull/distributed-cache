@@ -86,8 +86,9 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
  */
 class RaftNodeBehaviorLeaderInstallSnapshotTest {
     // The node's entries and its leadership both sit at term 1 (PreVoteTest's
-    // leader-of-term-1 setup). Six entries means the laggard at index 1 sits exactly
-    // one beyond the trigger threshold, so the boundary math is pinned.
+    // leader-of-term-1 setup). The log runs to LAST_INDEX (= the trigger + 1), so the laggard
+    // at index 1 sits exactly AT the branch-(b) threshold. The boundary math is pinned to the
+    // constant, so raising the constant moves the whole suite with it.
     private static final int TERM = 1;
     private static final long LAST_INDEX = RaftNodeBehaviorLeader.SNAPSHOT_TRIGGER_ENTRIES + 1;
     private static final long LAGGARD_INDEX = 1L;
@@ -202,6 +203,28 @@ class RaftNodeBehaviorLeaderInstallSnapshotTest {
         // Cancel whatever the current behavior has scheduled (the leader's 50 ms heartbeat,
         // a follower's election timer) so it cannot interleave further sends after we assert.
         ((RaftNodeBehavior) node.currentReceiver()).close();
+    }
+
+    /**
+     * A LEADER of {@link #TERM} with a SMALL six-entry log (1..6): unlike {@link #newLeader},
+     * its committed point sits well under the (raised) snapshot trigger, so a follower a
+     * handful of entries behind is a "small gap" -- the exact shape the 2026-12-22 livelock
+     * snapshot-transferred. Two peers keep the majority at 2 of 3 so nothing self-elects.
+     */
+    private static RaftNodeImpl smallLeader(RaftManager raftManager) {
+        final RaftNodeImpl node = (RaftNodeImpl) raftManager.newNode("node", new NodeAddress("node-addr"));
+        for (long i = 1; i <= 6; i++) {
+            node.logs.appendLog(TERM, "entry-" + i);
+        }
+        node.clusterTopology.register(new NodeIdentifier("peerA", new NodeAddress("peerA-addr")));
+        node.clusterTopology.register(new NodeIdentifier("peerB", new NodeAddress("peerB-addr")));
+        node.start().join();
+        node.convertToCandidate(TERM);
+        final RaftNodeBehaviorLeader leader = node.convertToLeader();
+        assertEquals(NodeStates.LEADER, leader.state);
+        assertEquals(TERM, leader.term);
+        assertEquals(0L, node.logs.getCommittedTermIndex().getIndex(), "nothing committed before the test drives an ack");
+        return node;
     }
 
     // ---- Laggard switch: InstallSnapshot instead of appends ----
@@ -331,9 +354,12 @@ class RaftNodeBehaviorLeaderInstallSnapshotTest {
                     "an untyped payload must not start a snapshot transfer: the boundary would be a guess (BUG-3)");
             assertEquals(1, laggard.appendEntriesSent.size(), "the slow replay path must still send");
             final List<AppendEntries.RaftLog> entries = laggard.appendEntriesSent.get(0).getEntries();
-            assertEquals(RaftNodeBehaviorLeader.SNAPSHOT_TRIGGER_ENTRIES, entries.size());
+            // The gap (512) exceeds one append batch, so this pass carries a full
+            // MAX_APPEND_ENTRIES slice from the follower's tail; the rest follows on reply.
+            assertEquals(RaftNodeBehaviorLeader.MAX_APPEND_ENTRIES, entries.size(), "one append batch per pass");
             assertEquals(LAGGARD_INDEX + 1, entries.get(0).getTermIndex().getIndex(), "the replay starts where the follower's log ends");
-            assertEquals(LAST_INDEX, entries.get(entries.size() - 1).getTermIndex().getIndex());
+            assertEquals(LAGGARD_INDEX + entries.size(), entries.get(entries.size() - 1).getTermIndex().getIndex(),
+                    "the batch is contiguous from the follower's tail");
             closeCurrent(node);
         }
     }
@@ -357,12 +383,13 @@ class RaftNodeBehaviorLeaderInstallSnapshotTest {
 
             leader.appendEntries(RaftNodeBehaviorLeader.AppendEntriesTrigger.INITIAL);
 
-            // The laggard gets the full missing range, entries 2..LAST_INDEX in ascending order.
+            // The laggard gets the missing range in append batches from its tail (the gap,
+            // 512, exceeds one batch, so this pass is a full MAX_APPEND_ENTRIES slice).
             assertEquals(1, laggard.appendEntriesSent.size());
             final List<AppendEntries.RaftLog> entries = laggard.appendEntriesSent.get(0).getEntries();
-            assertEquals(RaftNodeBehaviorLeader.SNAPSHOT_TRIGGER_ENTRIES, entries.size());
+            assertEquals(RaftNodeBehaviorLeader.MAX_APPEND_ENTRIES, entries.size(), "one append batch per pass");
             assertEquals(LAGGARD_INDEX + 1, entries.get(0).getTermIndex().getIndex());
-            assertEquals(LAST_INDEX, entries.get(entries.size() - 1).getTermIndex().getIndex());
+            assertEquals(LAGGARD_INDEX + entries.size(), entries.get(entries.size() - 1).getTermIndex().getIndex());
             assertTrue(laggard.installSnapshotsSent.isEmpty(), "no supplier, no installs");
 
             // The up-to-date follower still receives the (empty) INITIAL append that declares leadership.
@@ -393,8 +420,8 @@ class RaftNodeBehaviorLeaderInstallSnapshotTest {
             // supplier returned null: instead of stalling, the leader replays the missing range.
             assertTrue(laggard.installSnapshotsSent.isEmpty(), "no install when the supplier refuses");
             assertEquals(1, laggard.appendEntriesSent.size(), "the slow replay path must still send");
-            assertEquals(RaftNodeBehaviorLeader.SNAPSHOT_TRIGGER_ENTRIES,
-                    laggard.appendEntriesSent.get(0).getEntries().size());
+            assertEquals(RaftNodeBehaviorLeader.MAX_APPEND_ENTRIES,
+                    laggard.appendEntriesSent.get(0).getEntries().size(), "one append batch per pass");
 
             assertEquals(new TermIndex(TERM, LAST_INDEX), node.logs.getCommittedTermIndex());
             assertFalse(node.logs.hasStartPointSnapshot(), "no compaction while a follower lags");
@@ -413,8 +440,8 @@ class RaftNodeBehaviorLeaderInstallSnapshotTest {
             final RaftNodeBehaviorLeader leader = (RaftNodeBehaviorLeader) node.currentReceiver();
             node.setSnapshotSupplier(() -> new Snapshot(TERM, LAST_INDEX, Map.of()));
 
-            // Laggard at index 2 of 6: once quorum acks the tail, the commit point is 6 and
-            // the gap is 4 -- exactly SNAPSHOT_TRIGGER_ENTRIES - 1, short of the trigger.
+            // Laggard at index 2: once quorum acks the tail, the commit point is LAST_INDEX
+            // and the gap is exactly SNAPSHOT_TRIGGER_ENTRIES - 1, one short of the trigger.
             final RecordingConnection upToDate = new RecordingConnection("upToDate", new TermIndex(TERM, LAST_INDEX));
             final RecordingConnection laggard = new RecordingConnection("laggard", new TermIndex(TERM, 2L));
             node.activeConnections.add(upToDate);
@@ -426,10 +453,50 @@ class RaftNodeBehaviorLeaderInstallSnapshotTest {
             assertTrue(laggard.installSnapshotsSent.isEmpty(), "gap < trigger: this follower is behind, not a laggard, so no install");
             assertEquals(1, laggard.appendEntriesSent.size(), "the missing range is still delivered");
             final List<AppendEntries.RaftLog> entries = laggard.appendEntriesSent.get(0).getEntries();
-            assertEquals((int) (LAST_INDEX - 2L), entries.size(), "the replay carries exactly the entries the follower lacks");
+            // The 511-entry gap exceeds one batch, so this pass is a full MAX_APPEND_ENTRIES
+            // slice from the follower's tail; the rest follows on reply.
+            assertEquals(RaftNodeBehaviorLeader.MAX_APPEND_ENTRIES, entries.size(), "one append batch per pass");
             assertEquals(3L, entries.get(0).getTermIndex().getIndex(), "the replay starts where the follower's log ends");
-            assertEquals(LAST_INDEX, entries.get(entries.size() - 1).getTermIndex().getIndex());
+            assertEquals(2L + entries.size(), entries.get(entries.size() - 1).getTermIndex().getIndex(),
+                    "the batch is contiguous from the follower's tail");
             assertFalse(node.logs.hasStartPointSnapshot(), "S1: no compaction while a live follower lags behind the commit point");
+            closeCurrent(node);
+        }
+    }
+
+    @Test
+    void smallAppendableGap_isAppended_notSnapshot() {
+        // The 2026-12-22 livelock (design/ELECTION-STORM-NONCONVERGENCE): a follower a HANDFUL
+        // of entries behind the committed point (here, five -- the old trigger size) was
+        // snapshot-transferred: a 10 MB capture, ~154 chunk round-trips, non-converging under
+        // ~1 s leadership rotations, which starved the follower and ignited the election storm.
+        // The fix raises the branch-(b) threshold to the compaction retention window (512), so
+        // a gap this small takes the FAST append path. This is the liveness guarantee: a
+        // healthy-but-slightly-behind follower closes its gap in one append, never a storm.
+        try (final PassThruMiddleware middleware = new PassThruMiddleware();
+             final RaftManager raftManager = new RaftManager(new InMemoryTopologyDiscovery(), middleware)) {
+            final RaftNodeImpl node = smallLeader(raftManager);
+            final RaftNodeBehaviorLeader leader = (RaftNodeBehaviorLeader) node.currentReceiver();
+            node.setSnapshotSupplier(() -> new Snapshot(TERM, 6, Map.of()));
+
+            // The laggard at index 1 of 6: a five-entry gap, entirely appendable (the log
+            // still holds entries 2..6). This is the shape the old threshold snapshotted.
+            final RecordingConnection upToDate = new RecordingConnection("upToDate", new TermIndex(TERM, 6L));
+            final RecordingConnection laggard = new RecordingConnection("laggard", new TermIndex(TERM, 1L));
+            node.activeConnections.add(upToDate);
+            node.activeConnections.add(laggard);
+
+            leader.onAcknowledgeEntries(upToDate, new AcknowledgeEntries(TERM, true, ti(TERM, 6L)));
+
+            assertEquals(new TermIndex(TERM, 6L), node.logs.getCommittedTermIndex());
+            assertTrue(laggard.installSnapshotsSent.isEmpty(),
+                    "a small, appendable gap must NOT be snapshot-transferred -- that is the livelock");
+            assertEquals(1, laggard.appendEntriesSent.size(), "the gap closes via the fast append path");
+            assertEquals(2L, laggard.appendEntriesSent.get(0).getEntries().get(0).getTermIndex().getIndex(),
+                    "the append starts where the follower's log ends");
+            assertEquals(6L, laggard.appendEntriesSent.get(0).getEntries()
+                    .get(laggard.appendEntriesSent.get(0).getEntries().size() - 1).getTermIndex().getIndex(),
+                    "the five appendable entries are all delivered");
             closeCurrent(node);
         }
     }
@@ -673,8 +740,8 @@ class RaftNodeBehaviorLeaderInstallSnapshotTest {
             leader.onAcknowledgeEntries(upToDate, new AcknowledgeEntries(TERM, true, ti(TERM, LAST_INDEX)));
 
             assertEquals(new TermIndex(TERM, LAST_INDEX), node.logs.getCommittedTermIndex(), "the ack must still commit the log");
-            // The distinction the gate exists for: at commit 6 the fresh follower's (0,0) is
-            // a 6-entry gap -- PAST the laggard threshold. Without the probe gate the
+            // The distinction the gate exists for: at commit LAST_INDEX the fresh follower's
+            // (0,0) is a LAST_INDEX-entry gap -- PAST the laggard threshold. Without the probe gate the
             // snapshot would have flown; with it, the position is still unknown, so NO
             // snapshot may be decided for this connection.
             assertTrue(fresh.installSnapshotsSent.isEmpty(),
@@ -707,10 +774,10 @@ class RaftNodeBehaviorLeaderInstallSnapshotTest {
     void probeReplyAdoptsTail_compactsAndResumesAppendsBehindBoundary() {
         // The accept side of the probe (Raft §7 recovery through the append path): the
         // follower accepts the epoch-seed probe (containsStartPoint holds at the seed),
-        // no-ops the zero-entry append, and answers with its REAL tail -- index 5, one
-        // entry short of ours. That reply commits the log, fires the compaction gate
+        // no-ops the zero-entry append, and answers with its REAL tail -- LAST_INDEX - 1,
+        // one entry short of ours. That reply commits the log, fires the compaction gate
         // (this is the ONLY live replica, now at the committed point), and the CONTINUATION
-        // pass must resume appending the surviving entry 6 BEHIND the new boundary.
+        // pass must resume appending the surviving last entry BEHIND the new boundary.
         try (final PassThruMiddleware middleware = new PassThruMiddleware();
              final RaftManager raftManager = new RaftManager(new InMemoryTopologyDiscovery(), middleware)) {
             final RaftNodeImpl node = newLeader(raftManager);
@@ -736,18 +803,18 @@ class RaftNodeBehaviorLeaderInstallSnapshotTest {
             assertEquals(new TermIndex(TERM, LAST_INDEX - 1), node.logs.getCommittedTermIndex(),
                     "adopted tail + our own = the majority; the commit point lands on the reported tail");
             // Compaction fired inside that ack: the only live replica is now at the committed
-            // point, past the start point -- so the log trims to (TERM, 5) and entry 6
-            // survives behind the boundary.
+            // point, past the start point -- so the log trims to (TERM, LAST_INDEX - 1) and
+            // the last entry survives behind the boundary.
             assertTrue(node.logs.hasStartPointSnapshot(), "every live replica is at the committed point -- the log compacts");
             assertEquals(new TermIndex(TERM, LAST_INDEX - 1), node.logs.getStartTermIndex());
             assertSame(payload, node.logs.getSnapshotPayload(), "the captured state becomes the portable start point");
 
-            // Pass 2 (the ack's CONTINUATION): the surviving entry 6 is served BEHIND the
+            // Pass 2 (the ack's CONTINUATION): the surviving last entry is served BEHIND the
             // boundary -- appends resume, no snapshot (a 1-entry gap is not a laggard).
             assertEquals(2, fresh.appendEntriesSent.size(), "probe, then exactly one resume append");
             final AppendEntries resume = fresh.appendEntriesSent.get(1);
             assertEquals(1, resume.getEntries().size(), "the resume carries the one entry behind the boundary");
-            assertEquals(LAST_INDEX, resume.getEntries().get(0).getTermIndex().getIndex(), "it is entry 6, past the compacted boundary");
+            assertEquals(LAST_INDEX, resume.getEntries().get(0).getTermIndex().getIndex(), "it is the last entry, past the compacted boundary");
             assertTrue(fresh.installSnapshotsSent.isEmpty(), "the resume is appends, not a snapshot");
             closeCurrent(node);
         }
@@ -768,9 +835,9 @@ class RaftNodeBehaviorLeaderInstallSnapshotTest {
             node.setSnapshotSupplier(() -> payload);
 
             final RecordingConnection upToDate = new RecordingConnection("upToDate", new TermIndex(TERM, LAST_INDEX));
-            // The never-acked follower, already one entry short of the laggard threshold:
-            // without the probe gate this gap (6 - 1 = 5) would have sent a snapshot on the
-            // very first pass -- the probe must fire FIRST, position unknown.
+            // The never-acked follower sits at LAGGARD_INDEX: without the probe gate this gap
+            // (LAST_INDEX - 1, at the trigger) would have sent a snapshot on the very first
+            // pass -- the probe must fire FIRST, position unknown.
             final RecordingConnection laggard = new RecordingConnection("laggard", new TermIndex(TERM, LAGGARD_INDEX));
             laggard.setLastEntriesAcknowledged(Instant.EPOCH);
             node.activeConnections.add(upToDate);
@@ -869,13 +936,13 @@ class RaftNodeBehaviorLeaderInstallSnapshotTest {
             // contain after the tail is adopted: nothing (a quiet CONTINUATION, or a heartbeat).
             assertTrue(laggard.appendEntriesSent.stream().allMatch(a -> a.getEntries().isEmpty()),
                     "a follower at our tail only ever receives empty heartbeats");
-            // VERIFIED MATCH INDEX (endurance-hot WGL, 2026-12-13): the reply's tail (0,6)
-            // sits at the SAME index as our entry 6 but under a CONFLICTING term -- by the
+            // VERIFIED MATCH INDEX (endurance-hot WGL, 2026-12-13): the reply's tail (0, LAST_INDEX)
+            // sits at the SAME index as our last entry but under a CONFLICTING term -- by the
             // log-matching property that is a DIFFERENT entry, so the peer's report does not
-            // verify that it holds OUR entry 6. The pre-fix code counted this self-reported
-            // tail into the commit quorum and committed (1,6) on its evidence; the verified
-            // match index refuses it (containsStartPoint(0,6) is false), so nothing commits.
-            // A correct follower that actually holds our (1,6) will say so in its next ack,
+            // verify that it holds OUR entry. The pre-fix code counted this self-reported
+            // tail into the commit quorum and committed (1, LAST_INDEX) on its evidence; the verified
+            // match index refuses it (containsStartPoint(0, LAST_INDEX) is false), so nothing commits.
+            // A correct follower that actually holds our (1, LAST_INDEX) will say so in its next ack,
             // and THAT verifies (fail-closed, never fail-open).
             assertEquals(0L, node.logs.getCommittedTermIndex().getIndex(),
                     "a conflicting-term report at our index verifies NOTHING about our entries: no commit");
@@ -1211,7 +1278,8 @@ class RaftNodeBehaviorLeaderInstallSnapshotTest {
             assertFalse(node.logs.hasStartPointSnapshot(), "fail-safe: no snapshot is recorded in the log");
             // UN-trimmed: every entry behind the commit point is still addressable. Had the
             // trim run, only the boundary record would remain and this range would be empty.
-            assertEquals(LAST_INDEX - LAGGARD_INDEX, node.logs.getLogRange(new TermIndex(TERM, LAGGARD_INDEX), 10).size(),
+            assertEquals(LAST_INDEX - LAGGARD_INDEX,
+                    node.logs.getLogRange(new TermIndex(TERM, LAGGARD_INDEX), (int) (LAST_INDEX - LAGGARD_INDEX)).size(),
                     "fail-safe: the log was not trimmed while the snapshot save failed");
             closeCurrent(node);
         }
@@ -1469,7 +1537,8 @@ class RaftNodeBehaviorLeaderInstallSnapshotTest {
             assertEquals(new TermIndex(TERM, LAST_INDEX), node.logs.getCommittedTermIndex(),
                     "the commit advance happens before the compaction gate and is not rolled back");
             assertFalse(node.logs.hasStartPointSnapshot(), "fail-safe: no snapshot is recorded in the log");
-            assertEquals(LAST_INDEX - LAGGARD_INDEX, node.logs.getLogRange(new TermIndex(TERM, LAGGARD_INDEX), 10).size(),
+            assertEquals(LAST_INDEX - LAGGARD_INDEX,
+                    node.logs.getLogRange(new TermIndex(TERM, LAGGARD_INDEX), (int) (LAST_INDEX - LAGGARD_INDEX)).size(),
                     "fail-safe: the log was not trimmed while the supplier failed");
             assertTrue(store.loadLatest().isEmpty(),
                     "the supplier failed before the store was ever consulted");
@@ -1804,11 +1873,11 @@ class RaftNodeBehaviorLeaderInstallSnapshotTest {
             // property the two entries at the same index are DIFFERENT: the peer's report of
             // (0, LAST_INDEX) says nothing about whether it holds OUR (TERM, LAST_INDEX).
             // The pre-fix code counted the peer's SELF-REPORTED tail into the commit quorum
-            // ({leader (1,6), witness (0,6)} -> quorum minimum at index 6 -> commit 6),
+            // ({leader (TERM, LAST_INDEX), witness (0, LAST_INDEX)} -> quorum minimum at LAST_INDEX -> commit),
             // applied the entry and acked the client; the peer then led after the kill and
-            // carried its (0,6) forward -- the client's write was lost (the WGL on keys
+            // carried its (0, LAST_INDEX) forward -- the client's write was lost (the WGL on keys
             // 6/11/44). The verified match index is the only quorum input, and this report
-            // does not advance it (containsStartPoint(0,6) is false for our log).
+            // does not advance it (containsStartPoint(0, LAST_INDEX) is false for our log).
             final RecordingConnection follower = new RecordingConnection("follower");
             node.activeConnections.add(follower);
 
@@ -1838,12 +1907,12 @@ class RaftNodeBehaviorLeaderInstallSnapshotTest {
 
     // ---- endurance-hot WGL (2026-12-13): the install-response term POISONING, leader side ----
     //
-    // The RED shape in miniature (leader 42 / entry 41 / reply 42). A follower's
+    // The RED shape in miniature (the incident: leader 42 / entry 41 / reply 42). A follower's
     // install-COMPLETION reply, packed with the FOLLOWER's election term and the new tail
-    // index, is (2, 6) even though the entry at index 6 really carries term 1. The pre-fix
-    // leader adopted that pair verbatim and stored a poisoned view (2 @ 6); every prev
+    // index, is (2, LAST_INDEX) even though the entry at LAST_INDEX really carries term 1. The pre-fix
+    // leader adopted that pair verbatim and stored a poisoned view (2 @ LAST_INDEX); every prev
     // built from it failed the peer's acceptance gate, the peer's refusal ack reported the
-    // TRUE pair (1 @ 6), and the old TERM-FIRST adoptIfNotLower classified that true report
+    // TRUE pair (1 @ LAST_INDEX), and the old TERM-FIRST adoptIfNotLower classified that true report
     // as "lower" and DROPPED it -- the self-perpetuating append-rejection loop that stalled
     // write-goes-linear + liveness in endurance-hot. The two leader-side fixes, pinned here:
     //   (1) the leader's OWN log is the containment ground truth for the term at a reported
@@ -1859,15 +1928,15 @@ class RaftNodeBehaviorLeaderInstallSnapshotTest {
             final RaftNodeImpl node = newTerm2Leader(raftManager);
             final RaftNodeBehaviorLeader leader = (RaftNodeBehaviorLeader) node.currentReceiver();
 
-            // The poisoned stored view on this connection: (2, 6) -- the old verbatim
-            // adoption of the install reply (election term 2 @ tail index 6), while our
-            // own log carries term 1 at index 6.
+            // The poisoned stored view on this connection: (2, LAST_INDEX) -- the old verbatim
+            // adoption of the install reply (election term 2 @ the tail index), while our
+            // own log carries term 1 at that index.
             final RecordingConnection peer = new RecordingConnection("peer", new TermIndex(2, LAST_INDEX));
             node.activeConnections.add(peer);
 
             // The peer's refusal ack: message term 2 (its own, = ours, so no step-down),
-            // success=false, and the reported tail is the TRUE pair (1, 6) -- the term our
-            // entry at index 6 really carries. This is the one message carrying the truth.
+            // success=false, and the reported tail is the TRUE pair (1, LAST_INDEX) -- the term
+            // our entry at that index really carries. This is the one message carrying the truth.
             leader.onAcknowledgeEntries(peer, new AcknowledgeEntries(2, false, ti(1, LAST_INDEX)));
 
             assertEquals(new TermIndex(1, LAST_INDEX), peer.getTermIndex(),
@@ -1896,12 +1965,12 @@ class RaftNodeBehaviorLeaderInstallSnapshotTest {
             final RecordingConnection laggard = new RecordingConnection("laggard", new TermIndex(TERM, LAGGARD_INDEX));
             node.activeConnections.add(laggard);
 
-            // The poison reply: term 2 (the follower's election term) paired with tail index 6,
-            // while the entry at index 6 really carries term 1. Pre-fix this stored (2, 6).
+            // The poison reply: term 2 (the follower's election term) paired with the tail index,
+            // while the entry at that index really carries term 1. Pre-fix this stored (2, LAST_INDEX).
             leader.onInstallSnapshotResponse(laggard, new InstallSnapshotResponse(2, LAST_INDEX));
 
             assertEquals(new TermIndex(TERM, LAST_INDEX), laggard.getTermIndex(),
-                    "our log is the containment ground truth: the term it carries at index 6 (1) wins over the follower's election term (2)");
+                    "our log is the containment ground truth: the term it carries at that index (1) wins over the follower's election term (2)");
             assertEquals(NodeStates.LEADER, stateOf(node), "a same-term reply keeps us leader");
             assertEquals(2, termOf(node), "our term is untouched");
             // A (term,index) our log does NOT contain verifies nothing (fail-closed): the

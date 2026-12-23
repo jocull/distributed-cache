@@ -51,6 +51,11 @@ class RaftNodeSnapshotRecoveryTest {
         // end, so shrink the trigger to 1 (== the pre-RC8 strict gate) for the duration of
         // the test and restore the production value afterwards.
         final int savedCompactionTriggerEntries = setCompactionTriggerEntries(1);
+        // The laggard trigger is now 512 (the compaction retention window), so this test's
+        // eight-entry sealed-follower gap would take the append path. Shrink it to the old
+        // value (5) for the duration of the test -- this test exists to exercise the
+        // snapshot recovery path with a small gap -- and restore afterwards.
+        final int savedSnapshotTriggerEntries = setSnapshotTriggerEntries(5);
         try (ClusterKit kit = new ClusterKit()) {
             final RaftNode leader = kit.awaitLeader("no leader before the partition", WAIT_SECONDS, UNIT);
             final int leaderIndex = kit.indexOf(leader);
@@ -105,6 +110,7 @@ class RaftNodeSnapshotRecoveryTest {
                     "the leader's log still has no start-point snapshot even though every follower is at the committed point");
         } finally {
             setCompactionTriggerEntries(savedCompactionTriggerEntries);
+            setSnapshotTriggerEntries(savedSnapshotTriggerEntries);
         }
     }
 
@@ -117,6 +123,16 @@ class RaftNodeSnapshotRecoveryTest {
     private static int setCompactionTriggerEntries(int value) throws ReflectiveOperationException {
         final Field field = Class.forName("com.github.jocull.raftcache.lib.raft.RaftNodeBehaviorLeader")
                 .getDeclaredField("COMPACTION_TRIGGER_ENTRIES");
+        field.setAccessible(true);
+        final int saved = field.getInt(null);
+        field.setInt(null, value);
+        return saved;
+    }
+
+    /** Same mechanism for {@code SNAPSHOT_TRIGGER_ENTRIES} (see {@link #setCompactionTriggerEntries}). */
+    private static int setSnapshotTriggerEntries(int value) throws ReflectiveOperationException {
+        final Field field = Class.forName("com.github.jocull.raftcache.lib.raft.RaftNodeBehaviorLeader")
+                .getDeclaredField("SNAPSHOT_TRIGGER_ENTRIES");
         field.setAccessible(true);
         final int saved = field.getInt(null);
         field.setInt(null, value);
