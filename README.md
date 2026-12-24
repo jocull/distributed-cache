@@ -167,8 +167,10 @@ Where to read next
   campaign's post-mortem — read this first for the current state of consistency work
 - `design/` — the design record: client track (A/B/C/D), stress & chaos (S0–S6, H1),
   the hardening plan, the post-mortem series (one per incident, each with a status
-  banner), and the two deferred fix specs (`FOLLOWUP-2-DURABLE-RAFT-LOG-SPEC.md`,
-  `AUTO-RECONNECT-SPEC.md`)
+  banner), and the fix specs — `FOLLOWUP-2-DURABLE-RAFT-LOG-SPEC.md` (+ the P1
+  detail spec `F2-P1-WAL-STORE-SPEC.md`), the durable Raft log / defect-#7 fix,
+  implementation on hold pending sign-off; `AUTO-RECONNECT-SPEC.md` (landed
+  2026-12-17, ON by default)
 
 Development phases
 =====================

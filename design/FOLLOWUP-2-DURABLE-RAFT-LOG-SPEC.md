@@ -1,7 +1,12 @@
 # Follow-up #2 — Durable Raft Log (spec)
 
-**Status:** SPEC — **DEFERRED / ON HOLD** (user decision, 2026-12-16). Not
-started; to be resumed only on the user's go-ahead. This is **Follow-up #2**
+**Status:** SPEC — implementation **ON HOLD** (user decision, 2026-12-16;
+hold reaffirmed 2026-12-24 with a narrower scope: spec + plan, no build).
+**2026-12-24:** the user gave go-ahead for the spec and the P1 plan — the P1
+detail spec `F2-P1-WAL-STORE-SPEC.md` is written and **under review** (its
+§10 decisions — byte-oriented store, position in the payload, streaming
+replay — await the user's sign-off); **no code written**, and code start
+stays gated on that review. This is **Follow-up #2**
 of `SCOPE.md` (repo root; the user-deferred durable store), promoted to the active
 campaign by the `endurance-storm` closeout: defect **#7** (stale-read-after-
 committed-write, 29 keys) is an **accepted known limitation** of the
@@ -12,9 +17,14 @@ by the decisive re-run and reverted. The durable Raft log remains the only
 candidate that closes #7 by construction without re-attempting the watermark
 shape the 2026-12-14 postmortem forbids. **2026-12-16:** the 2-kill boundary
 test `two-kill-storm` also RED'd as **defect #8** (stale leader via split
-quorum-wipe) — closed by F2 by the same argument (§5.7 addendum), so the
-deferral now covers both the 3+-restart shape (#7) and the split 2-kill shape
-(#8).
+quorum-wipe) — the split shape is **closed in the product by auto-reconnect
+(landed 2026-12-17, ON by default)**; F2's argument (§5.7) closes the same
+RED and the residual defect-#7 class, so the hold covers the 3+-restart shape
+(#7) and that residual. **2026-12-23:** both storm gates GREEN on a fresh
+cluster (the trigger-512 campaign,
+`design/SNAPSHOT-TRIGGER-LIVENESS-2026-12-23.md`) — the #7/#8 class shapes
+did not reproduce in those runs; the in-memory-log model is unchanged, so F2
+remains the structural close.
 
 **Context documents (read in order):**
 - `design/ENDURANCE-STORM-POSTMORTEM-2026-12-15.md` — the RED, the root
@@ -304,9 +314,10 @@ the kill, which is exactly the "forgets an entry it acked" that clause (ii)
 forbids. Under F2 the restarted node-4/node-5 reload the FLUSHALL (tail
 `(3,≥2025)`), **refuse** the behind node-2 (`(2,2008)`) on the tail clause, and
 node-2 reaches at most {1,2} = 2 < 3 votes — no stale leader. (The alternate
-fix, the `NETWORKING.md` 6.1 auto-reconnect — **specified 2026-12-16,
-deferred: `design/AUTO-RECONNECT-SPEC.md`** (§7 carries the F2-vs-reconnect
-tradeoff table) — closes #8 as well by keeping the group connected.) See
+fix, the `NETWORKING.md` 6.1 auto-reconnect — **landed 2026-12-17 (A1–A5),
+ON by default: `design/AUTO-RECONNECT-SPEC.md`** (§7 carries the F2-vs-
+reconnect tradeoff table) — closed the defect-#8 split shape by keeping the
+group connected; its residual is the defect-#7 class this spec closes.) See
 postmortem §10.4 and `JEPSEN.md` §7, #8.
 
 ### 5.8 Unchanged (scope discipline)
@@ -369,6 +380,7 @@ Consequences for the design:
 - **P1 — the store.** `WALStore` + `FileWALStore` + framing/CRC/torn-tail
   handling; `FileWALStoreTest` (append/flush/replay, atomic truncation, torn
   tail stops at the last complete record, empty/EPOCH WAL, header version).
+  Detail spec + the live-write analysis: `F2-P1-WAL-STORE-SPEC.md`.
 - **P2 — the write path.** Follower before-ack, leader submit, commit record
   at both commit sites; failure-mode tests: WAL failure **refuses** the
   ack/commit (safe), the node stays alive, subsequent commits proceed.

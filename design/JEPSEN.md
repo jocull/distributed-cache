@@ -556,7 +556,10 @@ pre-write** value (write 708 → read 248).
   it actually holds; the defect-#6 rule then needs no change, and the
   remembered-number trap is sidestepped entirely. Spec (goals, design options,
   RED→GREEN plan, acceptance criteria):
-  `design/FOLLOWUP-2-DURABLE-RAFT-LOG-SPEC.md`. **Deferral decision (2026-12-16)
+  `design/FOLLOWUP-2-DURABLE-RAFT-LOG-SPEC.md`; P1 (the store) detail spec:
+  `design/F2-P1-WAL-STORE-SPEC.md` (2026-12-24; under review — its §10 decisions
+  await sign-off, code start gated on it). **Deferral decision (2026-12-16;
+  implementation ON HOLD, reaffirmed 2026-12-24)
   + the n1–n5 election-mechanism walkthrough (why n2 not n1):**
   `design/ENDURANCE-STORM-POSTMORTEM-2026-12-15.md` §10. **Full record:**
   `design/ENDURANCE-STORM-POSTMORTEM-2026-12-15.md` (run dirs
@@ -654,3 +657,15 @@ pre-write** value (write 708 → read 248).
   path — F2 durable log; do not patch this surface ad hoc (§8.6 precedent).
   Full record + evidence:
   `design/ELECTION-STORM-NONCONVERGENCE-2026-12-22.md`.
+  **2026-12-23: that storm's small-appendable-gap trigger was closed in the
+  product** — `SNAPSHOT_TRIGGER_ENTRIES` 5 → 512 + the `MAX_APPEND_ENTRIES` cap
+  (`design/SNAPSHOT-TRIGGER-LIVENESS-2026-12-23.md`; RED→GREEN pinned, §8.6-
+  clean — no persistent state, no new gate; full `raftcache-server` 686/686).
+  Both storm gates GREEN on a fresh cluster: `two-kill-storm` `:valid? true`
+  111.04 ops/s (baseline 106.7), `endurance-storm` `:valid? true` 125.98 ops/s
+  (baseline 40.8), 0 `:fail`, all keys WGL-valid — the non-converging storm
+  shape and the defect-#7 stale-read shape did not reproduce in those runs.
+  The in-memory-log model is unchanged (a restart still loses the log), so the
+  structural close remains F2; its P1 (the store) is specified and under review
+  (2026-12-24, `design/F2-P1-WAL-STORE-SPEC.md`) — code start gated on the
+  user's sign-off.

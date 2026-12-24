@@ -571,11 +571,22 @@ which stay the detailed record.
    `DistributedCacheTest` (3-node and single-node: put → delete → absent, no-op delete still
    completes, re-put visible with the correct version counter). Closes Decision #5.
 2. **Spill data out of memory to a consistent (durable) store** *(deferred by the user —
-   "skip it for now, it's for later"; not started)* — README promises "expire data out of the map
+   "skip it for now, it's for later"; **implementation ON HOLD — spec complete, 2026-12-24
+   status below**)* — README promises "expire data out of the map
    to a consistent store (synchronously)". **Interpretation clarified by the user**: this means
    moving data *out of memory onto disk* / a durable consistent store (per-entry TTL is a
-   separate item, see #3). Nothing exists: no spill/eviction path, no disk sink, no
-   consistency guarantee to the store.
+   separate item, see #3). Nothing exists in production: no spill/eviction path, no disk
+   sink, no consistency guarantee to the store. **Specified as F2 — the durable Raft log
+   (the defect-#7 fix, `design/JEPSEN.md` §7):** parent spec
+   `design/FOLLOWUP-2-DURABLE-RAFT-LOG-SPEC.md` (goals, design, RED→GREEN plan D1–D5,
+   acceptance A1–A6) + P1 detail spec `design/F2-P1-WAL-STORE-SPEC.md` (the store: API,
+   framing, the live-write analysis, tests; its §10 decisions are the open items).
+   **Status (2026-12-24):** the user gave go-ahead for the spec and the P1 plan; the P1
+   spec is **under review** — **no code written, code start gated on that sign-off**.
+   Gate context: as of the 2026-12-23 trigger campaign
+   (`design/SNAPSHOT-TRIGGER-LIVENESS-2026-12-23.md`) both storm gates are GREEN and the
+   #7/#8 class shapes did not reproduce; the in-memory-log model is unchanged, so F2
+   remains the structural close.
 3. **EXPIRE / TTL (per-entry expiration)** *(done in this branch — Signed-off work plan item 2,
    commit `f8e901d`)* — TTL as its own capability: per-entry TTLs on values, an expiration
    mechanism (sweep, checked read, and a replicated `EXPIRE` command), consistent across the
