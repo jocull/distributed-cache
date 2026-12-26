@@ -1,7 +1,10 @@
 # Leader catch-up on takeover (spec)
 
-**Status:** SPEC — **APPROVED** (sign-off 2026-12-21; the five design decisions
-are recorded in §11). Not yet implemented. A
+**Status:** **LANDED — ON by default** (sign-off 2026-12-21; the five design
+decisions are recorded in §11; flag-OFF `da67183`, the compaction edge
+`ccc8b5c`/`3c942d7`, default flip `8ccc8bb`, closeout `08f17b5`).
+`node.leaderCatchup`, opt out `-Dnode.leaderCatchup=false`. Full closeout +
+gate results: `LEADER-CATCHUP-COMPACTION-EDGE-2026-12-22.md` §Closeout. A
 no-persistence, no-disk-write fix for the defect-#7 read-staleness shape,
 complementary to (not a substitute for) Follow-up #2 (the durable log). It
 closes #7 in the **reachable-holder** shape — the shape `endurance-storm`
