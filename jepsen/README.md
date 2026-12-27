@@ -95,9 +95,9 @@ docker build -t raftcache .
 docker compose -f docker-compose.jepsen.yml up -d
 docker compose -f docker-compose.jepsen.yml ps
 
-# 2. Run the suites (from the jepsen/ directory)
-cd jepsen
-CP="$(mvn -B -q dependency:build-classpath -Dmdep.outputFile=/dev/stdout 2>/dev/null):$PWD/src/clj"
+# 2. Run the suites (from the repo root; -am resolves the in-repo modules
+#    from target/classes, so no `mvn install` is needed)
+CP="$(mvn -B -q -pl jepsen -am compile dependency:build-classpath -Dmdep.outputFile=/dev/stdout 2>/dev/null):$PWD/jepsen/src/clj"
 java -Xmx1g -cp "$CP" clojure.main -m raftcache.runner all
 
 # 3. Generate the report (exits 0 iff every suite is green)
@@ -116,7 +116,6 @@ settings (it reads the environment, not the compose file):
 ```sh
 RAFT_PASSWORD=s3cret docker compose -f docker-compose.jepsen.yml \
     -f docker-compose.jepsen.tls.yml up -d
-cd jepsen
 RAFT_TLS=true RAFT_PASSWORD=s3cret java -Xmx1g -cp "$CP" clojure.main -m raftcache.runner all
 ```
 
@@ -141,11 +140,13 @@ java -Xmx4g -cp "$CP" clojure.main -m raftcache.runner endurance-hot
 
 ## Commands
 
-Build the classpath once (from the `jepsen/` directory):
+Build the classpath once (from the repo root; `-am` compiles
+`raftcache-core`/`raftcache-client` and puts them on the classpath as
+`target/classes`, so the harness always runs the code in this tree — no
+`mvn install` into the local repo):
 
 ```sh
-cd jepsen
-CP="$(mvn -B -q dependency:build-classpath -Dmdep.outputFile=/dev/stdout 2>/dev/null):$PWD/src/clj"
+CP="$(mvn -B -q -pl jepsen -am compile dependency:build-classpath -Dmdep.outputFile=/dev/stdout 2>/dev/null):$PWD/jepsen/src/clj"
 ```
 
 Run a single suite (or `all`):

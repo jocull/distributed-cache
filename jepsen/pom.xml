@@ -5,9 +5,11 @@
      + the in-repo raftcache-client), and the driver sources under
      src/clj/ are loaded straight from the classpath by clojure.main:
 
-         cd jepsen
-         java -Xmx1g -cp "$(mvn -B -q dependency:build-classpath -Dmdep.outputFile=/dev/stdout)..." \
-             clojure.main -m raftcache.runner <suite>
+         # from the repo root: -am puts raftcache-core/client on the
+         # classpath as target/classes, so no `mvn install` is needed
+         CP="$(mvn -B -q -pl jepsen -am compile dependency:build-classpath \
+             -Dmdep.outputFile=/dev/stdout 2>/dev/null):$PWD/jepsen/src/clj"
+         java -Xmx1g -cp "$CP" clojure.main -m raftcache.runner <suite>
 
      The Clojure driver is source (not AOT-compiled): every contract in
      design/JEPSEN.md §3 was verified against the 0.3.16 jars and the 0.1.9
@@ -57,8 +59,8 @@
             <version>${clojure.version}</version>
         </dependency>
         <!-- The RaftCache client library the driver talks to. Version from the
-             root dependencyManagement (in-repo GAV). Rebuild + `mvn install`
-             after product-side changes. -->
+             root dependencyManagement (in-repo GAV). Resolved from
+             target/classes by the reactor (`-pl jepsen -am`) — no install. -->
         <dependency>
             <groupId>com.github.jocull</groupId>
             <artifactId>raftcache-client</artifactId>

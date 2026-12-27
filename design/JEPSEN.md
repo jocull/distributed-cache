@@ -316,8 +316,11 @@ acks), and a flag-OFF leader still emits read entries (the wire type stays in us
    read dispatch + client rotation), with unit tests incl. a **mutation proof**:
    serve a read from a lagging follower must make a new strict checker test fail
    (per the `HARDENING-PLAN.md` convention).
-2. `mvn -B install` (all modules) → rebuild the `raftcache` image → `docker compose
+2. `mvn -B package` (all modules) → rebuild the `raftcache` image → `docker compose
    -f docker-compose.jepsen.yml up -d` → 5-node smoke (PUT/GET via the client CLI).
+   The harness itself needs no `mvn install`: its classpath is built with
+   `-pl jepsen -am`, which resolves the in-repo modules from `target/classes`
+   (`jepsen/README.md`).
    The same battery can run against a TLS+password cluster: start with
    `-f docker-compose.jepsen.tls.yml` and `RAFT_PASSWORD` set, and run the harness
    with `RAFT_TLS=true RAFT_PASSWORD=…` — the harness client presents the password

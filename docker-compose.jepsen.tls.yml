@@ -11,10 +11,10 @@
 # The harness must be told the same settings (it reads the environment, not
 # the compose file):
 #
-#   RAFT_TLS=true RAFT_PASSWORD=s3cret cd jepsen && mvn -q -o ... \
+#   RAFT_TLS=true RAFT_PASSWORD=s3cret java -Xmx1g -cp "$CP" \
 #       clojure.main -m raftcache.runner <suite>
 #
-# (run the harness exactly as jepsen/README.md does, with those variables set.)
+# ($CP built from the repo root as in jepsen/README.md; no `mvn install`.)
 
 services:
   node1:
