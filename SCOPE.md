@@ -586,7 +586,12 @@ which stay the detailed record.
    Gate context: as of the 2026-12-23 trigger campaign
    (`design/SNAPSHOT-TRIGGER-LIVENESS-2026-12-23.md`) both storm gates are GREEN and the
    #7/#8 class shapes did not reproduce; the in-memory-log model is unchanged, so F2
-   remains the structural close.
+   remains the structural close. **2026-12-26 (user):** out of scope for today — total
+   quorum loss (all nodes down) is not an intended durability goal; the no-disk stack
+   shipped in the default config is the durability envelope, and the holders-down
+   residual is an accepted limitation, not a defect to fix. Hold stands as recorded
+   above; the F2 spec stays on record as the structural option if the durability goal
+   ever changes.
 3. **EXPIRE / TTL (per-entry expiration)** *(done in this branch — Signed-off work plan item 2,
    commit `f8e901d`)* — TTL as its own capability: per-entry TTLs on values, an expiration
    mechanism (sweep, checked read, and a replicated `EXPIRE` command), consistent across the

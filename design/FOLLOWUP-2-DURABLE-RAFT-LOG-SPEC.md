@@ -6,7 +6,12 @@ hold reaffirmed 2026-12-24 with a narrower scope: spec + plan, no build).
 detail spec `F2-P1-WAL-STORE-SPEC.md` is written and **under review** (its
 §10 decisions — byte-oriented store, position in the payload, streaming
 replay — await the user's sign-off); **no code written**, and code start
-stays gated on that review. This is **Follow-up #2**
+stays gated on that review. **2026-12-26 (user):** out of scope for today —
+total quorum loss (all nodes down) is not an intended durability goal; the
+no-disk stack shipped in the default config (auto-reconnect, read-index,
+leader catch-up, trigger-512) is the durability envelope, and the
+holders-down residual is an accepted limitation, not a defect to fix. Hold
+stands; the spec stays on record as the structural option. This is **Follow-up #2**
 of `SCOPE.md` (repo root; the user-deferred durable store), promoted to the active
 campaign by the `endurance-storm` closeout: defect **#7** (stale-read-after-
 committed-write, 29 keys) is an **accepted known limitation** of the
