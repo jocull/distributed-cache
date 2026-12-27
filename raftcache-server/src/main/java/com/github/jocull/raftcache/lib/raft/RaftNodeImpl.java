@@ -825,7 +825,7 @@ class RaftNodeImpl implements RaftNode {
         final CompletableFuture<LogFetchResponse> covered = new CompletableFuture<>();
         for (final CompletableFuture<LogFetchResponse> future : fetchFutures) {
             future.whenComplete((response, failure) -> {
-                if (failure == null && response != null && response.isCovered()
+                if (failure == null && response != null && isUsableFetch(response, committed, best)
                         && covered.complete(response)) {
                     return;
                 }
@@ -928,13 +928,18 @@ class RaftNodeImpl implements RaftNode {
             LOGGER.info("{} Leader catch-up: stepped down mid-fetch — discarding the fetched range", id);
             return CompletableFuture.completedFuture(null);
         }
+        if (!response.isCovered()) {
+            // Combined fetch: snapshot at applied A < M plus trailing (A+1..M].
+            return applySnapshotPlusTrailing(committed, best, response);
+        }
         // Honest coverage — do not trust covered alone (§11.4): the served count must
-        // be exactly [C+1..M].
+        // be exactly [C+1..M], contiguous from C+1.
         final int expected = (int) (best.getIndex() - committed.getIndex());
         if (response.getEntries().size() != expected) {
             throw new IllegalStateException("holder served " + response.getEntries().size()
                     + " entries for [" + (committed.getIndex() + 1) + ".." + best.getIndex() + "]");
         }
+        requireContiguous(response.getEntries(), committed.getIndex() + 1, best.getIndex());
         // Truncate-first (spec §11.2): discard our own uncommitted tail (never
         // client-acked; the committed prefix wins), then append the fetched range. The
         // append-path guard holds by commit monotonicity and ISEs loudly if that
@@ -950,6 +955,80 @@ class RaftNodeImpl implements RaftNode {
         logs.notifyCommitted(newlyCommitted);
         LOGGER.info("{} Leader catch-up: committed advanced {} -> {} ({} entries adopted)",
                 id, committed, best, newlyCommitted.size());
+        return CompletableFuture.completedFuture(null);
+    }
+
+    /** A usable fetch: full entry coverage, or a snapshot at A < M plus a contiguous (A+1..M] tail. */
+    private static boolean isUsableFetch(LogFetchResponse response, TermIndex committed, TermIndex best) {
+        if (response.isCovered()) {
+            return true;
+        }
+        if (response.getSnapshotPayload() == null) {
+            return false;
+        }
+        final long applied = response.getSnapshotAppliedIndex();
+        if (applied < committed.getIndex() || applied >= best.getIndex()) {
+            return false;
+        }
+        try {
+            requireContiguous(response.getEntries(), applied + 1, best.getIndex());
+            return true;
+        } catch (IllegalStateException e) {
+            return false;
+        }
+    }
+
+    private static void requireContiguous(List<AppendEntries.RaftLog> entries, long firstIndex, long lastIndex) {
+        if (entries.size() != lastIndex - firstIndex + 1) {
+            throw new IllegalStateException("holder served " + entries.size()
+                    + " entries for [" + firstIndex + ".." + lastIndex + "]");
+        }
+        for (int i = 0; i < entries.size(); i++) {
+            if (entries.get(i).getTermIndex().getIndex() != firstIndex + i) {
+                throw new IllegalStateException("holder served a non-contiguous range at position "
+                        + i + " for [" + firstIndex + ".." + lastIndex + "]");
+            }
+        }
+    }
+
+    private CompletableFuture<Void> applySnapshotPlusTrailing(TermIndex committed, TermIndex best,
+                                                              LogFetchResponse response) {
+        if (behavior.state != NodeStates.LEADER) {
+            LOGGER.info("{} Leader catch-up: stepped down mid-fetch — discarding the combined snapshot", id);
+            return CompletableFuture.completedFuture(null);
+        }
+        final long applied = response.getSnapshotAppliedIndex();
+        requireContiguous(response.getEntries(), applied + 1, best.getIndex());
+        final Object payload;
+        try (ObjectInputStream ois = new ObjectInputStream(new ByteArrayInputStream(response.getSnapshotPayload()))) {
+            payload = ois.readObject();
+        } catch (Exception e) {
+            throw new IllegalStateException("the holder's combined snapshot state is not deserializable", e);
+        }
+        if (!(payload instanceof Snapshot snapshot)) {
+            throw new IllegalStateException("the holder's combined snapshot state of type "
+                    + (payload == null ? "null" : payload.getClass().getName()) + " is not adoptable");
+        }
+        if (snapshot.index() != applied || applied < committed.getIndex() || applied >= best.getIndex()) {
+            throw new IllegalStateException("the holder's combined snapshot is at " + snapshot.index()
+                    + " (reported applied " + applied + "), outside [" + committed.getIndex() + ".." + best.getIndex() + ")");
+        }
+        // Truncate-first (spec §11.2), as applyFetched/adoptFromSnapshot: discard our
+        // uncommitted tail (never client-acked here), then S4 order — adopt the state
+        // first, compact to its boundary, append the trailing entries, commit to M.
+        logs.rollback();
+        final TermIndex boundary = new TermIndex((int) snapshot.term(), snapshot.index());
+        eventBus.publish(new SnapshotInstalled(boundary.getTerm(), boundary.getIndex(), payload));
+        logs.compact(boundary, payload);
+        for (final AppendEntries.RaftLog entry : response.getEntries()) {
+            logs.appendLog(new TermIndex(entry.getTermIndex().getTerm(), entry.getTermIndex().getIndex()),
+                    entry.getEntry());
+        }
+        final List<RaftLog<?>> newlyCommitted = logs.commit(best);
+        eventBus.publish(new LogsCommitted(newlyCommitted));
+        logs.notifyCommitted(newlyCommitted);
+        LOGGER.info("{} Leader catch-up: adopted holder snapshot at {} plus {} trailing entries, committed {} -> {}",
+                id, boundary, response.getEntries().size(), committed, best);
         return CompletableFuture.completedFuture(null);
     }
 

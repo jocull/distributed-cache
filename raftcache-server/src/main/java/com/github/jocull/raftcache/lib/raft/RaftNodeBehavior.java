@@ -406,12 +406,54 @@ abstract class RaftNodeBehavior implements NodeCommunicationReceiver {
             if (state instanceof Snapshot snapshot) {
                 snapshotPayload = serializeSnapshotPayload(snapshot);
                 snapshotAppliedIndex = snapshot.index();
+                // Combined fetch (applied < to): the snapshot alone is below `to`,
+                // but the entries past its applied boundary are still in the log
+                // (the compaction gate only compacts to a boundary the payload
+                // covers, so `applied >= start` and nothing past it was dropped).
+                // Serve (applied+1 .. to] alongside the snapshot — the leader
+                // adopts the snapshot then appends the tail. Only when the tail
+                // is servable in full and contiguous; any doubt degrades to the
+                // snapshot-only offer, which the leader already handles.
+                if (snapshotAppliedIndex >= fromIndex - 1 && snapshotAppliedIndex < toIndex
+                        && committed.getIndex() >= toIndex && start.getIndex() <= snapshotAppliedIndex) {
+                    final long count = toIndex - snapshotAppliedIndex;
+                    final List<AppendEntries.RaftLog> trailing = new ArrayList<>();
+                    for (RaftLog<?> record : self.logs.getLogRange(
+                            new TermIndex(0, snapshotAppliedIndex), (int) count)) {
+                        trailing.add(new AppendEntries.RaftLog(
+                                new com.github.jocull.raftcache.lib.raft.messages.TermIndex(
+                                        record.getTermIndex().getTerm(), record.getTermIndex().getIndex()),
+                                record.getEntry()));
+                    }
+                    boolean contiguous = trailing.size() == count;
+                    for (int i = 0; contiguous && i < trailing.size(); i++) {
+                        contiguous = trailing.get(i).getTermIndex().getIndex() == snapshotAppliedIndex + 1 + i;
+                    }
+                    if (contiguous) {
+                        entries.addAll(trailing);
+                    }
+                }
             }
         }
         final com.github.jocull.raftcache.lib.raft.messages.TermIndex committedWire =
                 new com.github.jocull.raftcache.lib.raft.messages.TermIndex(committed.getTerm(), committed.getIndex());
-        return new LogFetchResponse(request, covered, entries, committedWire,
+        LogFetchResponse response = new LogFetchResponse(request, covered, entries, committedWire,
                 snapshotPayload, snapshotAppliedIndex);
+        if (!covered && snapshotPayload != null && !entries.isEmpty()) {
+            // Frame cap (64 MiB): if snapshot + trailing entries cannot ride one
+            // frame, drop the tail and degrade to the snapshot-only offer —
+            // no worse than before the combined fetch.
+            try {
+                if (WireCodec.serialize(response).length > 64 * 1024 * 1024) {
+                    response = new LogFetchResponse(request, covered, List.of(), committedWire,
+                            snapshotPayload, snapshotAppliedIndex);
+                }
+            } catch (RuntimeException e) {
+                response = new LogFetchResponse(request, covered, List.of(), committedWire,
+                        snapshotPayload, snapshotAppliedIndex);
+            }
+        }
+        return response;
     }
 
     private static byte[] serializeSnapshotPayload(Snapshot snapshot) {

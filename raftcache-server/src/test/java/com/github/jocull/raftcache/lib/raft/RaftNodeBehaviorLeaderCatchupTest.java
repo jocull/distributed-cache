@@ -406,6 +406,96 @@ class RaftNodeBehaviorLeaderCatchupTest {
         }
     }
 
+    // combined fetch: compacted holder with applied < M offers snapshot at A
+    // plus trailing (A+1..M] — the committed-but-unapplied shape the
+    // snapshot-only fallback discarded
+
+    /** The holder's state at applied 4 (one behind its committed 5). */
+    private static Snapshot holderStateAtFour() {
+        return new Snapshot(TERM, 4L, Map.of(
+                "keyA", new DataVersion(Map.of("f", new byte[]{1}), 1L),
+                "keyB", new DataVersion(Map.of("f", new byte[]{2}), 1L),
+                "keyC", new DataVersion(Map.of("f", new byte[]{3}), 1L),
+                "keyD", new DataVersion(Map.of("f", new byte[]{4}), 1L)));
+    }
+
+    @Test
+    void compactedHolderAppliedBelowM_offersSnapshotPlusTrailingEntries() {
+        try (final PassThruMiddleware middleware = new PassThruMiddleware();
+             final RaftManager raftManager = new RaftManager(new InMemoryTopologyDiscovery(), middleware)) {
+            final RaftNodeImpl holder = (RaftNodeImpl) raftManager.newNode("holder", new NodeAddress("holder-addr"));
+            middleware.addNode(holder);
+            holder.start().join();
+            for (int i = 1; i <= 3; i++) {
+                holder.logs.appendLog(TERM, new KeyDataInput("key" + (char) ('A' + i - 1), Map.of("f", new byte[]{(byte) i})));
+            }
+            holder.logs.commit(new TermIndex(TERM, 3L));
+            holder.logs.compact(new TermIndex(TERM, 3L), holderStateAtFour());
+            // Committed ahead of applied: entries 4-5 land and commit, but the
+            // snapshot source still captures at applied 4.
+            holder.logs.appendLog(TERM, new KeyDataInput("keyD", Map.of("f", new byte[]{4})));
+            holder.logs.appendLog(TERM, new KeyDataInput("keyE", Map.of("f", new byte[]{5})));
+            holder.logs.commit(new TermIndex(TERM, 5L));
+            holder.setSnapshotSupplier(() -> holderStateAtFour());
+
+            final LogFetchResponse response = ((RaftNodeBehavior) holder.currentReceiver())
+                    .getLogFetchResponse(new LogFetchRequest(wire(0, 3L), wire(TERM, 5L)));
+            assertFalse(response.isCovered(), "start at `from` must not claim coverage");
+            assertNotNull(response.getSnapshotPayload(), "the holder must offer its in-memory state");
+            assertEquals(4L, response.getSnapshotAppliedIndex(), "the snapshot boundary is applied, below M");
+            assertEquals(1, response.getEntries().size(), "only the trailing entry past applied rides along");
+            assertEquals(5L, response.getEntries().get(0).getTermIndex().getIndex(),
+                    "the trailing entry must be (applied+1..M]");
+        }
+    }
+
+    @Test
+    void compactedHolderAppliedBelowM_combinedFetchAdvancesCommits() {
+        try (final PassThruMiddleware middleware = new PassThruMiddleware();
+             final RaftManager raftManager = new RaftManager(new InMemoryTopologyDiscovery(), middleware)) {
+            final KeyDataInput keyA = new KeyDataInput("keyA", Map.of("f", new byte[]{1}));
+            final KeyDataInput keyB = new KeyDataInput("keyB", Map.of("f", new byte[]{2}));
+            final PeerConnection holder = new PeerConnection("holder");
+            holder.setStateResponse(state("holder", 5L));
+            holder.setFetchResponse(new LogFetchResponse(
+                    new LogFetchRequest(wire(0, 3L), wire(TERM, 5L)), false,
+                    List.of(entry(5L, new KeyDataInput("keyE", Map.of("f", new byte[]{5})))),
+                    wire(TERM, 5L), serializeSnapshot(holderStateAtFour()), 4L));
+
+            final Map<String, KeyDataOutput> map = new HashMap<>();
+            final RaftNodeImpl node = newLaggingCandidate(middleware, raftManager,
+                    List.of(keyA, keyB), List.of(holder), map, "peerA", "peerB");
+            node.getEventBus().subscribe(new EventSubscriber() {
+                @Override
+                public void onEvent(Object event) {
+                    if (event instanceof SnapshotInstalled) {
+                        final Object payload = ((SnapshotInstalled) event).getPayload();
+                        if (payload instanceof Snapshot snapshot) {
+                            for (final Map.Entry<String, DataVersion> e : snapshot.entries().entrySet()) {
+                                map.put(e.getKey(), new KeyDataOutput(e.getKey(),
+                                        e.getValue().getData(), e.getValue().getVersion()));
+                            }
+                        }
+                    }
+                }
+            });
+            try {
+                node.setLeaderCatchup(true);
+                node.convertToLeader();
+                awaitSettled(leaderOf(node));
+
+                assertEquals(new TermIndex(TERM, 5L), node.logs.getCommittedTermIndex(),
+                        "combined fetch must advance committed to M, not degrade to C");
+                assertEquals(new TermIndex(TERM, 5L), node.logs.getCurrentTermIndex(),
+                        "the log must end at the trailing entry");
+                assertEntry(map.get("keyC"), "keyC", (byte) 3);
+                assertEntry(map.get("keyE"), "keyE", (byte) 5);
+            } finally {
+                leaderOf(node).close();
+            }
+        }
+    }
+
     // the §4 compaction-edge fallback (2026-12-22): a compacted holder that HOLDS the
     // state in memory offers it, and the leader adopts it — disk-write-free
 
