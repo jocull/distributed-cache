@@ -131,8 +131,10 @@ These are **decisions, not code** — flag them, do not silently decide them in 
    (`-Dnode.readIndex=false`) and is still strictly linearizable (the lease candidate was
    rejected for its post-partition stale window). Still **orthogonal** to B and to both C
    variants; do **not** fold it into one option by default.
-2. **Authentication / authorization.** None exists today. Any *externally reachable* surface
-   (A's outer API, B's client listener) is a security decision. Open, per option.
+2. **Authentication / authorization.** Closed 2026-12-26: a single static password, checked
+   server-side in the `Handshake` (additive field 3), with optional JDK TLS on every
+   surface (`--tls`/`--password`, generated self-signed cert or `--keystore` identity).
+   Still no per-client identity, roles, or mutual TLS — see `OPERATIONS.md` §1b.
 3. **Zero-dependency policy.** B stays zero-dep by construction (it reuses the existing
    `Serializable` wire); so does C, under **both** variants. (A's transport question — JDK
    `com.sun.net.httpserver` + JSON vs gRPC — is moot with A rejected; it remains only as
@@ -150,7 +152,8 @@ These are **decisions, not code** — flag them, do not silently decide them in 
 
 - **Gate before every commit:** `mvn -o -B test` (currently 461 run / 0 fail / 0 error / 1
   pre-existing skip). Java floor 17.
-- **House-style commits:** authored with `-c user.name="James O'Cull" -c user.email=james.ocull@gmail.com`.
+- **House-style commits:** authored as the repo owner (`jocull`); author identity lives in
+  history, not in docs.
 - **Branching:** this is the `finish` rewrite branch. Push is a **user** action
   (`--force-with-lease`) — a hand-off session should **not** push and should confirm before
   touching push state.

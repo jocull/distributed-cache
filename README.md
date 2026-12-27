@@ -137,7 +137,7 @@ Non-goals (deliberate, for this branch)
   the handshake); TLS encrypts the wire. There is no per-client identity, no roles,
   and no mutual TLS — see `OPERATIONS.md` §1b.
 - **No disk durability** — durability means Raft-committed durability
-  (`design/REMOTE-CLIENT-D-PROCESS-BOUNDARY.md:353`).
+  (`design/REMOTE-CLIENT-D-PROCESS-BOUNDARY.md:361`).
 - **Single shard.** Phases 5–6 (partitioning, live repartitioning) are not started.
 - **Membership is programmatic** (replicated log entries, driven in-JVM); there is no
   join/leave CLI verb yet.

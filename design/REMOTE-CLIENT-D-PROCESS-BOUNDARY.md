@@ -35,7 +35,8 @@ stress/chaos harness (`STRESS-CHAOS.md`): the same fixed-port binding makes mult
 clusters addressable; the same workload driver powers the harness and the client CLI.
 
 **Non-goals (recorded, not silently dropped):** dynamic peer discovery (a static peer list is
-the honest v1 for a fixed cluster); auth/identity and TLS (deferred — §6); cross-language
+the honest v1 for a fixed cluster); per-client identity and mutual TLS (auth/TLS themselves
+landed 2026-12-26 — static password + TLS, §6); cross-language
 client (IDL is language-neutral per Follow-up #11; a Node client is a later track);
 Option-C variant 1 (leader *relay* through a follower) — the client-side Redirect already
 covers the function.

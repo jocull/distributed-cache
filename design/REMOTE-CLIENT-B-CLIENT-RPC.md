@@ -225,6 +225,9 @@ A `RemoteCacheClient` (tentative name) configured with a **bootstrap node list**
    (trusted-network assumption, documented). The pre-introduction dispatch zone (decision 1)
    is recorded as the SEAM where authentication attaches later; the §5 "unknown client is
    refused cleanly" acceptance item applies when that lands.
+   **Superseded 2026-12-26:** static password + TLS landed exactly at that seam — the
+   `Handshake` gained additive field 3 (`password`), checked server-side after the TLS
+   handshake (no ACK on mismatch). See `OPERATIONS.md` §1b.
 5. **Write idempotency / dedup on retry.** A failed-then-retried write may re-submit the same
    client intent → two log entries. In this cache `put` is last-writer-wins by key, so a
    double-forward of the *same* put converges to the same value (record this as a **beneficial
@@ -257,7 +260,9 @@ A `RemoteCacheClient` (tentative name) configured with a **bootstrap node list**
   commits under the new leader; exactly-one-leader invariant holds (no split-brain write).
 - **No-leader window:** all nodes in election → the client gets a clean, retryable error (not a
   crash), and recovers when a leader exists.
-- **Unknown client:** if §4.4 auth is added, an unauthenticated client is refused cleanly.
+- **Unknown client:** with §4.4 auth (landed 2026-12-26), an unauthenticated client is
+  refused cleanly — no ACK, connection dropped (covered by
+  `SocketChannelMiddlewareSecurityTest`).
 - **Gate:** `mvn -o -B test` green (464/0/0/1 baseline as of 2026-11-25) before committing.
 
 ---

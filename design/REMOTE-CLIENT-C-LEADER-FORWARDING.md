@@ -273,7 +273,8 @@ redirection; a Redis master's `READONLY` refusal on replica writes is a close re
   shape choice from §4.3.1).
 - **Client-side:** B's `RemoteCacheClient` gains the re-target/retry loop on "not leader"
   (bounded retries, re-discovery, anti-loop — §4.3.2/§4.3.3).
-- **Auth:** none beyond B's client-facing auth decision (same surface).
+- **Auth:** none beyond B's client-facing auth decision (same surface) — landed
+  2026-12-26 as a static password + TLS (`OPERATIONS.md` §1b).
 
 ### 4.3 Pivotal open questions specific to Redirect
 
@@ -393,7 +394,8 @@ caller of either variant.
   log-entry path). Read consistency is **not** part of C — a hand-off session must not
   re-scope it.
 - **Auth.** Forward rides the existing peer↔peer channel (peer auth, not client auth); Redirect
-  is a new error type on B's client-facing surface (so B's auth decision applies).
+  is a new error type on B's client-facing surface (so B's auth decision applies). Both
+  channels now carry the same static password + TLS (`OPERATIONS.md` §1b, landed 2026-12-26).
 - **Timeout.** Forward's in-cluster request hits the `NodeRequests` 5 s TODO (§3.5.4); Redirect
   hits B's client-side timeout (B §4.6). Whichever we pick, do **not** silently hardcode 5 s.
 - **Zero-dependency.** Both variants stay zero-dep by construction (existing frame, existing
