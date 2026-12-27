@@ -53,6 +53,12 @@ A manual multi-process cluster (three long-lived `NodeMain` processes) and the e
 `ClientMain` one-shot CLI (`put | get | delete | expire | bench`) are in
 `OPERATIONS.md` §1.
 
+**TLS + static password** (off by default; when on, every peer and client must use
+the same flags): nodes take `--tls true --password <password>` (a self-signed
+certificate is generated per node; clients accept it), clients take the same two
+flags — full server/client/CLI examples and the CA-signed keystore form are in
+`OPERATIONS.md` §1b.
+
 **2b. Operate it with the redis-cli-shaped CLI** — `bin/redis-cli.sh` speaks the
 `redis-cli` command names and reply grammar over this cache's wire verbs
 (`PING`, `ECHO`, `SET`, `GET`, `DEL`, `EXPIRE`, `INFO`, `CLUSTER INFO`, `CLUSTER NODES`,
@@ -127,9 +133,9 @@ Guarantees and the hard boundary
 Non-goals (deliberate, for this branch)
 ========================================
 
-- **No authentication, no TLS, no per-client identity.** The wire is plaintext; run
-  the cluster only on a trusted network. Decision record:
-  `design/REMOTE-CLIENT-B-CLIENT-RPC.md:222`.
+- **No per-client identity.** Authentication is a single static password (checked in
+  the handshake); TLS encrypts the wire. There is no per-client identity, no roles,
+  and no mutual TLS — see `OPERATIONS.md` §1b.
 - **No disk durability** — durability means Raft-committed durability
   (`design/REMOTE-CLIENT-D-PROCESS-BOUNDARY.md:353`).
 - **Single shard.** Phases 5–6 (partitioning, live repartitioning) are not started.

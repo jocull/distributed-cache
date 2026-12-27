@@ -30,6 +30,19 @@
       (.add lst (com.github.jocull.raftcache.lib.topology.NodeAddress. (str "127.0.0.1:" port))))
     lst))
 
+(defn- transport-security
+  "Transport security for the cluster under test, from the environment so the
+   same harness drives a plaintext or a TLS+password cluster
+   (docker-compose.jepsen.tls.yml): RAFT_TLS=true turns TLS on (self-signed
+   certs are accepted by construction); RAFT_PASSWORD is the static password
+   the nodes require in the handshake. Unset means the plaintext default."
+  []
+  (com.github.jocull.raftcache.lib.raft.middleware.TransportSecurity.
+    (= "true" (System/getenv "RAFT_TLS"))
+    (System/getenv "RAFT_PASSWORD")
+    nil
+    nil))
+
 (defn- ensure-remote!
   "Lazily construct and cache a RemoteCacheClient in this connection's atom.
    Race-safe: if two threads both see nil, both construct; the loser closes its
@@ -39,7 +52,10 @@
   (let [a (.-remote-atom this)
         r (deref a)]
     (if (nil? r)
-      (let [client (com.github.jocull.raftcache.lib.cache.RemoteCacheClient. (bootstrap-nodes))
+      (let [client (com.github.jocull.raftcache.lib.cache.RemoteCacheClient.
+                     (bootstrap-nodes)
+                     com.github.jocull.raftcache.lib.cache.RemoteCacheClient/DEFAULT_REQUEST_TIMEOUT
+                     (transport-security))
             winner (swap! a (fn [cur] (if (nil? cur) client cur)))]
         (when (not (identical? winner client))
           (try (.close client) (catch Exception _)))

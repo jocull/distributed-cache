@@ -1,0 +1,40 @@
+# raftcache — TLS + static password overlay for docker-compose.yml.
+#
+# Adds `--tls true --password $RAFT_PASSWORD` to every node. Each node still
+# generates its own self-signed certificate (clients trust any self-signed
+# cert — the password is the authentication; see OPERATIONS.md §1b). The
+# password comes from the environment and is required: compose refuses to
+# start if RAFT_PASSWORD is unset, rather than silently running plaintext.
+#
+#   RAFT_PASSWORD=s3cret docker compose -f docker-compose.yml \
+#       -f docker-compose.tls.yml up -d
+#   RAFT_PASSWORD=s3cret docker compose -f docker-compose.yml \
+#       -f docker-compose.tls.yml run --rm cli \
+#       --servers node1:9101,node2:9102,node3:9103 \
+#       --tls true --password "$RAFT_PASSWORD" PING
+#   RAFT_PASSWORD=s3cret docker compose -f docker-compose.yml \
+#       -f docker-compose.tls.yml down
+#
+# A CA-signed / shared identity instead of per-node self-signed certs: mount
+# the keystore into each node and add `--keystore /app/keystore.p12
+# --keystore-password <password>` to the command below (volume mounts and
+# per-service overrides belong in a further overlay, not here).
+
+services:
+  node1:
+    command: ["--port", "9101", "--host", "0.0.0.0",
+              "--address", "node1:9101",
+              "--peers", "node2:9102,node3:9103", "--id", "node-1",
+              "--tls", "true", "--password", "${RAFT_PASSWORD:?RAFT_PASSWORD is not set}"]
+
+  node2:
+    command: ["--port", "9102", "--host", "0.0.0.0",
+              "--address", "node2:9102",
+              "--peers", "node1:9101,node3:9103", "--id", "node-2",
+              "--tls", "true", "--password", "${RAFT_PASSWORD:?RAFT_PASSWORD is not set}"]
+
+  node3:
+    command: ["--port", "9103", "--host", "0.0.0.0",
+              "--address", "node3:9103",
+              "--peers", "node1:9101,node2:9102", "--id", "node-3",
+              "--tls", "true", "--password", "${RAFT_PASSWORD:?RAFT_PASSWORD is not set}"]

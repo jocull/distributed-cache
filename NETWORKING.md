@@ -308,7 +308,12 @@ Existing bar: **242 green / 0 fail / 1 skip** (the only skip is the pre-existing
    protobuf codec, cross-*version* compatibility is now the codec's own field-number story
    (unknown fields skip on read), which is exactly the property the original JDK-serialization
    basis recorded as lacking.
-3. **TLS / authentication.** Out of scope; loopback IT only.
+3. **TLS / authentication.** Landed 2026-12-26 (supersedes the loopback-only
+   posture): `--tls true` wraps the connection in JDK TLS (self-signed cert
+   generated per node, or a `--keystore` identity; clients trust any self-signed
+   cert, no hostname check) and `--password` adds a static password checked in
+   the `Handshake` (additive field 3) after the TLS handshake. See
+   `OPERATIONS.md` §1b. Still no per-client identity or mutual TLS.
 4. **`DistributedCache` leader routing over the wire.** Today it still finds the leader in-process
   (direct `RaftNode` access). Once the client is out-of-process, routing becomes "connect to any
   known node, forward to the leader" — the protocol already carries `StateResponse.identifier`, so

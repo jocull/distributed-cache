@@ -318,6 +318,11 @@ acks), and a flag-OFF leader still emits read entries (the wire type stays in us
    (per the `HARDENING-PLAN.md` convention).
 2. `mvn -B install` (all modules) → rebuild the `raftcache` image → `docker compose
    -f docker-compose.jepsen.yml up -d` → 5-node smoke (PUT/GET via the client CLI).
+   The same battery can run against a TLS+password cluster: start with
+   `-f docker-compose.jepsen.tls.yml` and `RAFT_PASSWORD` set, and run the harness
+   with `RAFT_TLS=true RAFT_PASSWORD=…` — the harness client presents the password
+   and accepts self-signed certs (`jepsen/README.md`). Transport security does not
+   change the consistency model under test.
 3. Build the `jepsen/` harness module; `register` baseline first.
 4. Suites §5 in order; each green ⇒ keep; red ⇒ diagnose (`.jepsen` + node logs via
    LogFiles + the fressian store), fix in the product (preferred) or the harness

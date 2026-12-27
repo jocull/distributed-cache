@@ -22,6 +22,7 @@ The pieces:
 |---|---|
 | `Dockerfile` | JRE 17 image; copies the four modules' `target/classes` + runtime jars; one image, two roles (`MAIN_CLASS`) |
 | `docker-compose.yml` | `node1`/`node2`/`node3` (ports 9101–9103) + `cli`, all on the `raftcache` network |
+| `docker-compose.tls.yml` | TLS + static password overlay (`--tls true --password $RAFT_PASSWORD` on every node) |
 | `docker-entrypoint.sh` | `java -cp /app/classes:/app/lib/* $MAIN_CLASS …` — pass-through to NodeMain or RedisCliMain |
 | `bin/docker-image.sh` | does steps 1 + 2 of the guide below in one command |
 
@@ -131,11 +132,28 @@ docker compose start node2
 docker compose run --rm cli --servers node1:9101,node2:9102,node3:9103 CLUSTER NODES   # all three again
 ```
 
-## Step 5 — Tear down
+## TLS + static password
+
+The default stack is plaintext. For an encrypted, password-gated cluster, layer
+`docker-compose.tls.yml` over the base file — it adds `--tls true --password
+$RAFT_PASSWORD` to every node (each still generates its own self-signed
+certificate; the CLI accepts it). `RAFT_PASSWORD` is required, so compose fails
+loudly instead of silently starting plaintext:
 
 ```sh
-docker compose down
+RAFT_PASSWORD=s3cret docker compose -f docker-compose.yml -f docker-compose.tls.yml up -d
+
+RAFT_PASSWORD=s3cret docker compose -f docker-compose.yml -f docker-compose.tls.yml run --rm cli \
+  --servers node1:9101,node2:9102,node3:9103 --tls true --password "$RAFT_PASSWORD" PING
+RAFT_PASSWORD=s3cret docker compose -f docker-compose.yml -f docker-compose.tls.yml run --rm cli \
+  --servers node1:9101,node2:9102,node3:9103 --tls true --password "$RAFT_PASSWORD" SET greet hello
 ```
+
+From the host, the same flags go on `bin/redis-cli.sh`
+(`--tls true --password …`). For a CA-signed or shared identity, mount the
+keystore into each node and add `--keystore /app/keystore.p12
+--keystore-password <password>` to the node commands — see `OPERATIONS.md` §1b
+for the self-signed vs CA-signed trade-offs.
 
 **State is in-memory** (Raft-committed, not disk-persisted — the documented
 boundary): `down` wipes the cache. Restarting `up` gives an empty cluster.

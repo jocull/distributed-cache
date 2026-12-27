@@ -4,13 +4,14 @@ Status: this is a **reference to what exists in committed code today**. Where an
 signed off but not yet landed, it is marked **SPECCED, NOT LANDED** — do not copy-paste those
 commands. Every claim is cited to a file (line numbers as of the last committed state).
 
-**Non-goal, read first: no authentication.** v1 has **no authentication, no TLS, no
-per-client identity** — the wire is plaintext over TCP by construction, and running a cluster
-on an untrusted network is out of scope. The decision is recorded in
-`design/REMOTE-CLIENT-B-CLIENT-RPC.md:222` ("Decision (2026-11-25): no auth in v1") and
-carried as a deferral in `design/REMOTE-CLIENT-D-PROCESS-BOUNDARY.md:353` and
-`NETWORKING.md:279`. A future auth layer would sit in front of the wire contract
-(`raftcache-core/src/main/proto/wire.proto`), not inside it.
+**Transport security (landed 2026-12-26; see §1b).** By default the wire is
+plaintext TCP with no credentials. With `--tls true` and/or `--password <password>`
+the handshake is encrypted (JDK TLS, self-signed certificate generated per node by
+default, or a `--keystore` identity) and the static password is checked
+server-side after the TLS handshake. There is no per-client identity, no roles, and
+no mutual TLS. The original "no auth in v1" decision
+(`design/REMOTE-CLIENT-B-CLIENT-RPC.md:222`) is superseded by this; the wire
+contract only gained an additive `Handshake` field (field 3, `wire.proto`).
 
 **Layout (2026-12-06):** the build is four Maven modules under the `raftcache` root
 (`design/MULTI-MODULE-SPLIT.md`): `raftcache-core` (topology, wire codec, `wire.proto`,
@@ -52,6 +53,75 @@ below do.
 
   `NodeMain` is a service, not a demo: it stays up, and exits 2 on a config error (usage on
   stderr) or a bind failure, 1 on a runtime fault (`NodeMain.java:98`, `:356-357`).
+
+### 1b. TLS and static password
+
+Every node takes the same security flags; a mixed fleet (some TLS, some not) does
+not work — peers dial each other with the same settings as they serve.
+
+**Server** (add to every `NodeMain` invocation; `--tls` defaults to `false`):
+
+```sh
+java -cp "$CP" com.github.jocull.raftcache.NodeMain --port 9101 \
+     --peers "127.0.0.1:9102,127.0.0.1:9103" --id node-9101 \
+     --tls true --password s3cret &
+```
+
+Without `--keystore`, each node generates its own self-signed certificate at
+startup (RSA 2048, 10-year validity, CN=raftcache) and logs
+`transport security: tls=true password=set keystore=self-signed (generated)`.
+Password-only is allowed (`--password s3cret` without `--tls`): the check still
+happens, but over plaintext — weaker, and only worth it if you need the gate but
+not the encryption. `--keystore`/`--keystore-password` without `--tls true` is a
+config error (exit 2).
+
+**`ClientMain`** — same flags, before the verb:
+
+```sh
+java -cp "$CP" com.github.jocull.raftcache.ClientMain \
+     --servers "127.0.0.1:9101,127.0.0.1:9102,127.0.0.1:9103" \
+     --tls true --password s3cret put k hello
+```
+
+**`RedisCliMain` / `bin/redis-cli.sh`** — same flags, before the command (REPL
+included):
+
+```sh
+bin/redis-cli.sh --servers 127.0.0.1:9101,127.0.0.1:9102,127.0.0.1:9103 \
+     --tls true --password s3cret SET greet hello
+```
+
+**Java client** — the 3-arg `RemoteCacheClient` constructor:
+
+```java
+var client = new RemoteCacheClient(List.of(
+        new NodeAddress("127.0.0.1:9101"),
+        new NodeAddress("127.0.0.1:9102"),
+        new NodeAddress("127.0.0.1:9103")),
+        Duration.ofSeconds(10),
+        TransportSecurity.tlsWithPassword("s3cret"));
+```
+
+**Self-signed vs CA-signed.** Clients accept *any* self-signed certificate
+(trust-all `X509TrustManager`, no hostname verification) — certificate
+verification is transport encryption only; the static password is the
+authentication. That is fine for a private cluster, but a generated cert proves
+nothing about who the peer is: anyone with the password and a self-signed cert
+impersonates a node. For a shared identity, serve a CA-signed (or shared
+self-signed) keystore instead — generate one with `keytool`, then:
+
+```sh
+# server: shared identity, same keystore on every node
+java -cp "$CP" com.github.jocull.raftcache.NodeMain --port 9101 \
+     --peers "127.0.0.1:9102,127.0.0.1:9103" --id node-9101 \
+     --tls true --password s3cret \
+     --keystore /path/raftcache.p12 --keystore-password changeit
+```
+
+Keystore type is chosen by extension: `.p12`/`.pfx` → PKCS12, otherwise JKS.
+Clients still need no keystore — the trust-all client accepts any certificate;
+if you want CA pinning, that is a client-side change, not a flag today. Never log
+or commit the password; it is redacted in all `toString`/log output.
 
 - **One-shot external client CLI (`ClientMain`)** against a running cluster — exact usage line
   at `ClientMain.java:86-88`; verbs `put | get | delete | expire | bench`
@@ -152,7 +222,10 @@ Semantics (`RemoteCacheClient.java:186-250`):
 
 The wire contract is **language-neutral**: raw TCP (no HTTP, no gRPC) with a 4-byte
 big-endian length prefix framing one protobuf message per frame — the IDL is the shared
-contract for non-JVM clients (`NETWORKING.md`). The cache operations are the protobuf messages
+contract for non-JVM clients (`NETWORKING.md`). With `--tls true` the TLS handshake
+precedes the first frame, and the first frame (`Handshake`) carries the static
+password in field 3 when one is configured; a server with a password configured
+refuses the connection without an ACK on a mismatch. The cache operations are the protobuf messages
 at `raftcache-core/src/main/proto/wire.proto:245-281`, reachable through the request oneof at
 `wire.proto:375-380` (frozen field numbers — do not renumber). The in-repo codegen target is
 Java, and the core artifact ships the IDL itself (`wire.proto` inside

@@ -287,6 +287,7 @@ multi-line `help` result and is the regression guard for this.
 
 ## 7. Non-goals
 
-No auth/TLS (README non-goal), no membership verbs (README non-goal), no watch/monitor
+No per-client identity / mutual TLS (TLS + static password are supported via the
+global `--tls`/`--password` flags — see `OPERATIONS.md` §1b), no membership verbs, no watch/monitor
 mode, no `--cluster` key-routing (single shard), no output formats beyond the two above
 (`--json` could ride the same result model later — not needed yet).

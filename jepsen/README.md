@@ -109,6 +109,23 @@ python3 report_gen.py
 e.g. `register`, `kill-leader`, `soak`. `negctl` runs the cluster-free negative
 control described above.
 
+**TLS + static password.** The harness defaults to plaintext. To run against a
+secured cluster, start it with the TLS overlay and tell the harness the same
+settings (it reads the environment, not the compose file):
+
+```sh
+RAFT_PASSWORD=s3cret docker compose -f docker-compose.jepsen.yml \
+    -f docker-compose.jepsen.tls.yml up -d
+cd jepsen
+RAFT_TLS=true RAFT_PASSWORD=s3cret java -Xmx1g -cp "$CP" clojure.main -m raftcache.runner all
+```
+
+`RAFT_TLS=true` makes the client speak TLS and accept any self-signed
+certificate; `RAFT_PASSWORD` is presented in the handshake. Without the
+overlay, a TLS-secured cluster rejects the plaintext harness (and vice versa) —
+that mismatch is a setup error, not a consistency signal. The security flags
+only change transport, not the consistency model under test.
+
 The four long-duration suites (`endurance-smoke`, `endurance`, `endurance-hot`,
 `endurance-extreme`) are **not** in `all` by design — each needs a 1½-2¾ h
 exclusive window (a few minutes for `endurance-smoke`). Run them in isolation

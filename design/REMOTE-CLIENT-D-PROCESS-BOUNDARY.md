@@ -350,7 +350,7 @@ PASS/FAIL line, non-zero exit on any failure, all node/client logs under
 
 | Item | Why deferred now |
 |---|---|
-| **Auth / identity & TLS.** No credentials in the handshake; raw TCP. Fine for localhost v1; a `Handshake` extension is the natural seam (codec negotiation already rode there in Follow-up #11's OQ); a cluster on a shared network needs this first |
+| ~~**Auth / identity & TLS.**~~ **Landed 2026-12-26** (commits `97095cb`/`caddd46`): static password + TLS via the `Handshake` extension (additive field 3), checked after the TLS handshake. Still no per-client identity or mutual TLS |
 | **`--advertise host:port` override** (v1: advertise exactly the bound `host:port`) | Cross-host runs are later; the override is a one-flag extension of D2 and should not complicate v1 parsing |
 | **Config file form of D2 flags** | Flags are greppable/scriptable and sufficient for a fixed-size cluster; a file form wraps the same `NodeConfig` parser later |
 | **`ClientMain` REPL / long-lived mode** | One-shot is the correct v1 for a CLI + `bench` (the long-lived driver is `bench` itself); a REPL is a convenience, not a need |
