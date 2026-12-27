@@ -43,8 +43,8 @@ plan was subsequently executed in full, each stage committed with a green `mvn -
 | 7(c) | non-happy-path hardening (twenty-seventh pass, the last unnamed constructor-carrier axes in `src/main` — the two family members no round visited: `RaftLog` (the raw log-entry carrier in `lib/raft` — the type `StateMachineBridge` applies, `CompletableRaftLog` extends, `RaftLogs` seeds with `EPOCH_LOG`), and `SocketChannelMiddleware`'s `host` constructor (the head the no-arg loopback constructor delegates to)): the family's final two members still spoke the pre-campaign style — three bare messageless `Objects.requireNonNull` calls whose `NullPointerException.getMessage()` is `null`, so a refused `null` was indistinguishable from a failure deep in the wiring, while the house constructor-carrier family names the dependency it refuses — and, unlike every earlier round, both heads had never been pin-constructed (zero constructions of either carrier anywhere in `src/test`) — now every head names its axis at the constructor (`termIndex`/`entry` in `RaftLog`, `host` in `SocketChannelMiddleware`), a pure message rename (the guards stay in place, the exception type unchanged), with this the unnamed constructor-carrier family is grep-provably exhausted (zero bare constructor-head guards remain in `src/main`) while the four remaining bare guards are method intakes on the facade-intake line (`PassThruMiddleware.addNode`, `SocketChannelMiddleware.addNode`, `openChannel`'s node-address guard, the private `setReceiver`) — off the 7-series constructor-carrier theme, recorded as the campaign's next candidate (stage 8(a) on the 6(z) intake line) — carrying the axis-named refusals (a refused carrier never exists; the host refusal precedes the bind — no socket, no acceptor thread) and the legitimate-construction-still-succeeds (a well-formed carrier still builds and its getters still read back) discriminators | `stage 7(c)` |
 | 8(a) | non-happy-path hardening (twenty-eighth pass, the last four bare `Objects.requireNonNull` guards in `src/main` — the 7(c) closeout's own next-candidate inventory: `PassThruMiddleware.addNode` and `SocketChannelMiddleware.addNode` (the two facade-intake heads), `SocketChannelMiddleware.openChannel`'s node-address guard (`source.getNodeAddress()` — the client address every handshake and `ChannelSide` names), and the private `Connection.setReceiver` (the receiver-install seam, public via `ChannelSide.setReceiver`)): the method-intake family's last members still spoke the pre-campaign style — bare `requireNonNull` calls whose NPE message is `null`, so a refused `null` was indistinguishable from a failure deep in the wiring, while the same two files already speak the 6(z) prose family (`"source must not be null"`, `"nodeAddress must not be null"`); now all four name their axes in that prose family (`"raftNode must not be null"` ×2, `"source.getNodeAddress() must not be null"`, `"newReceiver must not be null"`), a pure message rename (the guards stay in place, the exception type unchanged, the pre-campaign class-only `openChannel(null, …)` pin unaffected — the pin audit found the null-`source` head already class-pinned, the node-address axis and both `addNode` heads never pinned, and `setReceiver` reachable through `ChannelSide.setReceiver`); the six pins across the two new test classes (including the two legitimate-intake-still-routes controls) carry the axis-named refusals; with this the bare-guard inventory of `src/main` is grep-provably exhausted — zero bare `Objects.requireNonNull` calls remain anywhere in `src/main` — and the campaign's non-happy-path hardening line is complete | `stage 8(a)` |
 
-Final suite at stage 6(b): **320 tests green, 0 failures, 1 pre-existing skip**
-(`/tmp/opencode/mvn-phase4-final.log`); after stage 6(c): **325 tests green, 0 failures,
+Final suite at stage 6(b): **320 tests green, 0 failures, 1 pre-existing skip**;
+after stage 6(c): **325 tests green, 0 failures,
 1 pre-existing skip**; after stage 6(d): **332 tests green, 0 failures, 1
 pre-existing skip**; after stage 6(e): **336 tests green, 0 failures, 1
 pre-existing skip** (baseline 332 + 4 new pins: 2 follower hardening refusals + 2 leader
@@ -454,12 +454,11 @@ test plan above as the acceptance criteria.
 ## 7. Verification
 
 **Investigation pass (2026-11-21)** — no source files changed: the full suite stayed at
-**242 tests green, 0 failed, 1 pre-existing skip** (`mvn -o -B test`, green 2×:
-`/tmp/opencode/mvn-prevote.log`, `/tmp/opencode/mvn-prevote-2.log`).
+**242 tests green, 0 failed, 1 pre-existing skip** (`mvn -o -B test`, green 2×).
 
 **Implementation pass (2026-11-23)** — each of stages 1→6(b) ran the full suite green before
-commit (`/tmp/opencode/mvn-phase4-*.log`); final state at stage 6(b):
-**320 tests green, 0 failures, 1 pre-existing skip** (`/tmp/opencode/mvn-phase4-final.log`), the
+commit; final state at stage 6(b):
+**320 tests green, 0 failures, 1 pre-existing skip**, the
 per-stage tests landing in `RaftLogsTest`, `RaftNodeBehaviorFollowerInstallSnapshotTest`
 (install acceptance + completion save + seed + failing-store no-op, 16 tests),
 `RaftNodeBehaviorLeaderInstallSnapshotTest` (transfer + compaction-persistence, 8 tests),

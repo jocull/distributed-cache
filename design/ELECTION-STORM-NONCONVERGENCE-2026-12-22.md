@@ -26,7 +26,7 @@ with `NoLeaderException` after 42 s of retries.
 - **Setup crash (the gate symptom):** `endurance-storm` setup! flush exhausted
   retries — `NoLeaderException: Every node this verb named or refused was not
   willing to lead (tried [node3:9103, node1:9101])` — 21:21:59 → 21:22:41 EST
-  (~42 s). `/tmp/opencode/endurance-2stage.log` (130 lines, zero `:ok` ops).
+  (~42 s). Local log (130 lines, zero `:ok` ops).
 - **Storm onset before test end:** first 5-behind snapshot to node5 at
   `02:13:56.966` (node2: "Follower node-5 is 5 below committed TermIndex{term=427,
   index=86155} (start point TermIndex{term=427, index=86150}) - transferring
@@ -130,8 +130,7 @@ was lost: the storm predates this test's first write.
 
 ## Evidence
 
-- Runner: `/tmp/opencode/endurance-2stage.log` (crash), `/tmp/opencode/two-kill-2stage.log`
-  (GREEN under the storm onset).
+- Runner logs: one crash, one GREEN under the storm onset.
 - Node logs: `distributed-cache-node{1..5}-1`, 2026-12-23 02:13:56 → 05:04+ UTC
   (storm), 01:45 → 02:13 UTC (healthy phase incl. 206 successful installs).
 - Cluster: recreated from `raftcache:latest` (two-stage fix image) ~01:45 UTC;

@@ -153,7 +153,7 @@ stay intact (`negctl` must still hard-reject the stale-read shape).
 ### 5.2 Build + run (exact commands)
 
 ```bash
-cd /home/jocull/projects/distributed-cache
+# From the repo root (all commands below are repo-relative).
 
 # 1) Build the image (both fixes must be in the shipped classes — verified via
 #    `docker run --rm --entrypoint grep raftcache -ac <token> /app/classes/<path>.class`).
@@ -167,7 +167,7 @@ docker compose -f docker-compose.jepsen.yml ps   # all 5 healthy before launchin
 # 3) Runner (JRE-only image; the runner is a separate JVM on the host).
 #    -Xmx4g runner; per-node heap cap -Xmx320m (set in compose) — an OOM kill must not
 #    masquerade as a consistency RED.
-java -Xmx4g -cp "$(cat /tmp/opencode/jepsen-cp.txt):$PWD/jepsen/src/clj" \
+java -Xmx4g -cp "$(mvn -B -q -pl jepsen -am compile dependency:build-classpath -Dmdep.outputFile=/dev/stdout 2>/dev/null):$PWD/jepsen/src/clj" \
      clojure.main -m raftcache.runner endurance-extreme
 #    → ~90 min. Run in the BACKGROUND; do NOT poll. Artifacts land under
 #    jepsen/jepsen-data/endurance-extreme/<timestamp>/ (results.edn, history.txt, jepsen.log).
@@ -175,7 +175,7 @@ java -Xmx4g -cp "$(cat /tmp/opencode/jepsen-cp.txt):$PWD/jepsen/src/clj" \
 # 4) Gates (must all be GREEN before the run is meaningful):
 mvn -pl raftcache-server test        # server suite
 mvn test                             # full reactor BUILD SUCCESS
-java -Xmx4g -cp "$(cat /tmp/opencode/jepsen-cp.txt):$PWD/jepsen/src/clj" \
+java -Xmx4g -cp "$(mvn -B -q -pl jepsen -am compile dependency:build-classpath -Dmdep.outputFile=/dev/stdout 2>/dev/null):$PWD/jepsen/src/clj" \
      clojure.main -m raftcache.runner negctl    # must PASS
 
 # 5) Report (on a GREEN closeout):
@@ -203,8 +203,7 @@ python3 jepsen/report_gen.py
 | 4   | 2026-12-15 00:16 | **RED (ground truth)** | **3** (83/84/98) — defect #6 residual → G8 |
 
 Run 4 artifact dir:
-`jepsen/jepsen-data/endurance-extreme/2026-12-15T00:16:15.659737943-05:00/`
-(runner log: `/tmp/opencode/endurance-extreme-run4.log`).
+`jepsen/jepsen-data/endurance-extreme/2026-12-15T00:16:15.659737943-05:00/`.
 
 ## 6. References
 

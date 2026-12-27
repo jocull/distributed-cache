@@ -395,7 +395,7 @@ Build order (Maven reactor resolves it; stated for the implementer):
 | G4 | Consumer re-verification (§12) | see below |
 
 **Consumer re-verification (the drop-in gate).** The proof project
-`/tmp/opencode/raftcache-consumer` (compiled against the old single artifact in the
+`a scratch consumer project outside the repo` (compiled against the old single artifact in the
 prior session) is re-pointed:
 
 ```xml
@@ -489,7 +489,7 @@ per-module gate and must be called out in the commit message. `NodeMainClusterAc
   cli 2, server 76 files (test-class counts may differ; files is the invariant).
 - **G3** `grep -rn "raftcache\.proto\|InstallSnapshotExample" --include=*.java .` →
   no matches; no `src/main/java/com/github/jocull/raftcache/proto/` directory.
-- **G4** Consumer gate (§8): `/tmp/opencode/raftcache-consumer` with only the
+- **G4** Consumer gate (§8): `a scratch consumer project outside the repo` with only the
   artifactId swap `raftcache` → `raftcache-client` compiles clean — proving the
   package-freeze rule and the `client → core` transitive closure.
 - **G5** `git diff --stat` shows **no change to `wire.proto` content** (only its
@@ -554,7 +554,7 @@ Work top-down; each step ends with its gate green and a commit:
 | Resolved dep versions | `mvn -o -B dependency:list` → logback 1.2.3, commons-lang3 3.12.0, protobuf-java 4.35.0, commons-codec 1.15, resilience4j-retry 1.7.1, junit-jupiter 5.7.0, mockito-core 3.6.0 |
 | No JPMS | `find src -name module-info.java` → none |
 | `lib.event` / `lib.data` purity | import scans: `lib.event` = 0 internal imports; `lib.data` imports only `lib.communication` + `lib.event` + `lib.raft.{RaftLog,TermIndex,events.*}` |
-| Prior drop-in proof (baseline for G4) | `/tmp/opencode/raftcache-consumer` compiled against `com.github.jocull:raftcache:0.1-SNAPSHOT` (session 2026-12-05, `mvn -B install` online) |
+| Prior drop-in proof (baseline for G4) | `a scratch consumer project outside the repo` compiled against `com.github.jocull:raftcache:0.1-SNAPSHOT` (session 2026-12-05, `mvn -B install` online) |
 
 ## Implementation record (LANDED 2026-12-06)
 
@@ -571,7 +571,7 @@ work progressed (folded in from the former separate work-status file on
 | P4 | Test-tree migration (§6) | DONE | root `mvn -B test` (one online run — surefire-junit-platform 3.2.5 provider was missing from the local repo; §8's plugin-miss clause; P3's gate used `-DskipTests`) → reactor raftcache + core + client + cli + server, 5/5 SUCCESS, BUILD SUCCESS (2026-12-06 01:05, 19:48 total). The root reactor run is a superset of §8's four per-module `-pl … test` gates. Per-module results: **core 23 / client 4 / cli 0 / server 550 (1 skipped = `OutProcessS0FiveTest`, pre-existing `@EnabledIfSystemProperty(stress.n=5)`), 0 failures, 0 errors** — 577 tests total. Test-file split: core 8 / client 1 / cli 0 / server 80 = 89 files ✓ | see commit below |
 | P5 | Runtime classpaths (§9) + docs | DONE | `bash -n` all 3 scripts clean (demo3nodes, soak, redis-cli); `bin/demo3nodes.sh` smoke is user-run per §8 (out of gate scope); `mvn -o -B test-compile -pl raftcache-server` green (ProcessCluster.java was edited after the P4 gate — re-verified); consumer gate is G4 (separate row) | see commit below |
 | P6 | OOP gating — `@Tag("oop")` + surefire `excludedGroups` (§10) | DONE | full default `mvn -o -B test` (offline) → reactor 5/5 SUCCESS, BUILD SUCCESS (2026-12-06 01:31, 09:37 total vs. P4's 19:48 — the ~10 min of oop is out now). Per module: core 23 / client 4 / cli 0 / server **538 run, 0 skipped** (P4 was 550 run + 1 skipped; the delta is exactly the 12 oop tests — `S0Five` is excluded now, not skipped); no external JVMs launched (all 12 `OutProcess*` report files on disk are pre-P6 artifacts). Opt-in spot check: `mvn -o -B -pl raftcache-server test -Dtest=OutProcessS0Test -DexcludedGroups=` → 1 test run, 0 failures, 28.35 s (01:20) | see commit below |
-| G4 | Consumer gate: `raftcache` → `raftcache-client` swap compiles clean (§8/§12) | DONE | consumer (`/tmp/opencode/raftcache-consumer`) `mvn -B clean compile` after a fresh `mvn -B install` from the repo root (reactor 5/5 SUCCESS, 01:33) → BUILD SUCCESS, 1 source file compiled, 1.665 s (01:33); **zero consumer source changes** — `Consumer.java` only imports `RemoteCacheClient` (client) + `KeyDataOutput`/`NodeAddress` (core, resolved transitively via `raftcache-client`) | — |
+| G4 | Consumer gate: `raftcache` → `raftcache-client` swap compiles clean (§8/§12) | DONE | consumer (`a scratch consumer project outside the repo`) `mvn -B clean compile` after a fresh `mvn -B install` from the repo root (reactor 5/5 SUCCESS, 01:33) → BUILD SUCCESS, 1 source file compiled, 1.665 s (01:33); **zero consumer source changes** — `Consumer.java` only imports `RemoteCacheClient` (client) + `KeyDataOutput`/`NodeAddress` (core, resolved transitively via `raftcache-client`) | — |
 
 Notes / deviations from spec:
 

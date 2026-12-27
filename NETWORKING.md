@@ -333,5 +333,4 @@ Existing bar: **242 green / 0 fail / 1 skip** (the only skip is the pre-existing
 
 No source files change until Stage A begins. Baseline before first commit: **242 green / 0 fail /
 1 skip** on `finish` @ `0fee1c9`. Each stage re-runs the full offline suite (`mvn -o -B test`),
-green before commit, log cited in `SCOPE.md`'s test-evidence section (pattern:
-`/tmp/opencode/mvn-net-*.log`).
+green before commit, log cited in `SCOPE.md`'s test-evidence section.

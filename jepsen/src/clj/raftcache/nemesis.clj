@@ -15,7 +15,9 @@
 
 (def all-nodes [:node1 :node2 :node3 :node4 :node5])
 
-(def ^:private workdir "/home/jocull/projects/distributed-cache")
+;; The runner is launched from the repo root (see jepsen/README.md), so the
+;; working directory is the invocation directory, not a machine-specific path.
+(def ^:private workdir (System/getProperty "user.dir"))
 
 ;; Container helpers
 
