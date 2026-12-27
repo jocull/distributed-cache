@@ -171,10 +171,19 @@ public final class NodeMain {
     private void buildAndStart() {
         // Phase 1 (Main.java:130-138) — D1 makes the bound port known up front.
         try {
-            middleware = new SocketChannelMiddleware(config.host(), config.port());
+            middleware = new SocketChannelMiddleware(config.host(), config.port(),
+                    config.transportSecurity());
         } catch (IllegalStateException e) {
             throw new BindException("could not bind " + config.host() + ":" + config.port()
                     + " (port already in use?)", e);
+        }
+        if (config.transportSecurity().tlsEnabled()
+                || config.transportSecurity().password() != null) {
+            LOGGER.info("transport security: tls={} password={} keystore={}",
+                    config.transportSecurity().tlsEnabled(),
+                    config.transportSecurity().password() == null ? "none" : "set",
+                    config.transportSecurity().keystorePath() == null
+                            ? "self-signed (generated)" : config.transportSecurity().keystorePath());
         }
         discovery = new InMemoryTopologyDiscovery();
         manager = new RaftManager(discovery, middleware);

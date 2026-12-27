@@ -3,6 +3,7 @@ package com.github.jocull.raftcache;
 import com.github.jocull.raftcache.lib.cache.RemoteCacheClient;
 import com.github.jocull.raftcache.lib.client.DriverOptions;
 import com.github.jocull.raftcache.lib.client.WorkloadDriver;
+import com.github.jocull.raftcache.lib.raft.middleware.TransportSecurity;
 import com.github.jocull.raftcache.lib.communication.KeyDataOutput;
 import com.github.jocull.raftcache.lib.topology.NodeAddress;
 import org.slf4j.Logger;
@@ -84,6 +85,7 @@ public final class ClientMain {
 
     private static final String USAGE =
             "usage: ClientMain --servers <host:port[,host:port...]> [--timeout <iso8601>] "
+                    + "[--tls <true|false>] [--password <password>] "
                     + "<put <key> <value|@file> | get <key> | delete <key> | "
                     + "expire <key> <ttl ISO-8601> | bench --duration <n> [bench flags]>";
 
@@ -102,6 +104,8 @@ public final class ClientMain {
         int i = 0;
         String serversRaw = null;
         Duration timeout = null;
+        Boolean tls = null;
+        String password = null;
         for (; i < args.size(); i++) {
             final String token = args.get(i);
             if (!token.startsWith("--")) {
@@ -126,6 +130,18 @@ public final class ClientMain {
                         return configError("--timeout must be positive: " + value);
                     }
                     break;
+                case "--tls":
+                    if (value.equalsIgnoreCase("true")) {
+                        tls = true;
+                    } else if (value.equalsIgnoreCase("false")) {
+                        tls = false;
+                    } else {
+                        return configError("--tls must be true or false: " + value);
+                    }
+                    break;
+                case "--password":
+                    password = value;
+                    break;
                 default:
                     return configError("unknown flag: " + token);
             }
@@ -133,6 +149,8 @@ public final class ClientMain {
         if (serversRaw == null) {
             return configError("--servers is required");
         }
+        final TransportSecurity security =
+                new TransportSecurity(tls != null && tls, password, null, null);
         if (i >= args.size()) {
             return configError("a verb is required (put | get | delete | expire | bench)");
         }
@@ -149,7 +167,7 @@ public final class ClientMain {
         // Phase 1 — the one verb (bench drives its own per-thread clients via the
         // shared WorkloadDriver; the other four build exactly one client, run, close).
         if (verb.equals("bench")) {
-            return runBench(bootstrap, verbArgs);
+            return runBench(bootstrap, verbArgs, security);
         }
 
         // Per-verb argument validation happens before the client is built: a bad
@@ -191,7 +209,7 @@ public final class ClientMain {
         final Duration budget = timeout == null ? RemoteCacheClient.DEFAULT_REQUEST_TIMEOUT : timeout;
         final RemoteCacheClient client;
         try {
-            client = new RemoteCacheClient(bootstrap, budget);
+            client = new RemoteCacheClient(bootstrap, budget, security);
         } catch (RuntimeException e) {
             // The constructor validates the already-validated bootstrap; a fault here
             // (e.g. the identity bind) is an execution failure, reported like a verb failure.
@@ -258,10 +276,22 @@ public final class ClientMain {
 
     // bench — the shared WorkloadDriver (one implementation with the harness)
 
-    private static int runBench(List<NodeAddress> bootstrap, List<String> verbArgs) {
+    private static int runBench(List<NodeAddress> bootstrap, List<String> verbArgs,
+                                TransportSecurity security) {
+        // Global --tls/--password belong to the driver too; append them (a bench-local
+        // --tls/--password, parsed last, still wins).
+        final List<String> effectiveArgs = new ArrayList<>(verbArgs);
+        if (security.tlsEnabled()) {
+            effectiveArgs.add("--tls");
+            effectiveArgs.add("true");
+        }
+        if (security.password() != null) {
+            effectiveArgs.add("--password");
+            effectiveArgs.add(security.password());
+        }
         final DriverOptions options;
         try {
-            options = DriverOptions.fromFlags(verbArgs.toArray(new String[0]));
+            options = DriverOptions.fromFlags(effectiveArgs.toArray(new String[0]));
         } catch (IllegalArgumentException e) {
             // The shared parser rejects unknown flags / malformed values / a missing
             // --duration: all configuration, all before a client is built → exit 2.

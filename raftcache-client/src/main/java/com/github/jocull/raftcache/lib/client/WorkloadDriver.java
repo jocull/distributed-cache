@@ -3,6 +3,7 @@ package com.github.jocull.raftcache.lib.client;
 import com.github.jocull.raftcache.lib.cache.NoLeaderException;
 import com.github.jocull.raftcache.lib.cache.RemoteCacheClient;
 import com.github.jocull.raftcache.lib.communication.KeyDataOutput;
+import com.github.jocull.raftcache.lib.raft.middleware.TransportSecurity;
 import com.github.jocull.raftcache.lib.topology.NodeAddress;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -383,6 +384,7 @@ public final class WorkloadDriver {
     private final List<NodeAddress> bootstrap;
     private final DriverOptions options;
     private final Listener listener;
+    private final TransportSecurity security;
     private final AtomicLong seqCounter = new AtomicLong();
     /**
      * The max seq this run issued per key — the position frontier for the "no
@@ -400,6 +402,7 @@ public final class WorkloadDriver {
         this.bootstrap = List.copyOf(bootstrap);
         this.options = Objects.requireNonNull(options, "options");
         this.listener = listener == null ? Listener.NOOP : listener;
+        this.security = new TransportSecurity(options.tls(), options.password(), null, null);
     }
 
     /**
@@ -441,7 +444,7 @@ public final class WorkloadDriver {
         // can close them — close() is what unblocks a writer stuck in a request join.
         for (int id = 0; id < T; id++) {
             try {
-                writerClients.add(new RemoteCacheClient(bootstrap, options.requestTimeout()));
+                writerClients.add(new RemoteCacheClient(bootstrap, options.requestTimeout(), security));
             } catch (RuntimeException constructionFault) {
                 for (RemoteCacheClient built : writerClients) {
                     built.close();
@@ -589,7 +592,7 @@ public final class WorkloadDriver {
         final List<Thread> pool = new ArrayList<>(probers);
         final List<RemoteCacheClient> probeClients = new ArrayList<>(probers);
         for (int id = 0; id < probers; id++) {
-            final RemoteCacheClient client = new RemoteCacheClient(bootstrap, options.requestTimeout());
+            final RemoteCacheClient client = new RemoteCacheClient(bootstrap, options.requestTimeout(), security);
             probeClients.add(client); // tracked so an operator interrupt can close them (unblock lever)
             final Thread prober = new Thread(() -> {
                 try {

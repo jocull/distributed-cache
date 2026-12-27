@@ -6,14 +6,30 @@ import com.google.protobuf.InvalidProtocolBufferException;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
+import javax.net.ssl.KeyManagerFactory;
+import javax.net.ssl.SSLContext;
+import javax.net.ssl.SSLServerSocket;
+import javax.net.ssl.SSLServerSocketFactory;
+import javax.net.ssl.SSLSocket;
+import javax.net.ssl.TrustManager;
+import javax.net.ssl.X509TrustManager;
+
 import java.io.DataInputStream;
 import java.io.DataOutputStream;
 import java.io.EOFException;
 import java.io.IOException;
+import java.io.InputStream;
 import java.net.InetSocketAddress;
 import java.net.ServerSocket;
 import java.net.Socket;
 import java.net.SocketException;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.security.KeyStore;
+import java.security.MessageDigest;
+import java.security.SecureRandom;
+import java.security.cert.X509Certificate;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Objects;
@@ -145,6 +161,10 @@ public class SocketChannelMiddleware implements ChannelMiddleware, AutoCloseable
     static final long WRITER_POLL_TIMEOUT_MS = 100;
 
     private final ServerSocket serverSocket;
+    /** TLS / static-password settings for this middleware's listener and dials. */
+    private final TransportSecurity security;
+    /** Client-side TLS context (trust-all, self-signed acceptable); null when TLS is off. */
+    private final SSLContext clientSslContext;
     /** The bound host:port — this middleware's (its node's) wire address. */
     private final NodeAddress ownAddress;
     private final Thread acceptorThread;
@@ -170,36 +190,31 @@ public class SocketChannelMiddleware implements ChannelMiddleware, AutoCloseable
     }
 
     /**
-     * Bind an ephemeral port on {@code 127.0.0.1}. The bound address is the wire address this
-     * middleware's node is reachable at; other nodes dial it with {@link #openChannel}.
+     * Bind an ephemeral port on {@code 127.0.0.1}, plaintext, no password. The bound
+     * address is the wire address this middleware's node is reachable at; other nodes
+     * dial it with {@link #openChannel}.
      */
     public SocketChannelMiddleware() {
-        this("127.0.0.1");
+        this("127.0.0.1", TransportSecurity.plaintext());
     }
 
     /**
-     * Bind an ephemeral port on {@code host}.
+     * Bind an ephemeral port on {@code host}, plaintext, no password.
      *
      * @throws IllegalStateException if the socket cannot be bound
      */
     public SocketChannelMiddleware(String host) {
-        Objects.requireNonNull(host, "host");
-        final ServerSocket bound;
-        try {
-            bound = new ServerSocket();
-            bound.setReuseAddress(true);
-            bound.bind(new InetSocketAddress(host, 0));
-        } catch (IOException e) {
-            throw new IllegalStateException("Could not bind server socket on " + host, e);
-        }
-        this.serverSocket = bound;
-        this.ownAddress = new NodeAddress(host + ":" + bound.getLocalPort());
+        this(host, TransportSecurity.plaintext());
+    }
 
-        final Thread acceptor = new Thread(this::acceptLoop,
-                "socket-mw-acceptor-" + THREAD_COUNTER.getAndIncrement());
-        acceptor.setDaemon(true);
-        acceptor.start();
-        this.acceptorThread = acceptor;
+    /** Bind an ephemeral port on {@code host} under the given transport security. */
+    public SocketChannelMiddleware(String host, TransportSecurity security) {
+        this(host, 0, security);
+    }
+
+    /** Bind an ephemeral port on {@code 127.0.0.1} under the given transport security. */
+    public SocketChannelMiddleware(TransportSecurity security) {
+        this("127.0.0.1", security);
     }
 
     /**
@@ -216,26 +231,118 @@ public class SocketChannelMiddleware implements ChannelMiddleware, AutoCloseable
      *         in use) — the message names the full {@code host:port}
      */
     public SocketChannelMiddleware(String host, int port) {
-        Objects.requireNonNull(host, "host");
+        this(host, checkedPort(port), TransportSecurity.plaintext());
+    }
+
+    private static int checkedPort(int port) {
         if (port < 1 || port > 65535) {
             throw new IllegalArgumentException("port must be in 1..65535, got " + port);
         }
+        return port;
+    }
+
+    /** Bind an explicit host:port under the given transport security (TLS and/or password).
+     * Port 0 is allowed here only as the ephemeral path used by the security-only
+     * constructors; the public {@code (host, port)} form above refuses it. */
+    public SocketChannelMiddleware(String host, int port, TransportSecurity security) {
+        Objects.requireNonNull(host, "host");
+        Objects.requireNonNull(security, "security");
+        if (port != 0 && (port < 1 || port > 65535)) {
+            throw new IllegalArgumentException("port must be in 1..65535, got " + port);
+        }
+        this.security = security;
+        this.clientSslContext = security.tlsEnabled() ? clientSslContext() : null;
         final ServerSocket bound;
         try {
-            bound = new ServerSocket();
-            bound.setReuseAddress(true);
-            bound.bind(new InetSocketAddress(host, port));
+            bound = bindSocket(host, port);
         } catch (IOException e) {
-            throw new IllegalStateException("Could not bind server socket on " + host + ":" + port, e);
+            throw new IllegalStateException("Could not bind server socket on " + host
+                    + (port == 0 ? "" : ":" + port), e);
         }
         this.serverSocket = bound;
-        this.ownAddress = new NodeAddress(host + ":" + port);
+        this.ownAddress = new NodeAddress(host + ":" + bound.getLocalPort());
 
         final Thread acceptor = new Thread(this::acceptLoop,
                 "socket-mw-acceptor-" + THREAD_COUNTER.getAndIncrement());
         acceptor.setDaemon(true);
         acceptor.start();
         this.acceptorThread = acceptor;
+    }
+
+    /** This middleware's transport-security settings (TLS on/off, password presence). */
+    public TransportSecurity security() {
+        return security;
+    }
+
+    private ServerSocket bindSocket(String host, int port) throws IOException {
+        final ServerSocket bound;
+        if (security.tlsEnabled()) {
+            final SSLServerSocket ssl = (SSLServerSocket) serverSslFactory().createServerSocket();
+            ssl.setEnabledProtocols(new String[]{"TLSv1.3", "TLSv1.2"});
+            ssl.setNeedClientAuth(false);
+            bound = ssl;
+        } else {
+            bound = new ServerSocket();
+        }
+        bound.setReuseAddress(true);
+        bound.bind(new InetSocketAddress(host, port));
+        return bound;
+    }
+
+    private SSLServerSocketFactory serverSslFactory() {
+        try {
+            final KeyStore store = security.keystorePath() == null
+                    ? SelfSignedCertificate.generate()
+                    : loadKeystore(security.keystorePath(), security.keystorePassword());
+            final KeyManagerFactory keyManagers = KeyManagerFactory.getInstance(
+                    KeyManagerFactory.getDefaultAlgorithm());
+            keyManagers.init(store, security.keystorePassword() == null
+                    ? new char[0] : security.keystorePassword().toCharArray());
+            final SSLContext context = SSLContext.getInstance("TLS");
+            context.init(keyManagers.getKeyManagers(), null, new SecureRandom());
+            return context.getServerSocketFactory();
+        } catch (Exception e) {
+            throw new IllegalStateException("Could not build TLS server context", e);
+        }
+    }
+
+    private static KeyStore loadKeystore(String path, String password) throws IOException {
+        final String type = path.toLowerCase().endsWith(".p12") || path.toLowerCase().endsWith(".pfx")
+                ? "PKCS12" : "JKS";
+        try (InputStream in = Files.newInputStream(Path.of(path))) {
+            final KeyStore store = KeyStore.getInstance(type);
+            store.load(in, password == null ? null : password.toCharArray());
+            return store;
+        } catch (Exception e) {
+            throw new IOException("Could not load keystore " + path, e);
+        }
+    }
+
+    private static SSLContext clientSslContext() {
+        try {
+            // Accept any self-signed certificate (the default server identity) and do
+            // not verify hostnames: the identity is transport encryption, not peer
+            // authentication — the static password is the authentication.
+            final X509TrustManager trustAll = new X509TrustManager() {
+                @Override
+                public void checkClientTrusted(X509Certificate[] chain, String authType) {
+                }
+
+                @Override
+                public void checkServerTrusted(X509Certificate[] chain, String authType) {
+                }
+
+                @Override
+                public X509Certificate[] getAcceptedIssuers() {
+                    return new X509Certificate[0];
+                }
+            };
+            final SSLContext context = SSLContext.getInstance("TLS");
+            context.init(null, new TrustManager[]{trustAll}, new SecureRandom());
+            return context;
+        } catch (Exception e) {
+            throw new IllegalStateException("Could not build TLS client context", e);
+        }
     }
 
     /**
@@ -321,8 +428,11 @@ public class SocketChannelMiddleware implements ChannelMiddleware, AutoCloseable
             throw new IllegalArgumentException("Expected host:port node address, got " + targetAddress);
         }
 
-        final Socket socket = new Socket();
+        Socket socket = null;
         try {
+            socket = security.tlsEnabled()
+                    ? clientSslContext.getSocketFactory().createSocket()
+                    : new Socket();
             // BOUND the connect itself ({@link #CONNECT_TIMEOUT_MS}): the blocking
             // {@code new Socket(host, port)} constructor has no timeout, and a DROP-partitioned
             // peer makes it kernel-retry for minutes — fatal when this runs on the node
@@ -335,11 +445,16 @@ public class SocketChannelMiddleware implements ChannelMiddleware, AutoCloseable
             // handshake read would block the dialer forever. A SocketTimeoutException IS an
             // IOException, so it takes the same failure path as any other handshake fault.
             socket.setSoTimeout(HANDSHAKE_TIMEOUT_MS);
+            if (socket instanceof SSLSocket ssl) {
+                ssl.startHandshake(); // the TLS handshake precedes the frame handshake
+            }
         } catch (IOException e) {
-            try {
-                socket.close();
-            } catch (IOException ignored) {
-                // best effort: the failure below is what matters
+            if (socket != null) {
+                try {
+                    socket.close();
+                } catch (IOException ignored) {
+                    // best effort: the failure below is what matters
+                }
             }
             throw new IllegalStateException("Could not connect to " + targetAddress, e);
         }
@@ -347,7 +462,7 @@ public class SocketChannelMiddleware implements ChannelMiddleware, AutoCloseable
         final Connection connection = new Connection(socket, clientAddress, targetAddress);
         connections.add(connection);
         try {
-            connection.sendLocked(new Handshake(clientAddress, targetAddress));
+            connection.sendLocked(new Handshake(clientAddress, targetAddress, security.password()));
             final Object ack = connection.readFrame();
             if (!(ack instanceof Acknowledgement)) {
                 throw new IllegalStateException(
@@ -434,6 +549,20 @@ public class SocketChannelMiddleware implements ChannelMiddleware, AutoCloseable
         } catch (IOException e) {
             LOGGER.debug("Could not set TCP_NODELAY: {}", e.toString());
         }
+        if (socket instanceof SSLSocket ssl) {
+            try {
+                socket.setSoTimeout(HANDSHAKE_TIMEOUT_MS);
+                ssl.startHandshake(); // TLS first; a plaintext peer fails here and is dropped
+            } catch (IOException e) {
+                LOGGER.debug("TLS handshake failed: {}", e.toString());
+                try {
+                    socket.close();
+                } catch (IOException ignored) {
+                    // best effort
+                }
+                return;
+            }
+        }
         Connection connection = null;
         try {
             final Object first = readFirstFrame(socket);
@@ -442,6 +571,16 @@ public class SocketChannelMiddleware implements ChannelMiddleware, AutoCloseable
                 handshake = (Handshake) first;
             } catch (ClassCastException e) {
                 throw new IllegalStateException("Expected Handshake frame, got " + first, e);
+            }
+            if (!passwordMatches(handshake.getPassword())) {
+                LOGGER.warn("Handshake from {} rejected: password mismatch (no ACK)",
+                        handshake.getClient().getAddress());
+                try {
+                    socket.close();
+                } catch (IOException ignored) {
+                    // best effort
+                }
+                return;
             }
             final InboundDispatcher dispatcher = this.inboundDispatcher;
             if (dispatcher == null) {
@@ -480,6 +619,11 @@ public class SocketChannelMiddleware implements ChannelMiddleware, AutoCloseable
             LOGGER.debug("Handshake handling failed", e);
         }
         if (connection != null) {
+            try {
+                socket.setSoTimeout(0); // the handshake timeout must not kill an idle channel
+            } catch (SocketException e) {
+                LOGGER.debug("Could not clear handshake timeout: {}", e.toString());
+            }
             // The handshake (ACK) is written; from here on, sends are queued and written by
             // the dedicated writer thread — the same bounded discipline as the client side.
             connection.startWriter();
@@ -492,6 +636,18 @@ public class SocketChannelMiddleware implements ChannelMiddleware, AutoCloseable
                 // best effort
             }
         }
+    }
+
+    private boolean passwordMatches(String presented) {
+        final String expected = security.password();
+        if (expected == null) {
+            return true;
+        }
+        if (presented == null) {
+            return false;
+        }
+        return MessageDigest.isEqual(expected.getBytes(StandardCharsets.UTF_8),
+                presented.getBytes(StandardCharsets.UTF_8));
     }
 
     // Reads the first (handshake) frame directly off the socket, before a Connection exists.

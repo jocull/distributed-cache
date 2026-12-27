@@ -146,6 +146,7 @@ public final class WireCodec {
         roundTrip(new InstallSnapshot(1, "warm", 1L, 1, 0L, new byte[]{1, 2, 3}, true));
         roundTrip(new InstallSnapshotResponse(1, 1L, 0L));
         roundTrip(new Handshake(new NodeAddress("loopback:1"), new NodeAddress("loopback:2")));
+        roundTrip(new Handshake(new NodeAddress("loopback:1"), new NodeAddress("loopback:2"), "s3cret"));
         roundTrip(new Acknowledgement());
         roundTrip(new CachePutRequest(new KeyDataInput("warm", Map.of("d", new byte[]{1}))));
         roundTrip(new CacheDeleteRequest(new KeyDataDeleteInput("warm")));
@@ -604,10 +605,14 @@ public final class WireCodec {
     }
 
     private static com.github.jocull.raftcache.lib.raft.messages.proto.Handshake toProto(Handshake handshake) {
-        return com.github.jocull.raftcache.lib.raft.messages.proto.Handshake.newBuilder()
-                .setClient(toProto(handshake.getClient()))
-                .setTarget(toProto(handshake.getTarget()))
-                .build();
+        final com.github.jocull.raftcache.lib.raft.messages.proto.Handshake.Builder builder =
+                com.github.jocull.raftcache.lib.raft.messages.proto.Handshake.newBuilder()
+                        .setClient(toProto(handshake.getClient()))
+                        .setTarget(toProto(handshake.getTarget()));
+        if (handshake.getPassword() != null) {
+            builder.setPassword(handshake.getPassword());
+        }
+        return builder.build();
     }
 
     // Client B §3.1 (2026-11-25): the six client cache verb frames.
@@ -1041,6 +1046,7 @@ public final class WireCodec {
     }
 
     private static Handshake fromProto(com.github.jocull.raftcache.lib.raft.messages.proto.Handshake handshake) {
-        return new Handshake(fromProto(handshake.getClient()), fromProto(handshake.getTarget()));
+        final String password = handshake.getPassword().isEmpty() ? null : handshake.getPassword();
+        return new Handshake(fromProto(handshake.getClient()), fromProto(handshake.getTarget()), password);
     }
 }

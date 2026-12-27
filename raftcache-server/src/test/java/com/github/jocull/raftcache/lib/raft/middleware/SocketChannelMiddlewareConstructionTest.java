@@ -26,7 +26,7 @@ public class SocketChannelMiddlewareConstructionTest {
         // the host axis was never named. Zero side effects: the refusal precedes the bind,
         // so no socket exists and no acceptor thread starts.
         final NullPointerException ex = assertThrows(NullPointerException.class,
-                () -> new SocketChannelMiddleware(null),
+                () -> new SocketChannelMiddleware((String) null),
                 "A null host must be refused at the constructor");
         assertEquals("host", ex.getMessage(),
                 "A constructor carrier must name the dependency it refuses");

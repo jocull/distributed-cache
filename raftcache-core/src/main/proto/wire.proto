@@ -435,6 +435,10 @@ message ClusterJoinRequest {
 message Handshake {
   NodeAddress client = 1;
   NodeAddress target = 2;
+  // The configured static password, when the dialer has one. Additive
+  // (field 3): a receiver with no password configured ignores it; a receiver
+  // with one configured refuses the handshake unless it matches.
+  string password = 3;
 }
 
 // The acknowledgement frame: empty marker — the server writes it once the

@@ -5,6 +5,7 @@ import com.github.jocull.raftcache.lib.client.DriverOptions;
 import com.github.jocull.raftcache.lib.client.WorkloadDriver;
 import com.github.jocull.raftcache.lib.communication.KeyDataOutput;
 import com.github.jocull.raftcache.lib.raft.NodeStates;
+import com.github.jocull.raftcache.lib.raft.middleware.TransportSecurity;
 import com.github.jocull.raftcache.lib.raft.messages.StateResponse;
 import com.github.jocull.raftcache.lib.raft.messages.TermIndex;
 import com.github.jocull.raftcache.lib.topology.NodeAddress;
@@ -98,7 +99,8 @@ public final class RedisCliMain {
     public static final int EXIT_INTERRUPTED = 130;
 
     private static final String USAGE =
-            "usage: RedisCliMain --servers <host:port[,host:port...]> [--timeout <iso8601>] [COMMAND [args]]\n"
+            "usage: RedisCliMain --servers <host:port[,host:port...]> [--timeout <iso8601>] "
+                    + "[--tls <true|false>] [--password <password>] [COMMAND [args]]\n"
                     + "  one-shot commands: PING | ECHO <text> | SET <key> <value> | GET <key> | DEL <key> | "
                     + "EXPIRE <key> <seconds> | FLUSHALL | FAILOVER [--node <host:port>] | INFO | CLUSTER <info|nodes> | BENCH --duration <n> [bench flags] | HELP\n"
                     + "  interactive: omit COMMAND — reads lines until QUIT/EXIT or EOF";
@@ -186,7 +188,7 @@ public final class RedisCliMain {
             System.exit(EXIT_CONFIG_ERROR);
             return;
         }
-        final Session session = new Session(invocation.bootstrap(), invocation.budget());
+        final Session session = new Session(invocation.bootstrap(), invocation.budget(), invocation.security());
         final int code = invocation.command().isEmpty()
                 ? runRepl(session, new BufferedReader(new InputStreamReader(System.in, StandardCharsets.UTF_8)), System.out)
                 : runOneShot(session, invocation.command());
@@ -210,7 +212,7 @@ public final class RedisCliMain {
             return configError("a command is required in one-shot mode (PING | ECHO | SET | GET | DEL | "
                     + "EXPIRE | FLUSHALL | FAILOVER | INFO | CLUSTER | BENCH | HELP) — omit it to start the interactive REPL");
         }
-        return runOneShot(new Session(invocation.bootstrap(), invocation.budget()), invocation.command());
+        return runOneShot(new Session(invocation.bootstrap(), invocation.budget(), invocation.security()), invocation.command());
     }
 
     /**
@@ -222,18 +224,25 @@ public final class RedisCliMain {
      * @param timeout   the per-request budget; {@code null} → {@link RemoteCacheClient#DEFAULT_REQUEST_TIMEOUT}
      */
     public static int repl(List<NodeAddress> bootstrap, Duration timeout, BufferedReader in, PrintStream out) {
+        return repl(bootstrap, timeout, TransportSecurity.plaintext(), in, out);
+    }
+
+    public static int repl(List<NodeAddress> bootstrap, Duration timeout, TransportSecurity security,
+                           BufferedReader in, PrintStream out) {
         Objects.requireNonNull(bootstrap, "bootstrap must not be null");
+        Objects.requireNonNull(security, "security must not be null");
         if (bootstrap.isEmpty()) {
             throw new IllegalArgumentException("bootstrap must name at least one host:port");
         }
         final Duration budget = timeout == null ? RemoteCacheClient.DEFAULT_REQUEST_TIMEOUT : timeout;
-        return runRepl(new Session(bootstrap, budget), in, out);
+        return runRepl(new Session(bootstrap, budget, security), in, out);
     }
 
     // Invocation parsing (design §3)
 
     /** The parsed globals plus the remaining command tokens (empty → interactive REPL). */
-    private record Invocation(List<NodeAddress> bootstrap, Duration budget, List<String> command) {
+    private record Invocation(List<NodeAddress> bootstrap, Duration budget, TransportSecurity security,
+                              List<String> command) {
     }
 
     /** A configuration fault before any command ran — exit 2, or a reported line in the REPL. */
@@ -253,6 +262,8 @@ public final class RedisCliMain {
         int i = 0;
         String serversRaw = null;
         Duration timeout = null;
+        Boolean tls = null;
+        String password = null;
         for (; i < argv.length; i++) {
             final String token = argv[i];
             if (!token.startsWith("--")) {
@@ -277,6 +288,18 @@ public final class RedisCliMain {
                         throw new ConfigError("--timeout must be positive: " + value);
                     }
                     break;
+                case "--tls":
+                    if (value.equalsIgnoreCase("true")) {
+                        tls = true;
+                    } else if (value.equalsIgnoreCase("false")) {
+                        tls = false;
+                    } else {
+                        throw new ConfigError("--tls must be true or false: " + value);
+                    }
+                    break;
+                case "--password":
+                    password = value;
+                    break;
                 default:
                     throw new ConfigError("unknown flag: " + token);
             }
@@ -292,7 +315,8 @@ public final class RedisCliMain {
         }
         final Duration budget = timeout == null ? RemoteCacheClient.DEFAULT_REQUEST_TIMEOUT : timeout;
         final List<String> command = List.of(java.util.Arrays.copyOfRange(argv, i, argv.length));
-        return new Invocation(bootstrap, budget, command);
+        return new Invocation(bootstrap, budget,
+                new TransportSecurity(tls != null && tls, password, null, null), command);
     }
 
     // Session — one client per one-shot invocation or REPL, built lazily, closed once
@@ -300,12 +324,14 @@ public final class RedisCliMain {
     private static final class Session {
         private final List<NodeAddress> bootstrap;
         private final Duration budget;
+        private final TransportSecurity security;
         private RemoteCacheClient client;
         private RuntimeException constructionFault;
 
-        Session(List<NodeAddress> bootstrap, Duration budget) {
+        Session(List<NodeAddress> bootstrap, Duration budget, TransportSecurity security) {
             this.bootstrap = List.copyOf(bootstrap);
             this.budget = budget;
+            this.security = security;
         }
 
         List<NodeAddress> bootstrap() {
@@ -327,7 +353,7 @@ public final class RedisCliMain {
             }
             if (client == null) {
                 try {
-                    client = new RemoteCacheClient(bootstrap, budget);
+                    client = new RemoteCacheClient(bootstrap, budget, security);
                 } catch (RuntimeException e) {
                     constructionFault = e;
                     throw e;
@@ -964,9 +990,18 @@ public final class RedisCliMain {
     // bench — the shared WorkloadDriver (harness parity, as in D4)
 
     private static Outcome runBench(Session session, List<String> args) {
+        final List<String> effectiveArgs = new ArrayList<>(args);
+        if (session.security.tlsEnabled()) {
+            effectiveArgs.add("--tls");
+            effectiveArgs.add("true");
+        }
+        if (session.security.password() != null) {
+            effectiveArgs.add("--password");
+            effectiveArgs.add(session.security.password());
+        }
         final DriverOptions options;
         try {
-            options = DriverOptions.fromFlags(args.toArray(new String[0]));
+            options = DriverOptions.fromFlags(effectiveArgs.toArray(new String[0]));
         } catch (IllegalArgumentException e) {
             // The shared parser rejects unknown flags / malformed values / a missing
             // --duration: all configuration, all before a client is built → exit 2.

@@ -1,5 +1,6 @@
 package com.github.jocull.raftcache;
 
+import com.github.jocull.raftcache.lib.raft.middleware.TransportSecurity;
 import com.github.jocull.raftcache.lib.topology.NodeAddress;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -17,7 +18,15 @@ import java.util.Set;
  * <pre>
  * NodeMain --port &lt;port&gt; [--host &lt;host&gt;] [--address &lt;host:port&gt;]
  *          [--peers &lt;host:port[,host:port...]&gt;] [--id &lt;name&gt;]
+ *          [--tls &lt;true|false&gt;] [--password &lt;password&gt;]
+ *          [--keystore &lt;path&gt;] [--keystore-password &lt;password&gt;]
  * </pre>
+ *
+ * <p>{@code --tls} (default {@code false}) serves TLS with a generated self-signed
+ * certificate unless {@code --keystore} names a JKS/PKCS12 keystore; dials use TLS
+ * too. {@code --password} is the static password peers and clients must present in
+ * the handshake; it may be set without TLS (checked in the handshake only).
+ * {@code --keystore*} without {@code --tls true} is a config error.
  *
  * <p>Parse rules (a violation is a {@link ConfigException} — exit 2, usage line on
  * stderr, before anything is bound):
@@ -54,20 +63,29 @@ public final class NodeConfig {
     /** The exit-2 usage line — the message of every {@link ConfigException}. */
     public static final String USAGE =
             "usage: NodeMain --port <1..65535> [--host <host>] [--address <host:port>] "
-                    + "[--peers <host:port[,host:port...]>] [--id <name>]";
+                    + "[--peers <host:port[,host:port...]>] [--id <name>] "
+                    + "[--tls <true|false>] [--password <password>] "
+                    + "[--keystore <path>] [--keystore-password <password>]";
 
     private final String host;
     private final int port;
     private final NodeAddress address;
     private final List<NodeAddress> peers;
     private final String id;
+    private final TransportSecurity transportSecurity;
 
     NodeConfig(String host, int port, NodeAddress address, List<NodeAddress> peers, String id) {
+        this(host, port, address, peers, id, TransportSecurity.plaintext());
+    }
+
+    NodeConfig(String host, int port, NodeAddress address, List<NodeAddress> peers, String id,
+               TransportSecurity transportSecurity) {
         this.host = host;
         this.port = port;
         this.address = address;
         this.peers = peers;
         this.id = id;
+        this.transportSecurity = transportSecurity;
     }
 
     /** This node's bind host — where it listens (dialable only from the listener's own vantage). */
@@ -102,6 +120,11 @@ public final class NodeConfig {
         return id;
     }
 
+    /** Transport security for this node's listener and peer dials (never logs passwords). */
+    public TransportSecurity transportSecurity() {
+        return transportSecurity;
+    }
+
     /**
      * Parses the D2 flag surface into an immutable {@link NodeConfig}.
      *
@@ -114,6 +137,10 @@ public final class NodeConfig {
         String addressRaw = null;
         String peersRaw = null;
         String idRaw = null;
+        String tlsRaw = null;
+        String passwordRaw = null;
+        String keystoreRaw = null;
+        String keystorePasswordRaw = null;
 
         final List<String> argv = List.copyOf(args);
         for (int i = 0; i < argv.size(); i++) {
@@ -144,6 +171,18 @@ public final class NodeConfig {
                     break;
                 case "--id":
                     idRaw = value;
+                    break;
+                case "--tls":
+                    tlsRaw = value;
+                    break;
+                case "--password":
+                    passwordRaw = value;
+                    break;
+                case "--keystore":
+                    keystoreRaw = value;
+                    break;
+                case "--keystore-password":
+                    keystorePasswordRaw = value;
                     break;
                 default:
                     throw new ConfigException(USAGE);
@@ -189,7 +228,23 @@ public final class NodeConfig {
             address = parseAddress(addressRaw, port);
         }
 
-        return new NodeConfig(host, port, address, peers, id);
+        final boolean tls;
+        if (tlsRaw == null) {
+            tls = false;
+        } else if (tlsRaw.equalsIgnoreCase("true")) {
+            tls = true;
+        } else if (tlsRaw.equalsIgnoreCase("false")) {
+            tls = false;
+        } else {
+            throw new ConfigException(USAGE);
+        }
+        if ((keystoreRaw != null || keystorePasswordRaw != null) && !tls) {
+            throw new ConfigException(USAGE); // keystore flags only make sense with TLS
+        }
+        final TransportSecurity transportSecurity = new TransportSecurity(
+                tls, passwordRaw, keystoreRaw, keystorePasswordRaw);
+
+        return new NodeConfig(host, port, address, peers, id, transportSecurity);
     }
 
     /**

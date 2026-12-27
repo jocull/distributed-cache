@@ -8,6 +8,7 @@ import com.github.jocull.raftcache.lib.communication.KeyDataOutput;
 import com.github.jocull.raftcache.lib.raft.NodeStates;
 import com.github.jocull.raftcache.lib.raft.middleware.ChannelMiddleware;
 import com.github.jocull.raftcache.lib.raft.middleware.SocketChannelMiddleware;
+import com.github.jocull.raftcache.lib.raft.middleware.TransportSecurity;
 import com.github.jocull.raftcache.lib.raft.messages.CacheDeleteRequest;
 import com.github.jocull.raftcache.lib.raft.messages.CacheExpireRequest;
 import com.github.jocull.raftcache.lib.raft.messages.CacheFlushRequest;
@@ -172,8 +173,19 @@ public final class RemoteCacheClient implements AutoCloseable {
      *                                  is null, zero or negative
      */
     public RemoteCacheClient(List<NodeAddress> bootstrap, Duration requestTimeout) {
+        this(bootstrap, requestTimeout, TransportSecurity.plaintext());
+    }
+
+    /**
+     * @param security TLS / static-password settings for every dial (self-signed
+     *                 certificates are accepted when TLS is on); null is a
+     *                 {@link NullPointerException}
+     */
+    public RemoteCacheClient(List<NodeAddress> bootstrap, Duration requestTimeout,
+                             TransportSecurity security) {
         Objects.requireNonNull(bootstrap, "bootstrap must not be null");
         Objects.requireNonNull(requestTimeout, "requestTimeout must not be null");
+        Objects.requireNonNull(security, "security must not be null");
         if (bootstrap.isEmpty()) {
             throw new IllegalArgumentException("bootstrap must not be empty");
         }
@@ -185,7 +197,7 @@ public final class RemoteCacheClient implements AutoCloseable {
         }
         this.bootstrap = List.copyOf(bootstrap);
         this.requestTimeout = requestTimeout;
-        this.channelFactory = new SocketChannelMiddleware();
+        this.channelFactory = new SocketChannelMiddleware(security);
         this.clientAddress = channelFactory.getAddress();
         this.knownNodes = ConcurrentHashMap.newKeySet();
         knownNodes.addAll(bootstrap);

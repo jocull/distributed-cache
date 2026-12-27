@@ -37,10 +37,19 @@ public final class DriverOptions {
     /** 0 disables; otherwise the last this many percent of the run runs at 2x the rate. */
     private final int burstPercent;
     private final Duration requestTimeout;
+    private final boolean tls;
+    private final String password;
 
     public DriverOptions(Duration duration, int rate, int mixPut, int mixGet, int mixDelete,
                           int mixExpire, long seed, int keySpace, int threads, int maxAttempts,
                           int burstPercent, Duration requestTimeout) {
+        this(duration, rate, mixPut, mixGet, mixDelete, mixExpire, seed, keySpace, threads,
+                maxAttempts, burstPercent, requestTimeout, false, null);
+    }
+
+    public DriverOptions(Duration duration, int rate, int mixPut, int mixGet, int mixDelete,
+                          int mixExpire, long seed, int keySpace, int threads, int maxAttempts,
+                          int burstPercent, Duration requestTimeout, boolean tls, String password) {
         if (duration == null || duration.isNegative() || duration.isZero()) {
             throw new IllegalArgumentException("duration must be positive");
         }
@@ -80,6 +89,8 @@ public final class DriverOptions {
         this.maxAttempts = maxAttempts;
         this.burstPercent = burstPercent;
         this.requestTimeout = requestTimeout;
+        this.tls = tls;
+        this.password = password == null || password.isEmpty() ? null : password;
     }
 
     /**
@@ -116,6 +127,8 @@ public final class DriverOptions {
         Long seed = null;
         int[] mix = null;
         Duration timeout = null;
+        Boolean tls = null;
+        String password = null;
 
         for (int i = 0; i < args.length; i++) {
             final String raw = args[i];
@@ -140,6 +153,16 @@ public final class DriverOptions {
                 case "--attempts" -> attempts = parseInt(value, flag);
                 case "--burst" -> burst = parseInt(value, flag);
                 case "--timeout" -> timeout = parseDuration(value, flag);
+                case "--tls" -> {
+                    if (value.equalsIgnoreCase("true")) {
+                        tls = true;
+                    } else if (value.equalsIgnoreCase("false")) {
+                        tls = false;
+                    } else {
+                        throw new IllegalArgumentException("--tls must be true or false: " + value);
+                    }
+                }
+                case "--password" -> password = value;
                 default -> throw new IllegalArgumentException("Unknown flag: " + flag);
             }
         }
@@ -159,7 +182,9 @@ public final class DriverOptions {
                 threads == null ? d.threads() : threads,
                 attempts == null ? d.maxAttempts() : attempts,
                 burst == null ? d.burstPercent() : burst,
-                timeout == null ? d.requestTimeout() : timeout);
+                timeout == null ? d.requestTimeout() : timeout,
+                tls != null && tls,
+                password);
     }
 
     private static int[] parseMix(String value) {
@@ -257,6 +282,15 @@ public final class DriverOptions {
 
     public Duration requestTimeout() {
         return requestTimeout;
+    }
+
+    public boolean tls() {
+        return tls;
+    }
+
+    /** The static password, or null. Never log this. */
+    public String password() {
+        return password;
     }
 
     /** The mix as its canonical tuple string, e.g. {@code 6:2:1:1}. */
