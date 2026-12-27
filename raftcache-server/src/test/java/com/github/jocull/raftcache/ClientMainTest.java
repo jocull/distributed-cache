@@ -51,6 +51,9 @@ import static org.junit.jupiter.api.Assertions.fail;
  *   <li>bench: {@code bench --duration 5 --rate 20 --mix 6:2:1:1 --seed 42} against three nodes —
  *       exit 0, a {@code BenchReport} printed, and the run's failure counters at zero
  *       ({@code abandoned=0} = no op errored through all its attempts, {@code rawViolations=0});</li>
+ *   <li>TLS + static password: a node started with {@code --tls true --password …} serves a
+ *       {@code put}/{@code get} carrying the same flags (self-signed cert accepted), and
+ *       rejects a wrong password and a plaintext client; a bad {@code --tls} value is exit 2.</li>
  *   <li>{@code delete} completes the D4 verb surface (exit 0, then the key is absent).</li>
  * </ul>
  */
@@ -58,6 +61,7 @@ import static org.junit.jupiter.api.Assertions.fail;
 class ClientMainTest {
     private static final int VERB_PORT = 42941;
     private static final int BENCH_BASE_PORT = 42951;
+    private static final int TLS_PORT = 42961;
 
     private static NodeMain verbNode;
 
@@ -253,6 +257,46 @@ class ClientMainTest {
                     nodes[i].shutdown();
                 }
             }
+        }
+    }
+
+    @Test
+    void tlsAndPasswordJourney() throws Exception {
+        final NodeMain tlsNode = new NodeMain(NodeConfig.parse(List.of(
+                "--port", String.valueOf(TLS_PORT),
+                "--id", "node-" + TLS_PORT,
+                "--tls", "true",
+                "--password", "s3cret")));
+        try {
+            tlsNode.start();
+            awaitLeader(new NodeMain[]{tlsNode}, Duration.ofSeconds(15));
+            final String servers = "127.0.0.1:" + TLS_PORT;
+
+            final Invocation put = client("--servers", servers, "--tls", "true",
+                    "--password", "s3cret", "put", "tls-key", "tls-value");
+            assertEquals(0, put.exit, () -> "tls put exit " + put.exit + "; stderr: " + put.stderr);
+
+            final Invocation get = client("--servers", servers, "--tls", "true",
+                    "--password", "s3cret", "get", "tls-key");
+            assertEquals(0, get.exit, () -> "tls get exit " + get.exit + "; stderr: " + get.stderr);
+            assertTrue(get.stdout.contains("tls-value"),
+                    "expected 'tls-value' on stdout; was: " + get.stdout);
+
+            final Invocation wrongPassword = client("--servers", servers, "--tls", "true",
+                    "--password", "wrong", "get", "tls-key");
+            assertEquals(1, wrongPassword.exit, () -> "wrong password must fail; stderr: "
+                    + wrongPassword.stderr);
+
+            final Invocation plaintext = client("--servers", servers, "get", "tls-key");
+            assertEquals(1, plaintext.exit, () -> "plaintext client must fail against a TLS "
+                    + "server; stderr: " + plaintext.stderr);
+
+            final Invocation badTls = client("--servers", servers, "--tls", "yes",
+                    "get", "tls-key");
+            assertEquals(2, badTls.exit, () -> "bad --tls value must be exit 2; stderr: "
+                    + badTls.stderr);
+        } finally {
+            tlsNode.shutdown();
         }
     }
 

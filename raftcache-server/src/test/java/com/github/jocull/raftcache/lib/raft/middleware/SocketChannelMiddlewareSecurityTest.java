@@ -6,6 +6,9 @@ import com.github.jocull.raftcache.lib.raft.messages.VoteResponse;
 import com.github.jocull.raftcache.lib.topology.NodeAddress;
 import org.junit.jupiter.api.Test;
 
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.security.KeyStore;
 import java.util.List;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
@@ -111,6 +114,24 @@ class SocketChannelMiddlewareSecurityTest {
             wire(good, new FakeRaftNode("nodeB", good.getAddress()));
             assertThrows(IllegalStateException.class,
                     () -> bad.openChannel(bad.getAddress(), good.getAddress()));
+        }
+    }
+
+    @Test
+    void keystoreBackedServerAcceptsTlsDialer() throws Exception {
+        final KeyStore store = SelfSignedCertificate.generate();
+        final Path keystore = Files.createTempFile("raftcache-keystore", ".jks");
+        try (final var out = Files.newOutputStream(keystore)) {
+            store.store(out, new char[0]);
+        }
+        try (final SocketChannelMiddleware mwA = new SocketChannelMiddleware(TransportSecurity.tls());
+             final SocketChannelMiddleware mwB = new SocketChannelMiddleware(
+                     new TransportSecurity(true, null, keystore.toString(), null))) {
+            wire(mwA, new FakeRaftNode("nodeA", mwA.getAddress()));
+            final FakeRaftNode nodeB = new FakeRaftNode("nodeB", mwB.getAddress());
+            wire(mwB, nodeB);
+            mwA.openChannel(mwA.getAddress(), mwB.getAddress()).send(frame(9));
+            awaitFrame(nodeB, 9);
         }
     }
 

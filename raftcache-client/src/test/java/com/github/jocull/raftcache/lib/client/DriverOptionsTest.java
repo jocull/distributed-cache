@@ -3,7 +3,10 @@ package com.github.jocull.raftcache.lib.client;
 import org.junit.jupiter.api.Test;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
+import static org.junit.jupiter.api.Assertions.assertTrue;
 
 /**
  * The flag grammar of {@link DriverOptions#fromFlags(String...)} ({@code STRESS-CHAOS.md} §4,
@@ -51,6 +54,27 @@ class DriverOptionsTest {
         assertEquals(2, options.threads());
         assertEquals(7, options.maxAttempts());
         assertEquals(42L, options.seed());
+    }
+
+    @Test
+    void it5TlsAndPasswordParseWithPlaintextDefaults() {
+        final DriverOptions defaults = DriverOptions.fromFlags("--duration=30s");
+        assertFalse(defaults.tls(), "TLS must default to off");
+        assertNull(defaults.password(), "password must default to none");
+
+        final DriverOptions secure = DriverOptions.fromFlags(
+                "--duration=30s", "--tls", "true", "--password", "s3cret");
+        assertTrue(secure.tls(), "--tls true must be honored");
+        assertEquals("s3cret", secure.password(), "--password must be honored");
+
+        final DriverOptions passwordOnly = DriverOptions.fromFlags(
+                "--duration=30s", "--password", "pw");
+        assertFalse(passwordOnly.tls(), "password without --tls stays plaintext");
+        assertEquals("pw", passwordOnly.password());
+
+        assertThrows(IllegalArgumentException.class,
+                () -> DriverOptions.fromFlags("--duration=30s", "--tls", "yes"),
+                "--tls must be true or false");
     }
 
     @Test
