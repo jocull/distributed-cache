@@ -13,6 +13,10 @@ import com.github.jocull.raftcache.lib.raft.middleware.TransportSecurity;
 import com.github.jocull.raftcache.lib.raft.messages.CacheDeleteRequest;
 import com.github.jocull.raftcache.lib.raft.messages.CacheExpireRequest;
 import com.github.jocull.raftcache.lib.raft.messages.CacheFlushRequest;
+import com.github.jocull.raftcache.lib.raft.messages.CacheKeysRequest;
+import com.github.jocull.raftcache.lib.raft.messages.CacheKeysResponse;
+import com.github.jocull.raftcache.lib.raft.messages.CacheScanRequest;
+import com.github.jocull.raftcache.lib.raft.messages.CacheScanResponse;
 import com.github.jocull.raftcache.lib.raft.messages.CachePersistRequest;
 import com.github.jocull.raftcache.lib.raft.messages.CachePutRequest;
 import com.github.jocull.raftcache.lib.raft.messages.CacheReadRequest;
@@ -546,6 +550,139 @@ public final class RemoteCacheClient implements AutoCloseable {
                 dropSide(target);
             }
             return attemptTtl(key, candidates, tried, unwrap(failure));
+        }).thenCompose(stage -> stage);
+    }
+
+    /**
+     * Every live key matching {@code pattern} (Redis glob: {@code *}, {@code ?},
+     * {@code [...]}, backslash escapes), sorted ascending. Served by the leader
+     * after the read-index confirmation round, like {@link #get(String)} — the
+     * same rotation and failure semantics.
+     */
+    public CompletableFuture<List<String>> keys(String pattern) {
+        if (pattern == null) {
+            throw new IllegalArgumentException("pattern must not be null");
+        }
+        checkOpen();
+        final List<NodeAddress> candidates = new ArrayList<>(bootstrap.size());
+        final NodeAddress leader = currentLeader.get();
+        if (leader != null) {
+            candidates.add(leader);
+        }
+        for (final NodeAddress candidate : bootstrap) {
+            if (!candidates.contains(candidate)) {
+                candidates.add(candidate);
+            }
+        }
+        return attemptKeys(pattern, candidates, new HashSet<>(), null);
+    }
+
+    /**
+     * One SCAN page over the sorted {@link #keys(String)} match set: {@code cursor}
+     * is opaque ({@code "0"} starts; {@code "0"} returned = complete) and
+     * {@code count} is a page-size hint. Pages are over a point-in-time match set;
+     * keys written between pages may appear or shift.
+     */
+    public CompletableFuture<KeyScanResult> scan(String cursor, String pattern, int count) {
+        if (cursor == null) {
+            throw new IllegalArgumentException("cursor must not be null");
+        }
+        if (pattern == null) {
+            throw new IllegalArgumentException("pattern must not be null");
+        }
+        if (count <= 0) {
+            throw new IllegalArgumentException("count must be positive. Provided: " + count);
+        }
+        checkOpen();
+        final List<NodeAddress> candidates = new ArrayList<>(bootstrap.size());
+        final NodeAddress leader = currentLeader.get();
+        if (leader != null) {
+            candidates.add(leader);
+        }
+        for (final NodeAddress candidate : bootstrap) {
+            if (!candidates.contains(candidate)) {
+                candidates.add(candidate);
+            }
+        }
+        return attemptScan(cursor, pattern, count, candidates, new HashSet<>(), null);
+    }
+
+    private CompletableFuture<List<String>> attemptKeys(String pattern, List<NodeAddress> candidates,
+                                                        Set<NodeAddress> tried, RuntimeException lastFailure) {
+        final NodeAddress target = nextUntried(candidates, tried);
+        if (target == null) {
+            return CompletableFuture.failedFuture(lastFailure != null
+                    ? lastFailure
+                    : new NoLeaderException("No candidate node to serve KEYS " + pattern + " — retry"));
+        }
+        tried.add(target);
+        final CompletableFuture<Response> sent;
+        try {
+            sent = sendTo(target, new CacheKeysRequest(pattern));
+        } catch (RuntimeException dialFailure) {
+            return attemptKeys(pattern, candidates, tried, dialFailure);
+        }
+        return sent.handle((response, failure) -> {
+            if (failure == null) {
+                final CacheKeysResponse reply = (CacheKeysResponse) response;
+                if (reply.isNotLeader()) {
+                    abandonLeaderIf(target);
+                    final NodeAddress hint = reply.getLeaderHint();
+                    if (hint != null && !tried.contains(hint)) {
+                        currentLeader.set(hint);
+                        return attemptKeys(pattern, candidates, tried, lastFailure);
+                    }
+                    return attemptKeys(pattern, candidates, tried, new NoLeaderException(
+                            "Node " + target + " refused KEYS " + pattern
+                                    + " (not the leader) — a leader may be electing; retry"));
+                }
+                return CompletableFuture.completedFuture(reply.getKeys());
+            }
+            abandonLeaderIf(target);
+            if (terminalCause(failure) instanceof TimeoutException) {
+                dropSide(target);
+            }
+            return attemptKeys(pattern, candidates, tried, unwrap(failure));
+        }).thenCompose(stage -> stage);
+    }
+
+    private CompletableFuture<KeyScanResult> attemptScan(String cursor, String pattern, int count,
+                                                         List<NodeAddress> candidates,
+                                                         Set<NodeAddress> tried, RuntimeException lastFailure) {
+        final NodeAddress target = nextUntried(candidates, tried);
+        if (target == null) {
+            return CompletableFuture.failedFuture(lastFailure != null
+                    ? lastFailure
+                    : new NoLeaderException("No candidate node to serve SCAN — retry"));
+        }
+        tried.add(target);
+        final CompletableFuture<Response> sent;
+        try {
+            sent = sendTo(target, new CacheScanRequest(cursor, pattern, count));
+        } catch (RuntimeException dialFailure) {
+            return attemptScan(cursor, pattern, count, candidates, tried, dialFailure);
+        }
+        return sent.handle((response, failure) -> {
+            if (failure == null) {
+                final CacheScanResponse reply = (CacheScanResponse) response;
+                if (reply.isNotLeader()) {
+                    abandonLeaderIf(target);
+                    final NodeAddress hint = reply.getLeaderHint();
+                    if (hint != null && !tried.contains(hint)) {
+                        currentLeader.set(hint);
+                        return attemptScan(cursor, pattern, count, candidates, tried, lastFailure);
+                    }
+                    return attemptScan(cursor, pattern, count, candidates, tried, new NoLeaderException(
+                            "Node " + target + " refused SCAN (not the leader) — a leader may be electing; retry"));
+                }
+                return CompletableFuture.completedFuture(
+                        new KeyScanResult(reply.getNextCursor(), reply.getKeys()));
+            }
+            abandonLeaderIf(target);
+            if (terminalCause(failure) instanceof TimeoutException) {
+                dropSide(target);
+            }
+            return attemptScan(cursor, pattern, count, candidates, tried, unwrap(failure));
         }).thenCompose(stage -> stage);
     }
 

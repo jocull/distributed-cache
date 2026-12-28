@@ -111,6 +111,55 @@ public class PartitionMap {
         return new Partition(Math.abs(key.hashCode() % partitionMap.size()));
     }
 
+    /**
+     * Every live key matching {@code pattern} (Redis glob: {@code *}, {@code ?},
+     * {@code [...]}, backslash escapes), sorted ascending. Expired entries are
+     * excluded by the checked-read rule, like {@link #getData}.
+     */
+    public List<String> keys(String pattern) {
+        if (pattern == null) {
+            throw new IllegalArgumentException("pattern must not be null");
+        }
+        final List<String> matches = new ArrayList<>();
+        for (final KeyMap keyMap : partitionMap.values()) {
+            for (final String key : keyMap.liveKeys()) {
+                if (GlobMatcher.matches(pattern, key)) {
+                    matches.add(key);
+                }
+            }
+        }
+        matches.sort(String::compareTo);
+        return matches;
+    }
+
+    /**
+     * One SCAN page over the sorted {@link #keys(String)} match set: the cursor
+     * is the offset into that set, and {@code nextCursor} is {@code "0"} once the
+     * page reaches the end. A cursor past the end yields an empty page and
+     * {@code "0"}. Pages are over a point-in-time match set; keys written
+     * between pages may appear or shift.
+     */
+    public KeyScanPage scan(KeyScanQuery query) {
+        Objects.requireNonNull(query, "query must not be null");
+        final long offset;
+        try {
+            offset = Long.parseLong(query.cursor());
+        } catch (NumberFormatException e) {
+            throw new IllegalArgumentException("cursor must be a non-negative integer. Provided: " + query.cursor());
+        }
+        if (offset < 0) {
+            throw new IllegalArgumentException("cursor must be a non-negative integer. Provided: " + query.cursor());
+        }
+        final List<String> matches = keys(query.pattern());
+        if (offset >= matches.size()) {
+            return new KeyScanPage(List.of(), "0");
+        }
+        final int from = (int) offset;
+        final int to = Math.min(matches.size(), from + query.count());
+        final String nextCursor = to >= matches.size() ? "0" : String.valueOf(to);
+        return new KeyScanPage(matches.subList(from, to), nextCursor);
+    }
+
     public Optional<KeyDataOutput> getData(String key) {
         if (key == null) {
             throw new IllegalArgumentException("key must not be null");

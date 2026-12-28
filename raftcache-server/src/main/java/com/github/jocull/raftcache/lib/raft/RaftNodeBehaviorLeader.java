@@ -19,6 +19,10 @@ import com.github.jocull.raftcache.lib.raft.messages.CacheFlushRequest;
 import com.github.jocull.raftcache.lib.raft.messages.CachePutRequest;
 import com.github.jocull.raftcache.lib.raft.messages.CacheReadRequest;
 import com.github.jocull.raftcache.lib.raft.messages.CacheReadResponse;
+import com.github.jocull.raftcache.lib.raft.messages.CacheKeysRequest;
+import com.github.jocull.raftcache.lib.raft.messages.CacheKeysResponse;
+import com.github.jocull.raftcache.lib.raft.messages.CacheScanRequest;
+import com.github.jocull.raftcache.lib.raft.messages.CacheScanResponse;
 import com.github.jocull.raftcache.lib.raft.messages.CacheTtlRequest;
 import com.github.jocull.raftcache.lib.raft.messages.CacheTtlResponse;
 import com.github.jocull.raftcache.lib.raft.messages.CacheStatus;
@@ -1702,6 +1706,72 @@ class RaftNodeBehaviorLeader extends RaftNodeBehavior {
                 return;
             }
             sender.sendCacheTtlResponse(new CacheTtlResponse(request, CacheStatus.OK, remaining, null));
+        });
+    }
+
+    /**
+     * KEYS/SCAN: glob-filtered enumeration of the leader's live keys, after the
+     * same read-index quorum confirmation a read gets ({@link #cacheKeyScanner()}),
+     * no log entry. The reads-via-Raft opt-out has no pinned enumeration view, so
+     * these fail closed with the retryable NOT_LEADER shape there, like TTL.
+     */
+    @Override
+    public void onCacheKeys(NodeConnectionOutbound sender, CacheKeysRequest request) {
+        serveScan(sender, new com.github.jocull.raftcache.lib.data.KeyScanQuery("0", request.getPattern(),
+                Integer.MAX_VALUE), page -> new CacheKeysResponse(request, CacheStatus.OK, page.keys(), null),
+                () -> sender.sendCacheKeysResponse(new CacheKeysResponse(request, CacheStatus.NOT_LEADER,
+                        List.of(), null)), "CacheKeys (pattern=" + request.getPattern() + ")",
+                request.getPattern(), () -> onCacheKeys(sender, request));
+    }
+
+    @Override
+    public void onCacheScan(NodeConnectionOutbound sender, CacheScanRequest request) {
+        serveScan(sender, new com.github.jocull.raftcache.lib.data.KeyScanQuery(request.getCursor(),
+                request.getPattern(), request.getCount()),
+                page -> new CacheScanResponse(request, CacheStatus.OK, page.nextCursor(), page.keys(), null),
+                () -> sender.sendCacheScanResponse(new CacheScanResponse(request, CacheStatus.NOT_LEADER,
+                        "0", List.of(), null)), "CacheScan (cursor=" + request.getCursor() + ")",
+                request.getPattern(), () -> onCacheScan(sender, request));
+    }
+
+    private void serveScan(NodeConnectionOutbound sender,
+                           com.github.jocull.raftcache.lib.data.KeyScanQuery query,
+                           java.util.function.Function<com.github.jocull.raftcache.lib.data.KeyScanPage, Object> buildOk,
+                           Runnable notLeader,
+                           String label, String pattern, Runnable redispatch) {
+        if (catchUpPending()) {
+            LOGGER.debug("{} {} arrived before the takeover catch-up settled — chaining behind it", self.getId(), label);
+            catchUp.whenComplete((ignored, error) -> redispatch.run());
+            return;
+        }
+        final Function<com.github.jocull.raftcache.lib.data.KeyScanQuery,
+                com.github.jocull.raftcache.lib.data.KeyScanPage> scanner = self.cacheKeyScanner();
+        if (!self.readIndex() || scanner == null) {
+            LOGGER.warn("{} {} — no read-index scan view installed — replying NOT_LEADER (retryable)", self.getId(), label);
+            notLeader.run();
+            return;
+        }
+        confirmReadQuorum(Instant.now()).whenComplete((confirmed, error) -> {
+            if (!Boolean.TRUE.equals(confirmed)) {
+                LOGGER.warn("{} {} — confirmation round failed — replying NOT_LEADER (retryable)", self.getId(), label);
+                notLeader.run();
+                return;
+            }
+            final com.github.jocull.raftcache.lib.data.KeyScanPage page;
+            try {
+                page = scanner.apply(query);
+            } catch (IllegalArgumentException badQuery) {
+                LOGGER.warn("{} {} — bad query (pattern={}): {} — replying NOT_LEADER (retryable)",
+                        self.getId(), label, pattern, badQuery.getMessage());
+                notLeader.run();
+                return;
+            }
+            final Object response = buildOk.apply(page);
+            if (response instanceof CacheKeysResponse keysResponse) {
+                sender.sendCacheKeysResponse(keysResponse);
+            } else if (response instanceof CacheScanResponse scanResponse) {
+                sender.sendCacheScanResponse(scanResponse);
+            }
         });
     }
 

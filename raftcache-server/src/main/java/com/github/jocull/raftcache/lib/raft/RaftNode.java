@@ -245,6 +245,24 @@ public interface RaftNode {
     }
 
     /**
+     * Supplies this node's key-enumeration view for remote KEYS/SCAN: a function
+     * of {@link com.github.jocull.raftcache.lib.data.KeyScanQuery} to the
+     * matching page. Only the leader's KEYS/SCAN handlers consult it, after the
+     * read-index confirmation round. A leader whose scanner is {@code null}
+     * replies NOT_LEADER (retryable), never a fabricated key list.
+     */
+    default void setCacheKeyScanner(Function<com.github.jocull.raftcache.lib.data.KeyScanQuery,
+            com.github.jocull.raftcache.lib.data.KeyScanPage> cacheKeyScanner) {
+        // Intentionally empty: see above.
+    }
+
+    /** The key scanner installed via {@link #setCacheKeyScanner(Function)}, or {@code null}. */
+    default Function<com.github.jocull.raftcache.lib.data.KeyScanQuery,
+            com.github.jocull.raftcache.lib.data.KeyScanPage> cacheKeyScanner() {
+        return null;
+    }
+
+    /**
      * READ-INDEX (design/READ-INDEX-SPEC.md §5.5): whether the leader serves remote reads by a
      * fresh quorum-confirmation round + a local-state serve ({@link #cacheReader()}) instead of
      * the reads-via-Raft log-entry path (JEPSEN.md §6). The round proves, after the read

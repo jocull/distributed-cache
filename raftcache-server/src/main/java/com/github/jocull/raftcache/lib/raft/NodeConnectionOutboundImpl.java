@@ -236,6 +236,14 @@ class NodeConnectionOutboundImpl implements NodeConnectionOutbound {
             receiverProvider.run(receiver -> receiver.onCacheTtl(this, (CacheTtlRequest) message));
             return;
         }
+        if (message instanceof CacheKeysRequest) {
+            receiverProvider.run(receiver -> receiver.onCacheKeys(this, (CacheKeysRequest) message));
+            return;
+        }
+        if (message instanceof CacheScanRequest) {
+            receiverProvider.run(receiver -> receiver.onCacheScan(this, (CacheScanRequest) message));
+            return;
+        }
         // FAILOVER (2026-12-08): the operator-initiated handover verb — same pre-introduction
         // lane as the other client verbs.
         if (message instanceof FailoverRequest) {
@@ -252,6 +260,14 @@ class NodeConnectionOutboundImpl implements NodeConnectionOutbound {
         }
         if (message instanceof CacheTtlResponse) {
             receiverProvider.run(receiver -> requests.completeRequest((CacheTtlResponse) message));
+            return;
+        }
+        if (message instanceof CacheKeysResponse) {
+            receiverProvider.run(receiver -> requests.completeRequest((CacheKeysResponse) message));
+            return;
+        }
+        if (message instanceof CacheScanResponse) {
+            receiverProvider.run(receiver -> requests.completeRequest((CacheScanResponse) message));
             return;
         }
         if (message instanceof FailoverResponse) {
@@ -472,6 +488,30 @@ class NodeConnectionOutboundImpl implements NodeConnectionOutbound {
 
     @Override
     public void sendCacheTtlResponse(CacheTtlResponse response) {
+        send(response);
+    }
+
+    @Override
+    public CompletableFuture<CacheKeysResponse> sendCacheKeys(CacheKeysRequest request) {
+        final CompletableFuture<CacheKeysResponse> response = requests.getRequestFuture(request, CacheKeysResponse.class);
+        send(request);
+        return response;
+    }
+
+    @Override
+    public void sendCacheKeysResponse(CacheKeysResponse response) {
+        send(response);
+    }
+
+    @Override
+    public CompletableFuture<CacheScanResponse> sendCacheScan(CacheScanRequest request) {
+        final CompletableFuture<CacheScanResponse> response = requests.getRequestFuture(request, CacheScanResponse.class);
+        send(request);
+        return response;
+    }
+
+    @Override
+    public void sendCacheScanResponse(CacheScanResponse response) {
         send(response);
     }
 

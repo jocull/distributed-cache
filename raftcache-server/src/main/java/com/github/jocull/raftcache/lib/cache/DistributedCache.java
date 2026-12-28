@@ -6,6 +6,8 @@ import com.github.jocull.raftcache.lib.communication.KeyDataExpireInput;
 import com.github.jocull.raftcache.lib.communication.KeyDataPersistInput;
 import com.github.jocull.raftcache.lib.communication.KeyDataInput;
 import com.github.jocull.raftcache.lib.communication.KeyDataOutput;
+import com.github.jocull.raftcache.lib.data.KeyScanPage;
+import com.github.jocull.raftcache.lib.data.KeyScanQuery;
 import com.github.jocull.raftcache.lib.data.PartitionMap;
 import com.github.jocull.raftcache.lib.data.StateMachineBridge;
 import com.github.jocull.raftcache.lib.event.EventBus;
@@ -88,6 +90,7 @@ public class DistributedCache implements AutoCloseable {
                     // {@link #get(String)} does in-process.
                     node.setCacheReader(key -> partitionMap.getData(key).orElse(null));
                     node.setCacheTtlReader(partitionMap::ttlMillis);
+                    node.setCacheKeyScanner(partitionMap::scan);
                 });
     }
 
@@ -188,6 +191,22 @@ public class DistributedCache implements AutoCloseable {
             throw new IllegalArgumentException("key must not be null");
         }
         return partitionMap.ttlMillis(key);
+    }
+
+    /** Every live key in this cache's local view matching {@code pattern} (glob), sorted. */
+    public List<String> keys(String pattern) {
+        if (pattern == null) {
+            throw new IllegalArgumentException("pattern must not be null");
+        }
+        return partitionMap.keys(pattern);
+    }
+
+    /**
+     * One SCAN page over the local view's sorted {@link #keys(String)} match set.
+     * The cursor is opaque ({@code "0"} starts; {@code "0"} returned = complete).
+     */
+    public KeyScanPage scan(String cursor, String pattern, int count) {
+        return partitionMap.scan(new KeyScanQuery(cursor, pattern, count));
     }
 
     /**

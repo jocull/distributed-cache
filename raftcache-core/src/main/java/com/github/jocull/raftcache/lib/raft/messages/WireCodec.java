@@ -83,7 +83,7 @@ import java.util.UUID;
  * package-private wire-reconstruction factories on {@code Request}/{@code StateRequest}.
  */
 public final class WireCodec {
-    private static final int FRAME_VARIANTS = 29;
+    private static final int FRAME_VARIANTS = 33;
 
     private WireCodec() {
     }
@@ -160,6 +160,11 @@ public final class WireCodec {
         roundTrip(new CacheTtlResponse(new Request(), CacheStatus.OK, 1234L, new NodeAddress("loopback:1")));
         roundTrip(new CacheTtlResponse(new Request(), CacheStatus.NOT_LEADER, CacheTtlResponse.NO_KEY,
                 new NodeAddress("loopback:3")));
+        roundTrip(new CacheKeysRequest("warm:*"));
+        roundTrip(new CacheKeysResponse(new Request(), CacheStatus.OK, List.of("warm:1", "warm:2"),
+                new NodeAddress("loopback:1")));
+        roundTrip(new CacheScanRequest("0", "warm:*", 10));
+        roundTrip(new CacheScanResponse(new Request(), CacheStatus.OK, "2", List.of("warm:1", "warm:2"), null));
         roundTrip(new CacheReadRequest("warm"));
         roundTrip(new CacheWriteResponse(new Request(), CacheStatus.OK, new NodeAddress("loopback:1")));
         roundTrip(new CacheReadResponse(new Request(), true,
@@ -275,6 +280,18 @@ public final class WireCodec {
         if (message instanceof CacheTtlResponse) {
             return WireMessage.newBuilder().setCacheTtlResponse(toProto((CacheTtlResponse) message)).build().toByteArray();
         }
+        if (message instanceof CacheKeysRequest) {
+            return WireMessage.newBuilder().setCacheKeysRequest(toProto((CacheKeysRequest) message)).build().toByteArray();
+        }
+        if (message instanceof CacheKeysResponse) {
+            return WireMessage.newBuilder().setCacheKeysResponse(toProto((CacheKeysResponse) message)).build().toByteArray();
+        }
+        if (message instanceof CacheScanRequest) {
+            return WireMessage.newBuilder().setCacheScanRequest(toProto((CacheScanRequest) message)).build().toByteArray();
+        }
+        if (message instanceof CacheScanResponse) {
+            return WireMessage.newBuilder().setCacheScanResponse(toProto((CacheScanResponse) message)).build().toByteArray();
+        }
         if (message instanceof CacheReadRequest) {
             return WireMessage.newBuilder().setCacheReadRequest(toProto((CacheReadRequest) message)).build().toByteArray();
         }
@@ -366,6 +383,14 @@ public final class WireCodec {
                 return fromProto(message.getCacheTtlRequest());
             case CACHE_TTL_RESPONSE:
                 return fromProto(message.getCacheTtlResponse());
+            case CACHE_KEYS_REQUEST:
+                return fromProto(message.getCacheKeysRequest());
+            case CACHE_KEYS_RESPONSE:
+                return fromProto(message.getCacheKeysResponse());
+            case CACHE_SCAN_REQUEST:
+                return fromProto(message.getCacheScanRequest());
+            case CACHE_SCAN_RESPONSE:
+                return fromProto(message.getCacheScanResponse());
             case CACHE_READ_REQUEST:
                 return fromProto(message.getCacheReadRequest());
             case CACHE_WRITE_RESPONSE:
@@ -842,6 +867,71 @@ public final class WireCodec {
         return new CacheTtlResponse(new Request(UUID.fromString(response.getRequestId())),
                 fromProto(response.getStatus()),
                 response.getRemainingMillis(),
+                response.hasLeaderHint() ? fromProto(response.getLeaderHint()) : null);
+    }
+
+    private static com.github.jocull.raftcache.lib.raft.messages.proto.CacheKeysRequest toProto(CacheKeysRequest request) {
+        return com.github.jocull.raftcache.lib.raft.messages.proto.CacheKeysRequest.newBuilder()
+                .setRequestId(request.getRequestId().toString())
+                .setPattern(request.getPattern())
+                .build();
+    }
+
+    private static com.github.jocull.raftcache.lib.raft.messages.proto.CacheKeysResponse toProto(CacheKeysResponse response) {
+        com.github.jocull.raftcache.lib.raft.messages.proto.CacheKeysResponse.Builder builder =
+                com.github.jocull.raftcache.lib.raft.messages.proto.CacheKeysResponse.newBuilder()
+                        .setRequestId(response.getRequestId().toString())
+                        .setStatus(toProto(response.getStatus()))
+                        .addAllKeys(response.getKeys());
+        if (response.getLeaderHint() != null) {
+            builder.setLeaderHint(toProto(response.getLeaderHint()));
+        }
+        return builder.build();
+    }
+
+    private static com.github.jocull.raftcache.lib.raft.messages.proto.CacheScanRequest toProto(CacheScanRequest request) {
+        return com.github.jocull.raftcache.lib.raft.messages.proto.CacheScanRequest.newBuilder()
+                .setRequestId(request.getRequestId().toString())
+                .setCursor(request.getCursor())
+                .setPattern(request.getPattern())
+                .setCount(request.getCount())
+                .build();
+    }
+
+    private static com.github.jocull.raftcache.lib.raft.messages.proto.CacheScanResponse toProto(CacheScanResponse response) {
+        com.github.jocull.raftcache.lib.raft.messages.proto.CacheScanResponse.Builder builder =
+                com.github.jocull.raftcache.lib.raft.messages.proto.CacheScanResponse.newBuilder()
+                        .setRequestId(response.getRequestId().toString())
+                        .setNextCursor(response.getNextCursor())
+                        .setStatus(toProto(response.getStatus()))
+                        .addAllKeys(response.getKeys());
+        if (response.getLeaderHint() != null) {
+            builder.setLeaderHint(toProto(response.getLeaderHint()));
+        }
+        return builder.build();
+    }
+
+    private static CacheKeysRequest fromProto(com.github.jocull.raftcache.lib.raft.messages.proto.CacheKeysRequest request) {
+        return new CacheKeysRequest(UUID.fromString(request.getRequestId()), request.getPattern());
+    }
+
+    private static CacheKeysResponse fromProto(com.github.jocull.raftcache.lib.raft.messages.proto.CacheKeysResponse response) {
+        return new CacheKeysResponse(new Request(UUID.fromString(response.getRequestId())),
+                fromProto(response.getStatus()),
+                response.getKeysList(),
+                response.hasLeaderHint() ? fromProto(response.getLeaderHint()) : null);
+    }
+
+    private static CacheScanRequest fromProto(com.github.jocull.raftcache.lib.raft.messages.proto.CacheScanRequest request) {
+        return new CacheScanRequest(UUID.fromString(request.getRequestId()), request.getCursor(),
+                request.getPattern(), request.getCount());
+    }
+
+    private static CacheScanResponse fromProto(com.github.jocull.raftcache.lib.raft.messages.proto.CacheScanResponse response) {
+        return new CacheScanResponse(new Request(UUID.fromString(response.getRequestId())),
+                fromProto(response.getStatus()),
+                response.getNextCursor(),
+                response.getKeysList(),
                 response.hasLeaderHint() ? fromProto(response.getLeaderHint()) : null);
     }
 

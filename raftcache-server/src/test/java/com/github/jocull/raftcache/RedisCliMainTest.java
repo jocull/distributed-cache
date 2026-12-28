@@ -236,11 +236,25 @@ class RedisCliMainTest {
         assertEquals("(integer) 0\n", run("--servers", servers, "EXISTS", "cli-absent-ttl").stdout);
         assertEquals("(integer) -2\n", run("--servers", servers, "TTL", "cli-absent-ttl").stdout);
 
+        // KEYS/SCAN: sorted glob enumeration, paged by opaque cursor
+        for (final String key : List.of("cli-scan-a", "cli-scan-b", "cli-scan-c")) {
+            assertEquals(0, run("--servers", servers, "SET", key, "v").exit, "SET " + key);
+        }
+        Result keys = run("--servers", servers, "KEYS", "cli-scan-*");
+        assertEquals(0, keys.exit, () -> "KEYS exit " + keys.exit + "; stderr: " + keys.stderr);
+        assertEquals("cli-scan-a\ncli-scan-b\ncli-scan-c\n", keys.stdout);
+        Result scanFirst = run("--servers", servers, "SCAN", "0", "MATCH", "cli-scan-*", "COUNT", "2");
+        assertEquals(0, scanFirst.exit, () -> "SCAN exit " + scanFirst.exit + "; stderr: " + scanFirst.stderr);
+        assertEquals("cursor: 2\ncli-scan-a\ncli-scan-b\n", scanFirst.stdout);
+        Result scanLast = run("--servers", servers, "SCAN", "2", "MATCH", "cli-scan-*", "COUNT", "2");
+        assertEquals("cursor: 0\ncli-scan-c\n", scanLast.stdout);
+        assertEquals("(empty array)\n", run("--servers", servers, "KEYS", "cli-nothing-*").stdout);
+
         // HELP lists the surface
         Result help = run("--servers", servers, "HELP");
         assertEquals(0, help.exit, () -> "HELP exit " + help.exit + "; stderr: " + help.stderr);
         for (final String expected : List.of("PING", "ECHO", "SET", "GET", "DEL", "EXPIRE", "PERSIST",
-                "TTL", "PTTL", "EXISTS", "FLUSHALL",
+                "TTL", "PTTL", "EXISTS", "KEYS", "SCAN", "FLUSHALL",
                 "INFO", "CLUSTER INFO", "CLUSTER NODES", "BENCH", "HELP", "QUIT / EXIT")) {
             assertTrue(help.stdout.contains(expected), "HELP must name '" + expected + "'; was: " + help.stdout);
         }

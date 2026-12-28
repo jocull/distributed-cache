@@ -58,6 +58,23 @@ public interface NodeCommunicationSender {
         throw new UnsupportedOperationException("sendCacheTtlResponse is not implemented by this sender");
     }
 
+    // KEYS/SCAN defaults, like the TTL pair: test doubles compile, production overrides.
+    default CompletableFuture<CacheKeysResponse> sendCacheKeys(CacheKeysRequest request) {
+        throw new UnsupportedOperationException("sendCacheKeys is not implemented by this sender");
+    }
+
+    default void sendCacheKeysResponse(CacheKeysResponse response) {
+        throw new UnsupportedOperationException("sendCacheKeysResponse is not implemented by this sender");
+    }
+
+    default CompletableFuture<CacheScanResponse> sendCacheScan(CacheScanRequest request) {
+        throw new UnsupportedOperationException("sendCacheScan is not implemented by this sender");
+    }
+
+    default void sendCacheScanResponse(CacheScanResponse response) {
+        throw new UnsupportedOperationException("sendCacheScanResponse is not implemented by this sender");
+    }
+
     void sendCacheWriteResponse(CacheWriteResponse response);
 
     void sendCacheReadResponse(CacheReadResponse response);

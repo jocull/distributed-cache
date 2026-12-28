@@ -1,5 +1,6 @@
 package com.github.jocull.raftcache;
 
+import com.github.jocull.raftcache.lib.cache.KeyScanResult;
 import com.github.jocull.raftcache.lib.cache.RemoteCacheClient;
 import com.github.jocull.raftcache.lib.client.DriverOptions;
 import com.github.jocull.raftcache.lib.client.WorkloadDriver;
@@ -102,7 +103,7 @@ public final class RedisCliMain {
             "usage: RedisCliMain --servers <host:port[,host:port...]> [--timeout <iso8601>] "
                     + "[--tls <true|false>] [--password <password>] [COMMAND [args]]\n"
                     + "  one-shot commands: PING | ECHO <text> | SET <key> <value> | GET <key> | DEL <key> | "
-                    + "EXPIRE <key> <seconds> | PERSIST <key> | TTL <key> | PTTL <key> | EXISTS <key> | FLUSHALL | FAILOVER [--node <host:port>] | INFO | CLUSTER <info|nodes> | BENCH --duration <n> [bench flags] | HELP\n"
+                    + "EXPIRE <key> <seconds> | PERSIST <key> | TTL <key> | PTTL <key> | EXISTS <key> | KEYS <pattern> | SCAN <cursor> [MATCH <pattern>] [COUNT <n>] | FLUSHALL | FAILOVER [--node <host:port>] | INFO | CLUSTER <info|nodes> | BENCH --duration <n> [bench flags] | HELP\n"
                     + "  interactive: omit COMMAND — reads lines until QUIT/EXIT or EOF";
 
     private static final List<String> HELP_LINES = List.of(
@@ -117,6 +118,9 @@ public final class RedisCliMain {
             "  TTL <key>               remaining TTL in seconds (-2 no key, -1 no expiry)     (integer)",
             "  PTTL <key>              remaining TTL in milliseconds (-2 no key, -1 no expiry) (integer)",
             "  EXISTS <key>            1 if the key exists (present and not expired)          (integer)",
+            "  KEYS <pattern>          every live key matching the glob, sorted, one per line  (empty array if none)",
+            "  SCAN <cursor>           one page of the sorted match set: first line is",
+            "                          'cursor: <next>' ('0' = complete), then the keys; MATCH/COUNT optional",
             "  FLUSHALL                clear every key of the cache (Raft-committed)          (status) OK",
             "  FAILOVER                hand leadership to the most up-to-date follower       (status) OK",
             "                          FAILOVER --node <host:port>  name the target explicitly (a behind",
@@ -687,6 +691,45 @@ public final class RedisCliMain {
                 }
                 final boolean present = await(session.client().exists(args.get(0)), session, "EXISTS");
                 return Outcome.ok(List.of("(integer) " + (present ? 1 : 0)));
+            case "KEYS":
+                if (args.size() != 1) {
+                    return Outcome.config("KEYS needs: <pattern>");
+                }
+                final List<String> keys = await(session.client().keys(args.get(0)), session, "KEYS");
+                return keys.isEmpty()
+                        ? Outcome.ok(List.of("(empty array)"))
+                        : Outcome.ok(keys);
+            case "SCAN": {
+                if (args.isEmpty()) {
+                    return Outcome.config("SCAN needs: <cursor> [MATCH <pattern>] [COUNT <n>]");
+                }
+                String pattern = "*";
+                int count = 10;
+                for (int i = 1; i < args.size(); i++) {
+                    final String option = args.get(i).toUpperCase(Locale.ROOT);
+                    if (("MATCH".equals(option) || "COUNT".equals(option)) && i + 1 < args.size()) {
+                        if ("MATCH".equals(option)) {
+                            pattern = args.get(++i);
+                        } else {
+                            try {
+                                count = Integer.parseInt(args.get(++i));
+                            } catch (NumberFormatException e) {
+                                return Outcome.config("SCAN COUNT must be an integer: " + args.get(i));
+                            }
+                            if (count <= 0) {
+                                return Outcome.config("SCAN COUNT must be positive: " + count);
+                            }
+                        }
+                    } else {
+                        return Outcome.config("SCAN takes only MATCH <pattern> / COUNT <n> after the cursor");
+                    }
+                }
+                final KeyScanResult page = await(session.client().scan(args.get(0), pattern, count), session, "SCAN");
+                final List<String> scanLines = new ArrayList<>(page.keys().size() + 1);
+                scanLines.add("cursor: " + page.nextCursor());
+                scanLines.addAll(page.keys());
+                return Outcome.ok(scanLines);
+            }
             case "FLUSHALL":
                 if (!args.isEmpty()) {
                     return Outcome.config("FLUSHALL takes no arguments");

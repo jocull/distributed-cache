@@ -93,6 +93,9 @@ class RaftNodeImpl implements RaftNode {
 
     private volatile Function<String, Long> cacheTtlReader = null;
 
+    private volatile Function<com.github.jocull.raftcache.lib.data.KeyScanQuery,
+            com.github.jocull.raftcache.lib.data.KeyScanPage> cacheKeyScanner = null;
+
     // Auto-reconnect (transport liveness) policy, design/AUTO-RECONNECT-SPEC.md §5.4.
     // ON BY DEFAULT (A5): not-live links (dead, ack-stale beyond NOT_LIVE_PERIOD, or
     // stuck-handshake) are evicted so they can be replaced and re-dialed — a healed split
@@ -1299,6 +1302,18 @@ class RaftNodeImpl implements RaftNode {
     @Override
     public Function<String, Long> cacheTtlReader() {
         return cacheTtlReader;
+    }
+
+    @Override
+    public void setCacheKeyScanner(Function<com.github.jocull.raftcache.lib.data.KeyScanQuery,
+            com.github.jocull.raftcache.lib.data.KeyScanPage> cacheKeyScanner) {
+        this.cacheKeyScanner = cacheKeyScanner;
+    }
+
+    @Override
+    public Function<com.github.jocull.raftcache.lib.data.KeyScanQuery,
+            com.github.jocull.raftcache.lib.data.KeyScanPage> cacheKeyScanner() {
+        return cacheKeyScanner;
     }
 
     @Override

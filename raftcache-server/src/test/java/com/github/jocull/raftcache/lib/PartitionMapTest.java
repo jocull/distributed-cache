@@ -5,6 +5,8 @@ import com.github.jocull.raftcache.lib.communication.KeyDataPersistInput;
 import com.github.jocull.raftcache.lib.communication.KeyDataInput;
 import com.github.jocull.raftcache.lib.communication.KeyDataOutput;
 import com.github.jocull.raftcache.lib.data.DataVersion;
+import com.github.jocull.raftcache.lib.data.KeyScanPage;
+import com.github.jocull.raftcache.lib.data.KeyScanQuery;
 import com.github.jocull.raftcache.lib.data.Partition;
 import com.github.jocull.raftcache.lib.data.PartitionMap;
 import com.github.jocull.raftcache.lib.event.EventBus;
@@ -495,6 +497,55 @@ public class PartitionMapTest {
         pm.expireData(new KeyDataExpireInput("persisted", Duration.ofMillis(2000L)));
         pm.persistData(new KeyDataPersistInput("persisted"));
         assertEquals(-1L, pm.ttlMillis("persisted"), "A persisted key reports no TTL");
+    }
+
+    @Test
+    void testKeysMatchesGlobSortedAndExcludesExpired() {
+        final MutableClock clock = new MutableClock(Instant.EPOCH);
+        final PartitionMap pm = new PartitionMap(eventBus, 256, clock);
+        pm.setData(input("user:2", "v"));
+        pm.setData(input("user:1", "v"));
+        pm.setData(input("admin:1", "v"));
+        pm.setData(input("user:gone", "v"));
+        pm.expireData(new KeyDataExpireInput("user:gone", Duration.ofMillis(1000L)));
+        clock.advanceMillis(1500L); // user:gone is expired
+
+        assertEquals(List.of("user:1", "user:2"), pm.keys("user:*"),
+                "KEYS must return the live matches sorted, expired entries excluded");
+        assertEquals(List.of("admin:1", "user:1", "user:2"), pm.keys("*"));
+        assertEquals(List.of(), pm.keys("missing:*"));
+    }
+
+    @Test
+    void testScanPagesTheSortedMatchSetWithOpaqueCursors() {
+        final PartitionMap pm = new PartitionMap(eventBus, 256, new MutableClock(Instant.EPOCH));
+        for (int i = 1; i <= 5; i++) {
+            pm.setData(input("k" + i, "v"));
+        }
+
+        final KeyScanPage first = pm.scan(new KeyScanQuery("0", "*", 2));
+        assertEquals(List.of("k1", "k2"), first.keys());
+        assertEquals("2", first.nextCursor());
+
+        final KeyScanPage second = pm.scan(new KeyScanQuery(first.nextCursor(), "*", 2));
+        assertEquals(List.of("k3", "k4"), second.keys());
+        assertEquals("4", second.nextCursor());
+
+        final KeyScanPage last = pm.scan(new KeyScanQuery(second.nextCursor(), "*", 2));
+        assertEquals(List.of("k5"), last.keys());
+        assertEquals("0", last.nextCursor(), "cursor 0 signals the scan is complete");
+
+        final KeyScanPage pastEnd = pm.scan(new KeyScanQuery("99", "*", 2));
+        assertTrue(pastEnd.keys().isEmpty());
+        assertEquals("0", pastEnd.nextCursor());
+    }
+
+    @Test
+    void testScanRejectsBadCursorAndCount() {
+        final PartitionMap pm = new PartitionMap(eventBus, 256, new MutableClock(Instant.EPOCH));
+        assertThrows(IllegalArgumentException.class, () -> pm.scan(new KeyScanQuery("-1", "*", 2)));
+        assertThrows(IllegalArgumentException.class, () -> pm.scan(new KeyScanQuery("abc", "*", 2)));
+        assertThrows(IllegalArgumentException.class, () -> pm.scan(new KeyScanQuery("0", "*", 0)));
     }
 
     @Test

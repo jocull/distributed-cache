@@ -46,6 +46,21 @@ class KeyMap {
         return data;
     }
 
+    /** The live (not expired) keys of this partition, in map order. */
+    List<String> liveKeys() {
+        final long now = parent.getClock().millis();
+        final List<String> keys = new ArrayList<>();
+        synchronized (keyMap) {
+            for (final Map.Entry<String, KeyValue> entry : keyMap.entrySet()) {
+                final Optional<DataVersion> data = entry.getValue().getData();
+                if (data.isPresent() && !data.get().isExpired(now)) {
+                    keys.add(entry.getKey());
+                }
+            }
+        }
+        return keys;
+    }
+
     public void setEntry(String key, DataVersion dataVersion) {
         // Both intakes are refused at the head, before any map mutation: a null key
         // (a legal but unnameable HashMap slot) installs nothing and publishes nothing;

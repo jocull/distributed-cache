@@ -621,6 +621,24 @@ abstract class RaftNodeBehavior implements NodeCommunicationReceiver {
                         CacheTtlResponse.NO_KEY, hint)));
     }
 
+    @Override
+    public void onCacheKeys(NodeConnectionOutbound sender, CacheKeysRequest request) {
+        LOGGER.warn("{} CacheKeysRequest from {} (pattern={}) — {} does not serve reads; replying NOT_LEADER (leader hint when discoverable)",
+                self.getId(), sender.getRemoteNodeId(), request.getPattern(), state);
+        leaderHint().thenAccept(hint ->
+                sender.sendCacheKeysResponse(new CacheKeysResponse(request, CacheStatus.NOT_LEADER,
+                        List.of(), hint)));
+    }
+
+    @Override
+    public void onCacheScan(NodeConnectionOutbound sender, CacheScanRequest request) {
+        LOGGER.warn("{} CacheScanRequest from {} (cursor={}, pattern={}) — {} does not serve reads; replying NOT_LEADER (leader hint when discoverable)",
+                self.getId(), sender.getRemoteNodeId(), request.getCursor(), request.getPattern(), state);
+        leaderHint().thenAccept(hint ->
+                sender.sendCacheScanResponse(new CacheScanResponse(request, CacheStatus.NOT_LEADER,
+                        "0", List.of(), hint)));
+    }
+
     /**
      * FAILOVER (2026-12-08, design/FAILOVER.md): the base (non-triggering) outcome of an
      * operator-initiated leader handover reaching a node that does not trigger a pre-vote

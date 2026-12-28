@@ -1,6 +1,7 @@
 package com.github.jocull.raftcache.lib.cache;
 
 import com.github.jocull.raftcache.lib.MutableClock;
+import com.github.jocull.raftcache.lib.cache.KeyScanResult;
 import com.github.jocull.raftcache.lib.communication.KeyDataOutput;
 import com.github.jocull.raftcache.lib.raft.NodeStates;
 import com.github.jocull.raftcache.lib.raft.RaftNode;
@@ -258,6 +259,41 @@ class RemoteCacheClientTest {
                 clock.advanceMillis(1500L); // now == deadline
                 assertEquals(-2L, client.pttl("aging").join(), "expired key: PTTL -2");
                 assertFalse(client.exists("aging").join(), "expired key does not exist");
+            }
+        }
+    }
+
+    // t16 — keys/scan: glob-filtered enumeration over the leader's confirmed state
+
+    @Test
+    void t16_keysAndScanEnumerateLiveMatches() {
+        final MutableClock clock = new MutableClock(Instant.EPOCH);
+        try (ClusterKit kit = new ClusterKit(clock)) {
+            final RaftNode leader = kit.awaitLeader("No leader up after cluster build", WAIT, UNIT);
+            final int leaderIdx = kit.indexOf(leader);
+            try (RemoteCacheClient client = new RemoteCacheClient(allAddresses(kit))) {
+                for (int i = 1; i <= 5; i++) {
+                    client.put("user:" + i, data()).join();
+                }
+                client.put("admin:1", data()).join();
+                client.put("user:gone", data()).join();
+                client.expire("user:gone", Duration.ofMillis(1000L)).join();
+                final long index = kit.cache(leaderIdx).getLastAppliedIndex();
+                kit.awaitAppliedAll(index, "writes must converge on every node", WAIT, UNIT);
+                clock.advanceMillis(1500L); // user:gone is now expired
+
+                assertEquals(List.of("user:1", "user:2", "user:3", "user:4", "user:5"),
+                        client.keys("user:*").join(),
+                        "KEYS must return the live matches sorted, expired excluded");
+                assertEquals(List.of("admin:1"), client.keys("admin:*").join());
+
+                final KeyScanResult first = client.scan("0", "user:*", 2).join();
+                assertEquals(List.of("user:1", "user:2"), first.keys());
+                final KeyScanResult second = client.scan(first.nextCursor(), "user:*", 2).join();
+                assertEquals(List.of("user:3", "user:4"), second.keys());
+                final KeyScanResult last = client.scan(second.nextCursor(), "user:*", 2).join();
+                assertEquals(List.of("user:5"), last.keys());
+                assertEquals("0", last.nextCursor(), "final page must complete the scan");
             }
         }
     }
