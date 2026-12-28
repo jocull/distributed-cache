@@ -1,5 +1,6 @@
 package com.github.jocull.raftcache;
 
+import com.github.jocull.raftcache.lib.cache.KeyScanResult;
 import com.github.jocull.raftcache.lib.cache.RemoteCacheClient;
 import com.github.jocull.raftcache.lib.client.DriverOptions;
 import com.github.jocull.raftcache.lib.client.WorkloadDriver;
@@ -46,6 +47,19 @@ import java.util.concurrent.TimeoutException;
  *   <li>{@code delete <key>} — exit 0 on success.</li>
  *   <li>{@code expire <key> <ttl>} — {@code expire(key, Duration.parse(ttl))}; ttl is
  *       ISO-8601 ({@code PT30S}). Exit 0.</li>
+ *   <li>{@code persist <key>} — clears the key's expiration (a replicated write like
+ *       {@code expire}); a no-op on an absent or already-persistent key. Exit 0.</li>
+ *   <li>{@code ttl <key>} / {@code pttl <key>} — remaining TTL in whole seconds /
+ *       milliseconds, printed as a bare integer on stdout: {@code -2} absent or expired,
+ *       {@code -1} no expiration. Exit 0 (a {@code -2} is data, not an error).</li>
+ *   <li>{@code exists <key>} — {@code 1} if present and not expired, else {@code 0},
+ *       printed on stdout. Exit 0.</li>
+ *   <li>{@code keys <pattern>} — every live key matching the glob pattern, one per
+ *       line on stdout, sorted ascending (empty when nothing matches). Exit 0.</li>
+ *   <li>{@code scan <cursor> [<pattern> [<count>]]} — one SCAN page: {@code cursor}
+ *       is opaque ({@code 0} starts; {@code 0} returned = complete), {@code pattern}
+ *       defaults to {@code *}, {@code count} to 10. Prints {@code cursor: <next>}
+ *       then each key on its own line. Exit 0.</li>
  *   <li>{@code bench --duration … [--rate …] [--mix …] [--seed …] …} — the shared
  *       {@link WorkloadDriver} (§2.5) with {@link DriverOptions#fromFlags(String...)} as
  *       the one flag parser (harness parity); the driver owns its one-client-per-thread
@@ -54,7 +68,7 @@ import java.util.concurrent.TimeoutException;
  * </ul>
  *
  * <p>{@code --timeout} maps to {@code new RemoteCacheClient(bootstrap, timeout)} for the
- * four one-shot verbs; omitted → {@code RemoteCacheClient.DEFAULT_REQUEST_TIMEOUT} (10 s).
+ * one-shot verbs; omitted → {@code RemoteCacheClient.DEFAULT_REQUEST_TIMEOUT} (10 s).
  *
  * <h2>Exit codes (the scripting contract, §5.3)</h2>
  * <ul>
@@ -87,7 +101,9 @@ public final class ClientMain {
             "usage: ClientMain --servers <host:port[,host:port...]> [--timeout <iso8601>] "
                     + "[--tls <true|false>] [--password <password>] "
                     + "<put <key> <value|@file> | get <key> | delete <key> | "
-                    + "expire <key> <ttl ISO-8601> | bench --duration <n> [bench flags]>";
+                    + "expire <key> <ttl ISO-8601> | persist <key> | ttl <key> | pttl <key> | "
+                    + "exists <key> | keys <pattern> | scan <cursor> [<pattern> [<count>]] | "
+                    + "bench --duration <n> [bench flags]>";
 
     private ClientMain() {
     }
@@ -152,7 +168,8 @@ public final class ClientMain {
         final TransportSecurity security =
                 new TransportSecurity(tls != null && tls, password, null, null);
         if (i >= args.size()) {
-            return configError("a verb is required (put | get | delete | expire | bench)");
+            return configError("a verb is required (put | get | delete | expire | persist | ttl "
+                    + "| pttl | exists | keys | scan | bench)");
         }
         final String verb = args.get(i);
         final List<String> verbArgs = List.copyOf(args.subList(i + 1, args.size()));
@@ -165,7 +182,7 @@ public final class ClientMain {
         }
 
         // Phase 1 — the one verb (bench drives its own per-thread clients via the
-        // shared WorkloadDriver; the other four build exactly one client, run, close).
+        // shared WorkloadDriver; the other verbs build exactly one client, run, close).
         if (verb.equals("bench")) {
             return runBench(bootstrap, verbArgs, security);
         }
@@ -185,9 +202,24 @@ public final class ClientMain {
             } catch (IllegalStateException e) {
                 return configError(e.getMessage());
             }
-        } else if (verb.equals("get") || verb.equals("delete")) {
+        } else if (verb.equals("get") || verb.equals("delete") || verb.equals("persist")
+                || verb.equals("ttl") || verb.equals("pttl") || verb.equals("exists")
+                || verb.equals("keys")) {
             if (verbArgs.size() != 1) {
-                return configError(verb + " needs exactly: <key>");
+                return configError(verb + " needs exactly: <" + (verb.equals("keys") ? "pattern" : "key") + ">");
+            }
+        } else if (verb.equals("scan")) {
+            if (verbArgs.isEmpty() || verbArgs.size() > 3) {
+                return configError("scan needs: <cursor> [<pattern> [<count>]]");
+            }
+            if (verbArgs.size() == 3) {
+                try {
+                    if (Integer.parseInt(verbArgs.get(2)) <= 0) {
+                        throw new NumberFormatException("count must be positive");
+                    }
+                } catch (NumberFormatException e) {
+                    return configError("scan count must be a positive integer: " + verbArgs.get(2));
+                }
             }
         } else if (verb.equals("expire")) {
             if (verbArgs.size() != 2) {
@@ -239,6 +271,34 @@ public final class ClientMain {
                 case "expire":
                     await(client.expire(verbArgs.get(0), Duration.parse(verbArgs.get(1))), budget, verb);
                     return EXIT_OK;
+                case "persist":
+                    await(client.persist(verbArgs.get(0)), budget, verb);
+                    return EXIT_OK;
+                case "ttl":
+                    System.out.println(await(client.ttl(verbArgs.get(0)), budget, verb));
+                    return EXIT_OK;
+                case "pttl":
+                    System.out.println(await(client.pttl(verbArgs.get(0)), budget, verb));
+                    return EXIT_OK;
+                case "exists":
+                    System.out.println(await(client.exists(verbArgs.get(0)), budget, verb) ? 1 : 0);
+                    return EXIT_OK;
+                case "keys":
+                    for (final String key : await(client.keys(verbArgs.get(0)), budget, verb)) {
+                        System.out.println(key);
+                    }
+                    return EXIT_OK;
+                case "scan": {
+                    final String pattern = verbArgs.size() >= 2 ? verbArgs.get(1) : "*";
+                    final int count = verbArgs.size() == 3 ? Integer.parseInt(verbArgs.get(2)) : 10;
+                    final KeyScanResult page =
+                            await(client.scan(verbArgs.get(0), pattern, count), budget, verb);
+                    System.out.println("cursor: " + page.nextCursor());
+                    for (final String key : page.keys()) {
+                        System.out.println(key);
+                    }
+                    return EXIT_OK;
+                }
                 default:
                     return configError("unknown verb: " + verb); // unreachable
             }

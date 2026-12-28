@@ -141,6 +141,70 @@ class ClientMainTest {
     }
 
     @Test
+    void newVerbsJourney() throws Exception {
+        final String servers = "127.0.0.1:" + VERB_PORT;
+        assertEquals(0, client("--servers", servers, "put", "verbs:a", "v1").exit);
+        assertEquals(0, client("--servers", servers, "put", "verbs:b", "v2").exit);
+        assertEquals(0, client("--servers", servers, "put", "other:x", "v3").exit);
+
+        // exists: 1 for present, 0 for absent (data, not an error — exit 0 either way)
+        final Invocation present = client("--servers", servers, "exists", "verbs:a");
+        assertEquals(0, present.exit, () -> "exists exit " + present.exit + "; stderr: " + present.stderr);
+        assertEquals("1", present.stdout.strip(), "exists of a present key must print 1");
+        final Invocation absent = client("--servers", servers, "exists", "verbs:missing");
+        assertEquals(0, absent.exit, () -> "exists exit " + absent.exit + "; stderr: " + absent.stderr);
+        assertEquals("0", absent.stdout.strip(), "exists of an absent key must print 0");
+
+        // ttl/pttl: -1 with no expiration, -2 when absent
+        assertEquals("-1", client("--servers", servers, "ttl", "verbs:a").stdout.strip());
+        assertEquals("-2", client("--servers", servers, "ttl", "verbs:missing").stdout.strip());
+        assertEquals("-2", client("--servers", servers, "pttl", "verbs:missing").stdout.strip());
+
+        // expire then pttl/ttl report the remaining time; persist clears it again
+        assertEquals(0, client("--servers", servers, "expire", "verbs:a", "PT30S").exit);
+        final long pttl = Long.parseLong(client("--servers", servers, "pttl", "verbs:a").stdout.strip());
+        assertTrue(pttl > 0 && pttl <= 30_000, "pttl after PT30S must be in (0, 30000], was " + pttl);
+        final long ttl = Long.parseLong(client("--servers", servers, "ttl", "verbs:a").stdout.strip());
+        // Two fresh JVMs (pttl, then ttl) run between expire and this read — allow slack.
+        assertTrue(ttl >= 25 && ttl <= 30, "ttl after PT30S must be in [25, 30], was " + ttl);
+        assertEquals(0, client("--servers", servers, "persist", "verbs:a").exit);
+        assertEquals("-1", client("--servers", servers, "pttl", "verbs:a").stdout.strip());
+        // persist on an absent key is a silent no-op, still exit 0
+        assertEquals(0, client("--servers", servers, "persist", "verbs:missing").exit);
+
+        // keys: glob-filtered, sorted, one per line; empty match is exit 0 with no output
+        final Invocation keys = client("--servers", servers, "keys", "verbs:*");
+        assertEquals(0, keys.exit, () -> "keys exit " + keys.exit + "; stderr: " + keys.stderr);
+        assertTrue(keys.stdout.contains("verbs:a") && keys.stdout.contains("verbs:b"),
+                "keys must list both matches; was: " + keys.stdout);
+        assertTrue(!keys.stdout.contains("other:x"), "keys must not leak non-matches; was: " + keys.stdout);
+        assertTrue(keys.stdout.indexOf("verbs:a") < keys.stdout.indexOf("verbs:b"),
+                "keys must be sorted ascending; was: " + keys.stdout);
+        final Invocation noMatch = client("--servers", servers, "keys", "nomatch:*");
+        assertEquals(0, noMatch.exit, () -> "keys exit " + noMatch.exit + "; stderr: " + noMatch.stderr);
+        assertTrue(noMatch.stdout.isBlank(), "empty keys result must print nothing; was: " + noMatch.stdout);
+
+        // scan: cursor line first, then the page; walk the verbs:* set in two pages
+        final Invocation firstPage = client("--servers", servers, "scan", "0", "verbs:*", "1");
+        assertEquals(0, firstPage.exit, () -> "scan exit " + firstPage.exit + "; stderr: " + firstPage.stderr);
+        assertTrue(firstPage.stdout.contains("cursor: 1"), "first page must advance the cursor; was: " + firstPage.stdout);
+        assertTrue(firstPage.stdout.contains("verbs:a") && !firstPage.stdout.contains("verbs:b"),
+                "first page must hold only verbs:a; was: " + firstPage.stdout);
+        final Invocation secondPage = client("--servers", servers, "scan", "1", "verbs:*", "10");
+        assertEquals(0, secondPage.exit, () -> "scan exit " + secondPage.exit + "; stderr: " + secondPage.stderr);
+        assertTrue(secondPage.stdout.contains("cursor: 0"), "last page must return cursor 0; was: " + secondPage.stdout);
+        assertTrue(secondPage.stdout.contains("verbs:b"), "second page must hold verbs:b; was: " + secondPage.stdout);
+
+        // arity / value errors are config errors (exit 2), before any client is built
+        assertEquals(2, client("--servers", servers, "scan").exit);
+        assertEquals(2, client("--servers", servers, "scan", "0", "*", "0").exit);
+        assertEquals(2, client("--servers", servers, "scan", "0", "*", "xyz").exit);
+        assertEquals(2, client("--servers", servers, "ttl").exit);
+        assertEquals(2, client("--servers", servers, "keys", "a", "b").exit);
+        assertEquals(2, client("--servers", servers, "persist").exit);
+    }
+
+    @Test
     void deadBootstrapExits1WithExceptionContext() throws Exception {
         // Nothing listens on 127.0.0.1:9999 — the verb must fail (not hang), exit 1,
         // with the exception context and the bootstrap list on stderr.
