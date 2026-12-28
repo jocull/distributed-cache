@@ -88,8 +88,10 @@ docker compose run --rm cli --servers node1:9101,node2:9102,node3:9103 GET greet
 docker compose run --rm cli --servers node1:9101,node2:9102,node3:9103 CLUSTER NODES
 ```
 
-The full command set (`ECHO`, `DEL`, `EXPIRE`, `INFO`, `CLUSTER INFO`, `BENCH`,
-`HELP`) is `docker compose run --rm cli --servers … HELP`, or `design/REDIS-CLI.md`.
+The full command set (`PING`, `ECHO`, `SET`, `GET`, `DEL`, `EXPIRE`, `PERSIST`,
+`TTL`, `PTTL`, `EXISTS`, `KEYS`, `SCAN`, `FLUSHALL`, `FAILOVER`, `INFO`,
+`CLUSTER INFO`, `CLUSTER NODES`, `BENCH`, `HELP`) is
+`docker compose run --rm cli --servers … HELP`, or `design/REDIS-CLI.md`.
 
 **Interactive REPL** (omit the command; reads lines until `QUIT`/`EXIT` or EOF):
 

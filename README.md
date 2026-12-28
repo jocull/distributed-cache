@@ -61,7 +61,8 @@ flags — full server/client/CLI examples and the CA-signed keystore form are in
 
 **2b. Operate it with the redis-cli-shaped CLI** — `bin/redis-cli.sh` speaks the
 `redis-cli` command names and reply grammar over this cache's wire verbs
-(`PING`, `ECHO`, `SET`, `GET`, `DEL`, `EXPIRE`, `INFO`, `CLUSTER INFO`, `CLUSTER NODES`,
+(`PING`, `ECHO`, `SET`, `GET`, `DEL`, `EXPIRE`, `PERSIST`, `TTL`, `PTTL`,
+`EXISTS`, `KEYS`, `SCAN`, `FLUSHALL`, `INFO`, `CLUSTER INFO`, `CLUSTER NODES`,
 `BENCH`, `HELP`; `QUIT`/`EXIT` in the REPL):
 
 ```sh
