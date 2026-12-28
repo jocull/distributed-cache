@@ -33,6 +33,12 @@ with a scripting contract; this doc adds the **familiar-shape** layer on top:
 | `GET <key>` | get | `get(key)` | the value, bare; miss → `(nil)` |
 | `DEL <key>` | delete | `delete(key)` | `(status) OK` |
 | `EXPIRE <key> <seconds>` | expire | `expire(key, Duration.ofSeconds(n))` | `(status) OK` |
+| `PERSIST <key>` | persist | `persist(key)` | `(status) OK` |
+| `TTL <key>` | ttl | `ttl(key)` | `(integer)` seconds remaining: `-2` no key, `-1` no expiry |
+| `PTTL <key>` | pttl | `pttl(key)` | `(integer)` milliseconds remaining: `-2` no key, `-1` no expiry |
+| `EXISTS <key>` | exists | `exists(key)` | `(integer) 1` / `0` |
+| `KEYS <pattern>` | keys | `keys(pattern)` | matching live keys, sorted, one per line (`(empty array)` if none) |
+| `SCAN <cursor> [MATCH <pattern>] [COUNT <n>]` | scan | `scan(cursor, pattern, count)` | first line `cursor: <next>` (`0` = complete), then this page's keys |
 | `FLUSHALL` | flush all keys | `flush()` | `(status) OK` |
 | `INFO` | node state | `state()` at the first answering bootstrap node | `# section` / `key: value` block |
 | `CLUSTER INFO` | cluster state | `state()` fanned out over the known node set | summary lines (known nodes, leader, term, state) |
@@ -59,6 +65,16 @@ read **fails** rather than serving stale. Listing the leader's address first in
 `--servers` (or using the REPL, where one session shares one client and its
 leader knowledge) simply skips one rotation hop.
 
+**`TTL`/`PTTL`/`KEYS`/`SCAN` freshness**: like `GET`, these are leader-only
+reads — the leader answers after the read-index quorum confirmation, so a
+minority-side read fails rather than serving stale state. `TTL`/`PTTL` are
+computed by the leader against its state machine's clock at serve time
+(`-2` absent/expired, `-1` no expiry). `KEYS`/`SCAN` enumerate the leader's
+live keys (expired entries excluded), glob-filtered and sorted; `SCAN` pages
+over that sorted match set with an opaque cursor (`0` = start/complete) and
+`COUNT` is a page-size hint — each page is a point-in-time view, so keys
+written between pages may appear or shift.
+
 **Fan-out for the `CLUSTER` verbs**: the node set is the union of `--servers` and the
 `cluster` views the answers report (the same widening discovery does internally). Each
 node is probed once, in parallel, bounded by the per-request budget; a node that does
@@ -81,9 +97,9 @@ distinguishes three situations an instantaneous probe can legitimately observe, 
  
 ### Out of scope (by the wire contract, not by laziness)
 
-`KEYS`/`SCAN`, `DBSIZE`, `EXISTS`, `TTL`/`PTTL`, `PERSIST` and friends have
-**no wire verb** — the frozen IDL carries `put`/`get`/`delete`/`expire`,
-`FLUSHALL` (`design/FLUSHALL.md`, 2026-12-07), and the state probe
+`DBSIZE` and friends still have **no wire verb** — the frozen IDL carries
+`put`/`get`/`delete`/`expire`/`persist`/`ttl`, `KEYS`/`SCAN`, `FLUSHALL`
+(`design/FLUSHALL.md`, 2026-12-07), and the state probe
 (`src/main/proto/wire.proto`). The rest are not faked. `SHUTDOWN`, `CONFIG`,
 `SLAVEOF` are likewise absent from the protocol. Membership join/leave is programmatic
 in-JVM (README non-goal; `OPERATIONS.md` §3) and stays that way here.
