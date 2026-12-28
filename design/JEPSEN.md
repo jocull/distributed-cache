@@ -677,3 +677,21 @@ pre-write** value (write 708 → read 248).
   structural close remains F2; its P1 (the store) is specified and under review
   (2026-12-24, `design/F2-P1-WAL-STORE-SPEC.md`) — code start gated on the
   user's sign-off.
+
+
+**2026-12-28: TTL/KEYS/SCAN/PERSIST are deliberately not Jepsen verbs.** The
+harness drives only `:write`/`:read` against the Register model, and EXPIRE
+itself was never put in Jepsen either -- TTL expiry is time-dependent and
+resolves at apply time against each node's own clock, so there is no single
+total-order fact for WGL to linearize ("when did it expire" differs by node);
+KEYS/SCAN return sets over point-in-time pages with cursor shifting under
+concurrency, which the Register model cannot express. A `:persist` op alone
+would be vacuous (no observable effect without EXPIRE in the history), and a
+TTL-aware model would be a project that still could not validate per-node
+clock divergence. Coverage for these verbs lives instead in the Java suite:
+deterministic `MutableClock` tests (deadline boundaries, no resurrection,
+persist suppression), read-index handler pins (serve after confirmation, fail
+closed without quorum), and chaos stress (`CacheVerbsStressTest`,
+`CacheVerbsExpiryStressTest`). PERSIST rides the same replicated commit path
+as EXPIRE, and TTL/KEYS/SCAN the same read-index confirmation as GET, so the
+existing Jepsen gates already exercise their shared machinery.
