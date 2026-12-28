@@ -8,14 +8,23 @@ import java.util.regex.Pattern;
  * {@code [abc]} / {@code [a-z]} match one character from the class,
  * {@code [!abc]} / {@code [^abc]} match one character outside it, and
  * {@code \} escapes the next character. An unterminated {@code [} is a
- * literal. Compiled to a regex once per call; keys are matched whole-string.
+ * literal. Keys are matched whole-string; compile once per enumeration
+ * ({@link #compile(String)}) and reuse the {@link Pattern} per key.
  */
 final class GlobMatcher {
     private GlobMatcher() {
     }
 
+    static Pattern compile(String pattern) {
+        return Pattern.compile(toRegex(pattern), Pattern.DOTALL);
+    }
+
+    static boolean matches(Pattern compiled, String value) {
+        return compiled.matcher(value).matches();
+    }
+
     static boolean matches(String pattern, String value) {
-        return Pattern.compile(toRegex(pattern), Pattern.DOTALL).matcher(value).matches();
+        return matches(compile(pattern), value);
     }
 
     private static String toRegex(String pattern) {

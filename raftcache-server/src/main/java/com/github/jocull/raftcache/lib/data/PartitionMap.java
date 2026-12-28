@@ -19,6 +19,7 @@ import java.util.Objects;
 import java.util.Optional;
 import java.util.Set;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.regex.Pattern;
 
 public class PartitionMap {
     private final EventBus eventBus;
@@ -120,10 +121,11 @@ public class PartitionMap {
         if (pattern == null) {
             throw new IllegalArgumentException("pattern must not be null");
         }
+        final Pattern compiled = GlobMatcher.compile(pattern);
         final List<String> matches = new ArrayList<>();
         for (final KeyMap keyMap : partitionMap.values()) {
             for (final String key : keyMap.liveKeys()) {
-                if (GlobMatcher.matches(pattern, key)) {
+                if (GlobMatcher.matches(compiled, key)) {
                     matches.add(key);
                 }
             }
