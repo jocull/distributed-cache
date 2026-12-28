@@ -2,13 +2,21 @@ package com.github.jocull.raftcache.lib.raft;
 
 import com.github.jocull.raftcache.lib.communication.KeyDataOutput;
 import com.github.jocull.raftcache.lib.communication.KeyDataReadInput;
+import com.github.jocull.raftcache.lib.data.KeyScanPage;
+import com.github.jocull.raftcache.lib.data.KeyScanQuery;
 import com.github.jocull.raftcache.lib.raft.messages.AcknowledgeEntries;
 import com.github.jocull.raftcache.lib.raft.messages.AppendEntries;
 import com.github.jocull.raftcache.lib.raft.messages.AnnounceClusterTopology;
 import com.github.jocull.raftcache.lib.raft.messages.CacheDeleteRequest;
 import com.github.jocull.raftcache.lib.raft.messages.CacheExpireRequest;
 import com.github.jocull.raftcache.lib.raft.messages.CacheFlushRequest;
+import com.github.jocull.raftcache.lib.raft.messages.CacheKeysRequest;
+import com.github.jocull.raftcache.lib.raft.messages.CacheKeysResponse;
 import com.github.jocull.raftcache.lib.raft.messages.CachePutRequest;
+import com.github.jocull.raftcache.lib.raft.messages.CacheScanRequest;
+import com.github.jocull.raftcache.lib.raft.messages.CacheScanResponse;
+import com.github.jocull.raftcache.lib.raft.messages.CacheTtlRequest;
+import com.github.jocull.raftcache.lib.raft.messages.CacheTtlResponse;
 import com.github.jocull.raftcache.lib.raft.messages.CacheReadRequest;
 import com.github.jocull.raftcache.lib.raft.messages.CacheReadResponse;
 import com.github.jocull.raftcache.lib.raft.messages.CacheStatus;
@@ -344,6 +352,151 @@ class RaftNodeBehaviorReadIndexTest {
             } finally {
                 closeCurrent(node);
             }
+        }
+    }
+
+    private static CacheKeysResponse awaitKeysReply(WitnessConnection sender, long timeoutMs) {
+        final long deadline = System.currentTimeMillis() + timeoutMs;
+        while (true) {
+            final CacheKeysResponse reply = sender.firstKeysResponse();
+            if (reply != null) {
+                return reply;
+            }
+            if (System.currentTimeMillis() > deadline) {
+                throw new AssertionError("no KEYS reply within " + timeoutMs + " ms");
+            }
+            sleep(5L);
+        }
+    }
+
+    private static CacheScanResponse awaitScanReply(WitnessConnection sender, long timeoutMs) {
+        final long deadline = System.currentTimeMillis() + timeoutMs;
+        while (true) {
+            final CacheScanResponse reply = sender.firstScanResponse();
+            if (reply != null) {
+                return reply;
+            }
+            if (System.currentTimeMillis() > deadline) {
+                throw new AssertionError("no SCAN reply within " + timeoutMs + " ms");
+            }
+            sleep(5L);
+        }
+    }
+
+    private static CacheTtlResponse awaitTtlReply(WitnessConnection sender, long timeoutMs) {
+        final long deadline = System.currentTimeMillis() + timeoutMs;
+        while (true) {
+            final CacheTtlResponse reply = sender.firstTtlResponse();
+            if (reply != null) {
+                return reply;
+            }
+            if (System.currentTimeMillis() > deadline) {
+                throw new AssertionError("no TTL reply within " + timeoutMs + " ms");
+            }
+            sleep(5L);
+        }
+    }
+
+    @Test
+    void flagOn_freshWitnessQuorum_keysScanAndTtlServeAndConsumeNoLogIndex() {
+        try (final PassThruMiddleware middleware = new PassThruMiddleware();
+             final RaftManager raftManager = new RaftManager(new InMemoryTopologyDiscovery(), middleware)) {
+            final RaftNodeImpl node = newLeader(middleware, raftManager, "peerA", "peerB");
+            try {
+                node.setReadIndex(true);
+                final List<String> live = List.of("a", "b", "c");
+                node.setCacheKeyScanner(query -> {
+                    final int from = Integer.parseInt(query.cursor());
+                    final int to = Math.min(live.size(), from + query.count());
+                    return new KeyScanPage(live.subList(from, to), to >= live.size() ? "0" : String.valueOf(to));
+                });
+                node.setCacheTtlReader(key -> 1234L);
+
+                final WitnessConnection witness = new WitnessConnection("peerA", true);
+                witness.setVerified(new TermIndex(TERM, 3L));
+                addConnection(node, witness);
+
+                final WitnessConnection client = new WitnessConnection(null, true);
+                node.currentReceiver().onCacheKeys(client, new CacheKeysRequest("*"));
+                final CacheKeysResponse keys = awaitKeysReply(client, AWAIT_MS);
+                assertEquals(CacheStatus.OK, keys.getStatus());
+                assertEquals(live, keys.getKeys());
+
+                node.currentReceiver().onCacheScan(client, new CacheScanRequest("0", "*", 2));
+                final CacheScanResponse first = awaitScanReply(client, AWAIT_MS);
+                assertEquals(CacheStatus.OK, first.getStatus());
+                assertEquals(List.of("a", "b"), first.getKeys());
+                assertEquals("2", first.getNextCursor());
+                node.currentReceiver().onCacheScan(client, new CacheScanRequest("2", "*", 2));
+                // awaitScanReply returns the FIRST recorded reply, so poll for the
+                // second recorded one directly.
+                final CacheScanResponse last;
+                {
+                    long deadline = System.currentTimeMillis() + AWAIT_MS;
+                    CacheScanResponse found = null;
+                    while (System.currentTimeMillis() < deadline) {
+                        synchronized (client.scanResponses) {
+                            if (client.scanResponses.size() >= 2) {
+                                found = client.scanResponses.get(1);
+                                break;
+                            }
+                        }
+                        sleep(5L);
+                    }
+                    if (found == null) {
+                        throw new AssertionError("no second SCAN reply within " + AWAIT_MS + " ms");
+                    }
+                    last = found;
+                }
+                assertEquals(CacheStatus.OK, last.getStatus());
+                assertEquals(List.of("c"), last.getKeys());
+                assertEquals("0", last.getNextCursor());
+
+                node.currentReceiver().onCacheTtl(client, new CacheTtlRequest("a"));
+                final CacheTtlResponse ttl = awaitTtlReply(client, AWAIT_MS);
+                assertEquals(CacheStatus.OK, ttl.getStatus());
+                assertEquals(1234L, ttl.getRemainingMillis());
+                assertTrue(node.logs.getLogRange(TermIndex.EPOCH, 10).isEmpty(),
+                        "KEYS/SCAN/TTL are read-index serves: no log entry is consumed");
+            } finally {
+                closeCurrent(node);
+            }
+        }
+    }
+
+    @Test
+    void flagOn_noQuorum_keysScanAndTtlFailClosedNotLeader() {
+        final long saved = RaftNodeBehaviorLeader.READ_CONFIRM_TIMEOUT_MS;
+        RaftNodeBehaviorLeader.READ_CONFIRM_TIMEOUT_MS = SHORT_CONFIRM_TIMEOUT_MS;
+        try {
+            try (final PassThruMiddleware middleware = new PassThruMiddleware();
+                 final RaftManager raftManager = new RaftManager(new InMemoryTopologyDiscovery(), middleware)) {
+                final RaftNodeImpl node = newLeader(middleware, raftManager, "peerA", "peerB");
+                try {
+                    node.setReadIndex(true);
+                    node.setCacheKeyScanner(query -> new KeyScanPage(List.of("a"), "0"));
+                    node.setCacheTtlReader(key -> 1234L);
+                    // No witnesses at all: the confirmation round cannot confirm.
+                    final WitnessConnection client = new WitnessConnection(null, true);
+                    node.currentReceiver().onCacheKeys(client, new CacheKeysRequest("*"));
+                    final CacheKeysResponse keys = awaitKeysReply(client, AWAIT_MS);
+                    assertTrue(keys.isNotLeader(), "unconfirmed KEYS must fail NOT_LEADER, never serve");
+                    assertTrue(keys.getKeys().isEmpty());
+
+                    node.currentReceiver().onCacheScan(client, new CacheScanRequest("0", "*", 10));
+                    final CacheScanResponse scan = awaitScanReply(client, AWAIT_MS);
+                    assertTrue(scan.isNotLeader(), "unconfirmed SCAN must fail NOT_LEADER, never serve");
+                    assertTrue(scan.getKeys().isEmpty());
+
+                    node.currentReceiver().onCacheTtl(client, new CacheTtlRequest("a"));
+                    final CacheTtlResponse ttl = awaitTtlReply(client, AWAIT_MS);
+                    assertTrue(ttl.isNotLeader(), "unconfirmed TTL must fail NOT_LEADER, never serve");
+                } finally {
+                    closeCurrent(node);
+                }
+            }
+        } finally {
+            RaftNodeBehaviorLeader.READ_CONFIRM_TIMEOUT_MS = saved;
         }
     }
 
@@ -733,6 +886,9 @@ class RaftNodeBehaviorReadIndexTest {
         private volatile Instant lastSent = Instant.EPOCH;
         private volatile TermIndex tail = new TermIndex(TERM, 5L);
         private final List<CacheReadResponse> readResponses = new ArrayList<>();
+        private final List<CacheKeysResponse> keysResponses = new ArrayList<>();
+        private final List<CacheScanResponse> scanResponses = new ArrayList<>();
+        private final List<CacheTtlResponse> ttlResponses = new ArrayList<>();
         private final List<VoteResponse> voteResponses = new ArrayList<>();
 
         WitnessConnection(String remoteNodeId, boolean freshAck) {
@@ -755,6 +911,24 @@ class RaftNodeBehaviorReadIndexTest {
         CacheReadResponse firstReadResponse() {
             synchronized (readResponses) {
                 return readResponses.isEmpty() ? null : readResponses.get(0);
+            }
+        }
+
+        CacheKeysResponse firstKeysResponse() {
+            synchronized (keysResponses) {
+                return keysResponses.isEmpty() ? null : keysResponses.get(0);
+            }
+        }
+
+        CacheScanResponse firstScanResponse() {
+            synchronized (scanResponses) {
+                return scanResponses.isEmpty() ? null : scanResponses.get(0);
+            }
+        }
+
+        CacheTtlResponse firstTtlResponse() {
+            synchronized (ttlResponses) {
+                return ttlResponses.isEmpty() ? null : ttlResponses.get(0);
             }
         }
 
@@ -851,6 +1025,27 @@ class RaftNodeBehaviorReadIndexTest {
         public void sendCacheReadResponse(CacheReadResponse response) {
             synchronized (readResponses) {
                 readResponses.add(response);
+            }
+        }
+
+        @Override
+        public void sendCacheTtlResponse(CacheTtlResponse response) {
+            synchronized (ttlResponses) {
+                ttlResponses.add(response);
+            }
+        }
+
+        @Override
+        public void sendCacheKeysResponse(CacheKeysResponse response) {
+            synchronized (keysResponses) {
+                keysResponses.add(response);
+            }
+        }
+
+        @Override
+        public void sendCacheScanResponse(CacheScanResponse response) {
+            synchronized (scanResponses) {
+                scanResponses.add(response);
             }
         }
 

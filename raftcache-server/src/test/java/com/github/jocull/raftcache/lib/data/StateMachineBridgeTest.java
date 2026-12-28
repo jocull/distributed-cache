@@ -296,6 +296,29 @@ public class StateMachineBridgeTest {
         assertEquals(1L, s.bridge.getLastAppliedIndex());
     }
 
+    @Test
+    void testRetryOfPrePersistPutStaysSuppressedAndDoesNotRevertTheDeadline() {
+        // G8 order-record case: a tokened put, a later un-tokened write, then a
+        // PERSIST. Replaying the original tokened put must stay suppressed by the
+        // mutation record (persist superseded it) -- it must neither revert the
+        // value nor re-impose a TTL.
+        final TimedStateMachine s = new TimedStateMachine();
+        final KeyDataInput tokened = new KeyDataInput("key1",
+                Map.of("value", "value1".getBytes(StandardCharsets.UTF_8)), "token-1");
+        s.commit(new RaftLog<>(new TermIndex(1, 1), tokened));
+        s.commit(new RaftLog<>(new TermIndex(1, 2), expire("key1", 5000L)));
+        s.commit(new RaftLog<>(new TermIndex(1, 3), input("key1", "value2"))); // later write supersedes
+        s.commit(new RaftLog<>(new TermIndex(1, 4), new KeyDataPersistInput("key1")));
+        s.commit(new RaftLog<>(new TermIndex(1, 5), tokened)); // retry of the original put
+
+        s.advanceMillis(6000L); // past the EXPIRE deadline
+        final KeyDataOutput after = s.map.getData("key1")
+                .orElseThrow(() -> new AssertionError("key1 must still be present after PERSIST"));
+        assertArrayEquals("value2".getBytes(StandardCharsets.UTF_8), after.getData().get("value"),
+                "the retried tokened put must not revert the later write");
+        assertEquals(5L, s.bridge.getLastAppliedIndex());
+    }
+
     // ---- FLUSHALL (design/FLUSHALL.md §4) ----
     //
     // The committed flush entry applies as a bulk clear of every key (a per-key event
