@@ -124,9 +124,9 @@ if you want CA pinning, that is a client-side change, not a flag today. Never lo
 or commit the password; it is redacted in all `toString`/log output.
 
 - **One-shot external client CLI (`ClientMain`)** against a running cluster — exact usage line
-  at `ClientMain.java:86-88`; verbs `put | get | delete | expire | bench`
-  (`ClientMain.java:40-51`); exit 0 = resolved, 1 = the verb failed or the `--timeout` budget
-  expired, 2 = config error (`ClientMain.java:61-68`):
+  at `ClientMain.java:100-107`; verbs `put | get | delete | expire | persist | ttl | pttl |
+  exists | keys | scan | bench` (`ClientMain.java:42-62`); exit 0 = resolved, 1 = the verb
+  failed or the `--timeout` budget expired, 2 = config error (`ClientMain.java:74-84`):
 
   ```sh
   java -cp "$CP" com.github.jocull.raftcache.ClientMain \
@@ -277,7 +277,8 @@ following correctly and topology re-derived from the log; `MembershipStage3Test.
 quorum loss / leader-alone behavior on 3-node clusters.
 
 SPECCED, NOT LANDED: there is **no CLI verb for join/leave**. The D track landed the client
-CLI (`ClientMain` — `put | get | delete | expire | bench`, `ClientMain.java:40-51`) but
+CLI (`ClientMain` — `put | get | delete | expire | persist | ttl | pttl | exists | keys |
+scan | bench`, `ClientMain.java:42-62`) but
 deliberately did not surface membership; treat membership changes as a **programmatic, in-JVM**
 capability (tests can already exercise it; an end-to-end process-level add/remove is future
 work).

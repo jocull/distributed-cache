@@ -50,7 +50,8 @@ bin/demo3nodes.sh                  # or PORT_BASE=9201 bin/demo3nodes.sh
 ```
 
 A manual multi-process cluster (three long-lived `NodeMain` processes) and the exact
-`ClientMain` one-shot CLI (`put | get | delete | expire | bench`) are in
+`ClientMain` one-shot CLI (`put | get | delete | expire | persist | ttl | pttl | exists |
+keys | scan | bench`) are in
 `OPERATIONS.md` §1.
 
 **TLS + static password** (off by default; when on, every peer and client must use
