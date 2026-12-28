@@ -48,13 +48,38 @@ import java.util.List;
 import java.util.Map;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.Executor;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.ThreadFactory;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.Function;
 import java.util.function.Supplier;
 import java.util.stream.Collectors;
 
 class RaftNodeBehaviorLeader extends RaftNodeBehavior {
     private final int heartbeatTimeoutMillis = 50;
+
+    /**
+     * KEYS/SCAN enumeration runs here, never on the node executor: a full-keyspace
+     * scan takes hundreds of ms at 100k keys, and the executor is the single thread
+     * driving heartbeats, replication and commit — serving inline stalls all of it
+     * behind one scan (measured: write throughput fell ~15x under a scan storm).
+     * Confirmation still runs on the executor; only the enumeration and the reply
+     * send move off it. Daemon, JVM-shared, small: scans are throughput-tolerant,
+     * and queueing beats spawning a thread per request.
+     */
+    private static final ExecutorService SCAN_EXECUTOR = Executors.newFixedThreadPool(2,
+            new ThreadFactory() {
+                private final AtomicInteger counter = new AtomicInteger();
+
+                @Override
+                public Thread newThread(Runnable runnable) {
+                    final Thread thread = new Thread(runnable, "raft-scan-" + counter.incrementAndGet());
+                    thread.setDaemon(true);
+                    return thread;
+                }
+            });
 
     /**
      * "Branch (b)" laggard trigger (SNAPSHOTS.md stage 5): a follower this far below the
@@ -1757,21 +1782,26 @@ class RaftNodeBehaviorLeader extends RaftNodeBehavior {
                 notLeader.run();
                 return;
             }
-            final com.github.jocull.raftcache.lib.data.KeyScanPage page;
-            try {
-                page = scanner.apply(query);
-            } catch (IllegalArgumentException badQuery) {
-                LOGGER.warn("{} {} — bad query (pattern={}): {} — replying NOT_LEADER (retryable)",
-                        self.getId(), label, pattern, badQuery.getMessage());
-                notLeader.run();
-                return;
-            }
-            final Object response = buildOk.apply(page);
-            if (response instanceof CacheKeysResponse keysResponse) {
-                sender.sendCacheKeysResponse(keysResponse);
-            } else if (response instanceof CacheScanResponse scanResponse) {
-                sender.sendCacheScanResponse(scanResponse);
-            }
+            // Enumeration off the node executor (SCAN_EXECUTOR): the quorum is
+            // confirmed above, so serving from the local view here is sound — only
+            // the O(keyspace) walk and the reply move to the scan pool.
+            CompletableFuture.runAsync(() -> {
+                final com.github.jocull.raftcache.lib.data.KeyScanPage page;
+                try {
+                    page = scanner.apply(query);
+                } catch (IllegalArgumentException badQuery) {
+                    LOGGER.warn("{} {} — bad query (pattern={}): {} — replying NOT_LEADER (retryable)",
+                            self.getId(), label, pattern, badQuery.getMessage());
+                    notLeader.run();
+                    return;
+                }
+                final Object response = buildOk.apply(page);
+                if (response instanceof CacheKeysResponse keysResponse) {
+                    sender.sendCacheKeysResponse(keysResponse);
+                } else if (response instanceof CacheScanResponse scanResponse) {
+                    sender.sendCacheScanResponse(scanResponse);
+                }
+            }, SCAN_EXECUTOR);
         });
     }
 
