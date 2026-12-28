@@ -187,6 +187,27 @@ public class PartitionMap {
     }
 
     /**
+     * The remaining time-to-live of {@code key} against this map's clock: {@code -2}
+     * when the key is absent or already expired, {@code -1} when it has no expiration,
+     * else the remaining milliseconds (&ge; 0). Computed at call time, so a caller
+     * serving a read answers with the deadline as of the serve, not of the write.
+     */
+    public long ttlMillis(String key) {
+        if (key == null) {
+            throw new IllegalArgumentException("key must not be null");
+        }
+        final Optional<DataVersion> entry = partitionMap.get(getPartitionForKey(key)).getEntry(key);
+        if (entry.isEmpty()) {
+            return -2L;
+        }
+        final long expiresAt = entry.get().getExpiresAtEpochMillis();
+        if (expiresAt == DataVersion.NO_EXPIRY) {
+            return -1L;
+        }
+        return Math.max(0L, expiresAt - clock.millis());
+    }
+
+    /**
      * Applies a PERSIST to {@code input.getKey()} -- its expiration is cleared, so the
      * entry no longer expires. A PERSIST is a mutation of the key: it supersedes every
      * earlier effect on it (a retry of a pre-persist write must stay a no-op).

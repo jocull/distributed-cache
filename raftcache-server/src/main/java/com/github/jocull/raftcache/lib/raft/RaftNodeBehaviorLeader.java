@@ -19,6 +19,8 @@ import com.github.jocull.raftcache.lib.raft.messages.CacheFlushRequest;
 import com.github.jocull.raftcache.lib.raft.messages.CachePutRequest;
 import com.github.jocull.raftcache.lib.raft.messages.CacheReadRequest;
 import com.github.jocull.raftcache.lib.raft.messages.CacheReadResponse;
+import com.github.jocull.raftcache.lib.raft.messages.CacheTtlRequest;
+import com.github.jocull.raftcache.lib.raft.messages.CacheTtlResponse;
 import com.github.jocull.raftcache.lib.raft.messages.CacheStatus;
 import com.github.jocull.raftcache.lib.raft.messages.CacheWriteResponse;
 import com.github.jocull.raftcache.lib.raft.messages.InstallSnapshot;
@@ -1657,6 +1659,50 @@ class RaftNodeBehaviorLeader extends RaftNodeBehavior {
                         }
                     }
                 });
+    }
+
+    /**
+     * TTL/PTTL: the leader answers the remaining TTL computed against its own
+     * state machine's clock ({@link RaftNode#cacheTtlReader()}), after the same
+     * read-index quorum confirmation a read gets — no log entry, no pin. The
+     * reads-via-Raft opt-out ({@code -Dnode.readIndex=false}) has no pinned TTL
+     * view, so TTL fails closed with the retryable NOT_LEADER shape there.
+     */
+    @Override
+    public void onCacheTtl(NodeConnectionOutbound sender, CacheTtlRequest request) {
+        final String key = request.getKey();
+        if (catchUpPending()) {
+            LOGGER.debug("{} CacheTtl (key={}) arrived before the takeover catch-up settled — chaining behind it",
+                    self.getId(), key);
+            catchUp.whenComplete((ignored, error) -> onCacheTtl(sender, request));
+            return;
+        }
+        final Function<String, Long> ttlReader = self.cacheTtlReader();
+        if (!self.readIndex() || ttlReader == null) {
+            LOGGER.warn("{} CacheTtl (key={}) — no read-index TTL view installed — replying NOT_LEADER (retryable)",
+                    self.getId(), key);
+            sender.sendCacheTtlResponse(new CacheTtlResponse(request, CacheStatus.NOT_LEADER,
+                    CacheTtlResponse.NO_KEY, null));
+            return;
+        }
+        confirmReadQuorum(Instant.now()).whenComplete((confirmed, error) -> {
+            if (!Boolean.TRUE.equals(confirmed)) {
+                LOGGER.warn("{} CacheTtl (key={}) — confirmation round failed — replying NOT_LEADER (retryable)",
+                        self.getId(), key);
+                sender.sendCacheTtlResponse(new CacheTtlResponse(request, CacheStatus.NOT_LEADER,
+                        CacheTtlResponse.NO_KEY, null));
+                return;
+            }
+            final Long remaining = ttlReader.apply(key);
+            if (remaining == null) {
+                LOGGER.warn("{} CacheTtl (key={}) — TTL reader returned null — replying NOT_LEADER (retryable)",
+                        self.getId(), key);
+                sender.sendCacheTtlResponse(new CacheTtlResponse(request, CacheStatus.NOT_LEADER,
+                        CacheTtlResponse.NO_KEY, null));
+                return;
+            }
+            sender.sendCacheTtlResponse(new CacheTtlResponse(request, CacheStatus.OK, remaining, null));
+        });
     }
 
     // FLUSHALL (2026-12-07): the leader's flush verb — the SAME commit path as the key

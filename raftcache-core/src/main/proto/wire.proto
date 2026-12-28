@@ -313,6 +313,22 @@ message CachePersistRequest {
   KeyDataPersistInput payload    = 2;
 }
 
+// TTL: remaining time-to-live, computed by the leader against its own clock at
+// the resolved read position (-2 = no such key, -1 = no expiry, else remaining
+// milliseconds >= 0). A read verb like CacheReadRequest, not a write: it rides
+// the read-index confirmation and never touches the log.
+message CacheTtlRequest {
+  string request_id = 1;
+  string key        = 2;
+}
+
+message CacheTtlResponse {
+  string        request_id       = 1;   // Response base: echoes the request's id
+  int64         remaining_millis = 2;   // -2 no key, -1 no expiry, else remaining ms >= 0
+  CacheStatus   status           = 3;   // NOT_LEADER = the payload carries no meaning
+  NodeAddress   leader_hint      = 4;   // additive and optional, mirroring CacheReadResponse
+}
+
 // Flush (FLUSHALL, 2026-12-07): the empty marker payload — the state machine
 // needs nothing else to clear (FLUSHALL.md §3).
 message CacheFlushRequest {
@@ -488,9 +504,10 @@ message Acknowledgement {
 // (2026-11-27); 22 (cache_flush_request) by FLUSHALL (2026-12-07);
 // 23–24 (failover_request/failover_response) by FAILOVER (2026-12-08);
 // 25–26 (log_fetch_request/log_fetch_response) by LEADER-CATCHUP (2026-12-21,
-// LEADER-CATCHUP-SPEC.md); 27 (cache_persist_request) by PERSIST.
+// LEADER-CATCHUP-SPEC.md); 27 (cache_persist_request) by PERSIST;
+// 28–29 (cache_ttl_request/cache_ttl_response) by TTL/PTTL.
 // To add a new wire message later: append a new variant with the next unused
-// number (1–27 are already allocated).
+// number (1–29 are already allocated).
 message WireMessage {
   oneof message {
     AcknowledgeEntries        acknowledge_entries         = 1;
@@ -538,5 +555,9 @@ message WireMessage {
     // PERSIST: the TTL-clear verb — the next unused number after the
     // LEADER-CATCHUP append, per the same append-only rule.
     CachePersistRequest       cache_persist_request       = 27;
+    // TTL/PTTL: the server-computed remaining-TTL read verb — the next unused
+    // numbers after the PERSIST append, per the same append-only rule.
+    CacheTtlRequest           cache_ttl_request           = 28;
+    CacheTtlResponse          cache_ttl_response          = 29;
   }
 }

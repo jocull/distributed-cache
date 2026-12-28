@@ -83,7 +83,7 @@ import java.util.UUID;
  * package-private wire-reconstruction factories on {@code Request}/{@code StateRequest}.
  */
 public final class WireCodec {
-    private static final int FRAME_VARIANTS = 27;
+    private static final int FRAME_VARIANTS = 29;
 
     private WireCodec() {
     }
@@ -156,6 +156,10 @@ public final class WireCodec {
         roundTrip(new CacheDeleteRequest(new KeyDataDeleteInput("warm")));
         roundTrip(new CacheExpireRequest(new KeyDataExpireInput("warm", Duration.ofMillis(1))));
         roundTrip(new CachePersistRequest(new KeyDataPersistInput("warm")));
+        roundTrip(new CacheTtlRequest("warm"));
+        roundTrip(new CacheTtlResponse(new Request(), CacheStatus.OK, 1234L, new NodeAddress("loopback:1")));
+        roundTrip(new CacheTtlResponse(new Request(), CacheStatus.NOT_LEADER, CacheTtlResponse.NO_KEY,
+                new NodeAddress("loopback:3")));
         roundTrip(new CacheReadRequest("warm"));
         roundTrip(new CacheWriteResponse(new Request(), CacheStatus.OK, new NodeAddress("loopback:1")));
         roundTrip(new CacheReadResponse(new Request(), true,
@@ -265,6 +269,12 @@ public final class WireCodec {
         if (message instanceof CachePersistRequest) {
             return WireMessage.newBuilder().setCachePersistRequest(toProto((CachePersistRequest) message)).build().toByteArray();
         }
+        if (message instanceof CacheTtlRequest) {
+            return WireMessage.newBuilder().setCacheTtlRequest(toProto((CacheTtlRequest) message)).build().toByteArray();
+        }
+        if (message instanceof CacheTtlResponse) {
+            return WireMessage.newBuilder().setCacheTtlResponse(toProto((CacheTtlResponse) message)).build().toByteArray();
+        }
         if (message instanceof CacheReadRequest) {
             return WireMessage.newBuilder().setCacheReadRequest(toProto((CacheReadRequest) message)).build().toByteArray();
         }
@@ -352,6 +362,10 @@ public final class WireCodec {
                 return fromProto(message.getCacheExpireRequest());
             case CACHE_PERSIST_REQUEST:
                 return fromProto(message.getCachePersistRequest());
+            case CACHE_TTL_REQUEST:
+                return fromProto(message.getCacheTtlRequest());
+            case CACHE_TTL_RESPONSE:
+                return fromProto(message.getCacheTtlResponse());
             case CACHE_READ_REQUEST:
                 return fromProto(message.getCacheReadRequest());
             case CACHE_WRITE_RESPONSE:
@@ -799,6 +813,36 @@ public final class WireCodec {
 
     private static CachePersistRequest fromProto(com.github.jocull.raftcache.lib.raft.messages.proto.CachePersistRequest request) {
         return new CachePersistRequest(UUID.fromString(request.getRequestId()), fromProto(request.getPayload()));
+    }
+
+    private static com.github.jocull.raftcache.lib.raft.messages.proto.CacheTtlRequest toProto(CacheTtlRequest request) {
+        return com.github.jocull.raftcache.lib.raft.messages.proto.CacheTtlRequest.newBuilder()
+                .setRequestId(request.getRequestId().toString())
+                .setKey(request.getKey())
+                .build();
+    }
+
+    private static com.github.jocull.raftcache.lib.raft.messages.proto.CacheTtlResponse toProto(CacheTtlResponse response) {
+        com.github.jocull.raftcache.lib.raft.messages.proto.CacheTtlResponse.Builder builder =
+                com.github.jocull.raftcache.lib.raft.messages.proto.CacheTtlResponse.newBuilder()
+                        .setRequestId(response.getRequestId().toString())
+                        .setRemainingMillis(response.getRemainingMillis())
+                        .setStatus(toProto(response.getStatus()));
+        if (response.getLeaderHint() != null) {
+            builder.setLeaderHint(toProto(response.getLeaderHint()));
+        }
+        return builder.build();
+    }
+
+    private static CacheTtlRequest fromProto(com.github.jocull.raftcache.lib.raft.messages.proto.CacheTtlRequest request) {
+        return new CacheTtlRequest(UUID.fromString(request.getRequestId()), request.getKey());
+    }
+
+    private static CacheTtlResponse fromProto(com.github.jocull.raftcache.lib.raft.messages.proto.CacheTtlResponse response) {
+        return new CacheTtlResponse(new Request(UUID.fromString(response.getRequestId())),
+                fromProto(response.getStatus()),
+                response.getRemainingMillis(),
+                response.hasLeaderHint() ? fromProto(response.getLeaderHint()) : null);
     }
 
     private static CacheFlushRequest fromProto(com.github.jocull.raftcache.lib.raft.messages.proto.CacheFlushRequest request) {

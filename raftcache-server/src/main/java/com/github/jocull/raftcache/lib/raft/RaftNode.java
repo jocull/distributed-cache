@@ -226,6 +226,25 @@ public interface RaftNode {
     }
 
     /**
+     * Supplies this node's remaining-TTL view for remote TTL/PTTL reads: a function of
+     * key to {@code -2} (absent/expired), {@code -1} (no expiration), or the remaining
+     * milliseconds. The facade wires it to the state machine's clock, so the answer is
+     * computed by the serving leader against its own clock at serve time.
+     *
+     * <p>Only the leader's TTL handler consults it, after the read-index confirmation
+     * round, mirroring {@link #cacheReader()}. A leader whose reader is {@code null}
+     * replies NOT_LEADER (retryable), never a fabricated TTL.
+     */
+    default void setCacheTtlReader(Function<String, Long> cacheTtlReader) {
+        // Intentionally empty: see above.
+    }
+
+    /** The TTL reader installed via {@link #setCacheTtlReader(Function)}, or {@code null}. */
+    default Function<String, Long> cacheTtlReader() {
+        return null;
+    }
+
+    /**
      * READ-INDEX (design/READ-INDEX-SPEC.md §5.5): whether the leader serves remote reads by a
      * fresh quorum-confirmation round + a local-state serve ({@link #cacheReader()}) instead of
      * the reads-via-Raft log-entry path (JEPSEN.md §6). The round proves, after the read

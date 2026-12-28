@@ -91,6 +91,8 @@ class RaftNodeImpl implements RaftNode {
     // AFTER the read entry committed and applied (reads-via-Raft, JEPSEN.md §6).
     private volatile Function<String, Object> cacheReader = null;
 
+    private volatile Function<String, Long> cacheTtlReader = null;
+
     // Auto-reconnect (transport liveness) policy, design/AUTO-RECONNECT-SPEC.md §5.4.
     // ON BY DEFAULT (A5): not-live links (dead, ack-stale beyond NOT_LIVE_PERIOD, or
     // stuck-handshake) are evicted so they can be replaced and re-dialed — a healed split
@@ -1287,6 +1289,16 @@ class RaftNodeImpl implements RaftNode {
     @Override
     public Function<String, Object> cacheReader() {
         return cacheReader;
+    }
+
+    @Override
+    public void setCacheTtlReader(Function<String, Long> cacheTtlReader) {
+        this.cacheTtlReader = cacheTtlReader;
+    }
+
+    @Override
+    public Function<String, Long> cacheTtlReader() {
+        return cacheTtlReader;
     }
 
     @Override

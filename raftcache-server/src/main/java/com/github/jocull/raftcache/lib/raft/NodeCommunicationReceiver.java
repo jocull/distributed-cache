@@ -40,6 +40,8 @@ public interface NodeCommunicationReceiver {
 
     void onCacheRead(NodeConnectionOutbound sender, CacheReadRequest request);
 
+    void onCacheTtl(NodeConnectionOutbound sender, CacheTtlRequest request);
+
     // FAILOVER (2026-12-08, design/FAILOVER.md): operator-initiated leader handover —
     // the receiving node triggers its own pre-vote round (the sane-default election).
     void onFailoverRequest(NodeConnectionOutbound sender, FailoverRequest request);

@@ -226,6 +226,42 @@ class RemoteCacheClientTest {
         }
     }
 
+    // t15 — ttl/pttl/exists: server-computed remaining TTL against the shared MutableClock
+
+    @Test
+    void t15_ttlPttlAndExistsFollowTheClusterClock() {
+        final MutableClock clock = new MutableClock(Instant.EPOCH);
+        try (ClusterKit kit = new ClusterKit(clock)) {
+            final RaftNode leader = kit.awaitLeader("No leader up after cluster build", WAIT, UNIT);
+            final int leaderIdx = kit.indexOf(leader);
+            try (RemoteCacheClient client = new RemoteCacheClient(allAddresses(kit))) {
+                assertEquals(-2L, client.pttl("absent").join(), "absent key: PTTL -2");
+                assertEquals(-2L, client.ttl("absent").join(), "absent key: TTL -2");
+                assertFalse(client.exists("absent").join(), "absent key does not exist");
+
+                client.put("no-ttl", data()).join();
+                assertEquals(-1L, client.pttl("no-ttl").join(), "no-TTL key: PTTL -1");
+                assertEquals(-1L, client.ttl("no-ttl").join(), "no-TTL key: TTL -1");
+                assertTrue(client.exists("no-ttl").join(), "a put key exists");
+
+                client.put("aging", data()).join();
+                client.expire("aging", Duration.ofMillis(2000L)).join();
+                final long index = kit.cache(leaderIdx).getLastAppliedIndex();
+                kit.awaitAppliedAll(index, "expire must converge on every node", WAIT, UNIT);
+                assertEquals(2000L, client.pttl("aging").join(), "full TTL remains at apply time");
+                assertEquals(2L, client.ttl("aging").join());
+
+                clock.advanceMillis(500L);
+                assertEquals(1500L, client.pttl("aging").join(), "PTTL counts down with the clock");
+                assertEquals(1L, client.ttl("aging").join(), "TTL floors to whole seconds");
+
+                clock.advanceMillis(1500L); // now == deadline
+                assertEquals(-2L, client.pttl("aging").join(), "expired key: PTTL -2");
+                assertFalse(client.exists("aging").join(), "expired key does not exist");
+            }
+        }
+    }
+
     // t5 — construction & argument contract
 
     @Test

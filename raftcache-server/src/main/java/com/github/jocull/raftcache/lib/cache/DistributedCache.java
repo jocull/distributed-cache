@@ -87,6 +87,7 @@ public class DistributedCache implements AutoCloseable {
                     // answered from THIS facade's PartitionMap, exactly like
                     // {@link #get(String)} does in-process.
                     node.setCacheReader(key -> partitionMap.getData(key).orElse(null));
+                    node.setCacheTtlReader(partitionMap::ttlMillis);
                 });
     }
 
@@ -175,6 +176,18 @@ public class DistributedCache implements AutoCloseable {
             throw new IllegalArgumentException("key must not be null");
         }
         return partitionMap.getData(key);
+    }
+
+    /**
+     * The remaining time-to-live of {@code key} in this cache's local view, against
+     * the state machine's clock: {@code -2} when absent or expired, {@code -1} when
+     * the key has no expiration, else the remaining milliseconds.
+     */
+    public long ttlMillis(String key) {
+        if (key == null) {
+            throw new IllegalArgumentException("key must not be null");
+        }
+        return partitionMap.ttlMillis(key);
     }
 
     /**

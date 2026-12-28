@@ -48,6 +48,16 @@ public interface NodeCommunicationSender {
 
     CompletableFuture<CacheReadResponse> sendCacheRead(CacheReadRequest request);
 
+    // Default so test doubles that only exercise raft verbs still compile; the
+    // production outbound overrides it with the correlated send.
+    default CompletableFuture<CacheTtlResponse> sendCacheTtl(CacheTtlRequest request) {
+        throw new UnsupportedOperationException("sendCacheTtl is not implemented by this sender");
+    }
+
+    default void sendCacheTtlResponse(CacheTtlResponse response) {
+        throw new UnsupportedOperationException("sendCacheTtlResponse is not implemented by this sender");
+    }
+
     void sendCacheWriteResponse(CacheWriteResponse response);
 
     void sendCacheReadResponse(CacheReadResponse response);

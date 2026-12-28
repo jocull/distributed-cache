@@ -17,6 +17,8 @@ import com.github.jocull.raftcache.lib.raft.messages.CachePersistRequest;
 import com.github.jocull.raftcache.lib.raft.messages.CachePutRequest;
 import com.github.jocull.raftcache.lib.raft.messages.CacheReadRequest;
 import com.github.jocull.raftcache.lib.raft.messages.CacheReadResponse;
+import com.github.jocull.raftcache.lib.raft.messages.CacheTtlRequest;
+import com.github.jocull.raftcache.lib.raft.messages.CacheTtlResponse;
 import com.github.jocull.raftcache.lib.raft.messages.CacheStatus;
 import com.github.jocull.raftcache.lib.raft.messages.CacheWriteResponse;
 import com.github.jocull.raftcache.lib.raft.messages.FailoverRequest;
@@ -452,6 +454,99 @@ public final class RemoteCacheClient implements AutoCloseable {
             }
         }
         return null;
+    }
+
+    /**
+     * Whether {@code key} exists (present and not expired) at the resolved read
+     * position. Derived from {@link #get(String)}: an absent or expired key is an
+     * empty result, so this is exactly as strongly consistent as a read.
+     */
+    public CompletableFuture<Boolean> exists(String key) {
+        if (key == null) {
+            throw new IllegalArgumentException("key must not be null");
+        }
+        return get(key).thenApply(Optional::isPresent);
+    }
+
+    /**
+     * The remaining TTL of {@code key} in seconds, computed by the leader against
+     * its own clock after the read-index confirmation round: {@code -2} when the
+     * key is absent or expired, {@code -1} when it has no expiration, else the
+     * remaining whole seconds. The rotation and failure semantics are the same as
+     * {@link #get(String)}.
+     */
+    public CompletableFuture<Long> ttl(String key) {
+        return pttl(key).thenApply(remaining -> remaining < 0 ? remaining : Math.floorDiv(remaining, 1000L));
+    }
+
+    /**
+     * The remaining TTL of {@code key} in milliseconds, computed by the leader
+     * against its own clock: {@code -2} when the key is absent or expired,
+     * {@code -1} when it has no expiration, else the remaining milliseconds.
+     */
+    public CompletableFuture<Long> pttl(String key) {
+        if (key == null) {
+            throw new IllegalArgumentException("key must not be null");
+        }
+        checkOpen();
+        final List<NodeAddress> candidates = new ArrayList<>(bootstrap.size());
+        final NodeAddress leader = currentLeader.get();
+        if (leader != null) {
+            candidates.add(leader);
+        }
+        for (final NodeAddress candidate : bootstrap) {
+            if (!candidates.contains(candidate)) {
+                candidates.add(candidate);
+            }
+        }
+        return attemptTtl(key, candidates, new HashSet<>(), null);
+    }
+
+    private CompletableFuture<Long> attemptTtl(String key, List<NodeAddress> candidates,
+                                               Set<NodeAddress> tried, RuntimeException lastFailure) {
+        final NodeAddress target = nextUntried(candidates, tried);
+        if (target == null) {
+            return CompletableFuture.failedFuture(lastFailure != null
+                    ? lastFailure
+                    : new NoLeaderException("No candidate node to serve the TTL of " + key + " — retry"));
+        }
+        return ttlHop(key, candidates, target, tried, lastFailure);
+    }
+
+    private CompletableFuture<Long> ttlHop(String key, List<NodeAddress> candidates,
+                                           NodeAddress target, Set<NodeAddress> tried,
+                                           RuntimeException lastFailure) {
+        tried.add(target);
+        final CompletableFuture<Response> sent;
+        try {
+            sent = sendTo(target, new CacheTtlRequest(key));
+        } catch (RuntimeException dialFailure) {
+            LOGGER.debug("TTL of {} to {} failed the dial ({}); rotating to the next candidate",
+                    key, target, dialFailure.toString());
+            return attemptTtl(key, candidates, tried, dialFailure);
+        }
+        return sent.handle((response, failure) -> {
+            if (failure == null) {
+                final CacheTtlResponse reply = (CacheTtlResponse) response;
+                if (reply.isNotLeader()) {
+                    abandonLeaderIf(target);
+                    final NodeAddress hint = reply.getLeaderHint();
+                    if (hint != null && !tried.contains(hint)) {
+                        currentLeader.set(hint);
+                        return ttlHop(key, candidates, hint, tried, lastFailure);
+                    }
+                    return attemptTtl(key, candidates, tried, new NoLeaderException(
+                            "Node " + target + " refused the TTL of " + key
+                                    + " (not the leader) — a leader may be electing; retry"));
+                }
+                return CompletableFuture.completedFuture(reply.getRemainingMillis());
+            }
+            abandonLeaderIf(target);
+            if (terminalCause(failure) instanceof TimeoutException) {
+                dropSide(target);
+            }
+            return attemptTtl(key, candidates, tried, unwrap(failure));
+        }).thenCompose(stage -> stage);
     }
 
     /**

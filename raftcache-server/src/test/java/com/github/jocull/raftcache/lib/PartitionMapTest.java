@@ -475,6 +475,29 @@ public class PartitionMapTest {
     }
 
     @Test
+    void testTtlMillisCountsDownAgainstTheMapClock() {
+        final MutableClock clock = new MutableClock(Instant.EPOCH);
+        final PartitionMap pm = new PartitionMap(eventBus, 256, clock);
+
+        assertEquals(-2L, pm.ttlMillis("absent"), "An absent key has no TTL to report");
+        pm.setData(input("no-ttl", "v1"));
+        assertEquals(-1L, pm.ttlMillis("no-ttl"), "A key without a TTL reports -1");
+
+        pm.setData(input("aging", "v1"));
+        pm.expireData(new KeyDataExpireInput("aging", Duration.ofMillis(2000L)));
+        assertEquals(2000L, pm.ttlMillis("aging"), "Just after EXPIRE the full TTL remains");
+        clock.advanceMillis(500L);
+        assertEquals(1500L, pm.ttlMillis("aging"), "The TTL counts down with the clock");
+        clock.advanceMillis(1500L); // now == deadline
+        assertEquals(-2L, pm.ttlMillis("aging"), "An expired key reports as absent");
+
+        pm.setData(input("persisted", "v1"));
+        pm.expireData(new KeyDataExpireInput("persisted", Duration.ofMillis(2000L)));
+        pm.persistData(new KeyDataPersistInput("persisted"));
+        assertEquals(-1L, pm.ttlMillis("persisted"), "A persisted key reports no TTL");
+    }
+
+    @Test
     void testExpireOfAbsentKeyIsANoOpAtTheMapLevel() {
         final MutableClock clock = new MutableClock(Instant.EPOCH);
         final PartitionMap pm = new PartitionMap(eventBus, 256, clock);

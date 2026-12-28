@@ -18,6 +18,8 @@ import com.github.jocull.raftcache.lib.raft.messages.CachePutRequest;
 import com.github.jocull.raftcache.lib.raft.messages.CacheReadRequest;
 import com.github.jocull.raftcache.lib.raft.messages.CacheReadResponse;
 import com.github.jocull.raftcache.lib.raft.messages.CacheStatus;
+import com.github.jocull.raftcache.lib.raft.messages.CacheTtlRequest;
+import com.github.jocull.raftcache.lib.raft.messages.CacheTtlResponse;
 import com.github.jocull.raftcache.lib.raft.messages.CacheWriteResponse;
 import com.github.jocull.raftcache.lib.raft.messages.ClusterOperation;
 import com.github.jocull.raftcache.lib.raft.messages.FailoverRequest;
@@ -478,14 +480,14 @@ class WireSerializationTest {
 
     @Test
     void closedWireSetMatchesTheEnvelopeVariants() throws Exception {
-        // (1) The envelope is a closed set of exactly 27 variants, field numbers 1..27 —
+        // (1) The envelope is a closed set of exactly 29 variants, field numbers 1..29 —
         // this pin freezes the numbering a cross-language sender (the Task 2 client)
         // would rely on. 22 (cache_flush_request) was added by FLUSHALL (2026-12-07);
         // 23/24 (failover_request/failover_response) by FAILOVER (2026-12-08);
         // 25/26 (log_fetch_request/log_fetch_response) by LEADER-CATCHUP (2026-12-21);
-        // 27 (cache_persist_request) by PERSIST.
+        // 27 (cache_persist_request) by PERSIST; 28/29 (cache_ttl_request/response) by TTL/PTTL.
         WireMessage.MessageCase[] variants = WireMessage.MessageCase.values();
-        assertEquals(28, variants.length, "MESSAGE_NOT_SET + 27 frozen variants");
+        assertEquals(30, variants.length, "MESSAGE_NOT_SET + 29 frozen variants");
         Map<WireMessage.MessageCase, Integer> expected = new java.util.EnumMap<>(WireMessage.MessageCase.class);
         expected.put(WireMessage.MessageCase.ACKNOWLEDGE_ENTRIES, 1);
         expected.put(WireMessage.MessageCase.ANNOUNCE_CLUSTER_TOPOLOGY, 2);
@@ -514,7 +516,9 @@ class WireSerializationTest {
         expected.put(WireMessage.MessageCase.LOG_FETCH_REQUEST, 25);
         expected.put(WireMessage.MessageCase.LOG_FETCH_RESPONSE, 26);
         expected.put(WireMessage.MessageCase.CACHE_PERSIST_REQUEST, 27);
-        assertEquals(27, expected.size());
+        expected.put(WireMessage.MessageCase.CACHE_TTL_REQUEST, 28);
+        expected.put(WireMessage.MessageCase.CACHE_TTL_RESPONSE, 29);
+        assertEquals(29, expected.size());
         for (WireMessage.MessageCase variant : variants) {
             if (variant == WireMessage.MessageCase.MESSAGE_NOT_SET) {
                 continue;
@@ -551,6 +555,9 @@ class WireSerializationTest {
                 new CacheDeleteRequest(new KeyDataDeleteInput("k")),
                 new CacheExpireRequest(new KeyDataExpireInput("k", Duration.ofSeconds(30))),
                 new CachePersistRequest(new KeyDataPersistInput("k")),
+                new CacheTtlRequest("k"),
+                new CacheTtlResponse(new StateRequest(), CacheStatus.OK, 1234L, null),
+                new CacheTtlResponse(new StateRequest(), CacheStatus.NOT_LEADER, CacheTtlResponse.NO_KEY, null),
                 // FLUSHALL (2026-12-07): the empty-marker verb frame (variant 22).
                 new CacheFlushRequest(new KeyDataFlushInput()),
                 new CacheReadRequest("k"),
@@ -589,13 +596,16 @@ class WireSerializationTest {
                 new LogFetchResponse(new LogFetchRequest(new TermIndex(1, 41), new TermIndex(2, 45)), false,
                         List.of(), new TermIndex(2, 40), new byte[]{1, 2, 3}, 40L),
                 // PERSIST: the TTL-clear verb (variant 27).
-                new CachePersistRequest(new KeyDataPersistInput("k")))) {
+                new CachePersistRequest(new KeyDataPersistInput("k")),
+                // TTL/PTTL: the server-computed remaining-TTL read verb (variants 28/29).
+                new CacheTtlRequest("k"),
+                new CacheTtlResponse(new CacheTtlRequest("k"), CacheStatus.OK, 1234L, null))) {
             Object back = WireCodec.deserialize(WireCodec.serialize(frame));
             assertEquals(frame.getClass(), back.getClass(),
                     frame.getClass().getName() + " must round-trip to its exact class");
-            // The envelope's type tag must be a valid frozen variant (no drift outside 1..27).
+            // The envelope's type tag must be a valid frozen variant (no drift outside 1..29).
             int number = WireMessage.parseFrom(WireCodec.serialize(frame)).getMessageCase().getNumber();
-            assertTrue(number >= 1 && number <= 27,
+            assertTrue(number >= 1 && number <= 29,
                     frame.getClass().getName() + " must carry a valid envelope tag, got " + number);
         }
         // The 1:1 wire value mapping pins (field values, not just the class): the request's

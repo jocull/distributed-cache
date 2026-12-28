@@ -232,6 +232,10 @@ class NodeConnectionOutboundImpl implements NodeConnectionOutbound {
             receiverProvider.run(receiver -> receiver.onCacheRead(this, (CacheReadRequest) message));
             return;
         }
+        if (message instanceof CacheTtlRequest) {
+            receiverProvider.run(receiver -> receiver.onCacheTtl(this, (CacheTtlRequest) message));
+            return;
+        }
         // FAILOVER (2026-12-08): the operator-initiated handover verb — same pre-introduction
         // lane as the other client verbs.
         if (message instanceof FailoverRequest) {
@@ -244,6 +248,10 @@ class NodeConnectionOutboundImpl implements NodeConnectionOutbound {
         }
         if (message instanceof CacheReadResponse) {
             receiverProvider.run(receiver -> requests.completeRequest((CacheReadResponse) message));
+            return;
+        }
+        if (message instanceof CacheTtlResponse) {
+            receiverProvider.run(receiver -> requests.completeRequest((CacheTtlResponse) message));
             return;
         }
         if (message instanceof FailoverResponse) {
@@ -452,6 +460,18 @@ class NodeConnectionOutboundImpl implements NodeConnectionOutbound {
 
     @Override
     public void sendCacheReadResponse(CacheReadResponse response) {
+        send(response);
+    }
+
+    @Override
+    public CompletableFuture<CacheTtlResponse> sendCacheTtl(CacheTtlRequest request) {
+        final CompletableFuture<CacheTtlResponse> response = requests.getRequestFuture(request, CacheTtlResponse.class);
+        send(request);
+        return response;
+    }
+
+    @Override
+    public void sendCacheTtlResponse(CacheTtlResponse response) {
         send(response);
     }
 

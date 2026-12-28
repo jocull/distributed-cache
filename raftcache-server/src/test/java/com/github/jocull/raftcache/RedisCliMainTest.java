@@ -217,10 +217,30 @@ class RedisCliMainTest {
                 () -> "persisted key must survive its former TTL; stderr: " + survived.stderr);
         assertEquals("persist-value\n", survived.stdout);
 
+        // TTL/PTTL/EXISTS: server-computed against the leader's clock
+        Result ttlSet = run("--servers", servers, "SET", "cli-ttlq", "ttlq-value");
+        assertEquals(0, ttlSet.exit, () -> "SET cli-ttlq; stderr: " + ttlSet.stderr);
+        assertEquals("(integer) -1\n", run("--servers", servers, "TTL", "cli-ttlq").stdout,
+                "a fresh key has no TTL");
+        Result ttlExpire = run("--servers", servers, "EXPIRE", "cli-ttlq", "30");
+        assertEquals(0, ttlExpire.exit, () -> "EXPIRE cli-ttlq; stderr: " + ttlExpire.stderr);
+        Result ttlQuery = run("--servers", servers, "TTL", "cli-ttlq");
+        assertEquals(0, ttlQuery.exit, () -> "TTL exit " + ttlQuery.exit + "; stderr: " + ttlQuery.stderr);
+        final long ttlSeconds = Long.parseLong(ttlQuery.stdout.replace("(integer) ", "").trim());
+        assertTrue(ttlSeconds >= 29 && ttlSeconds <= 30, "TTL just after EXPIRE 30 must be 29..30, was " + ttlSeconds);
+        Result pttl = run("--servers", servers, "PTTL", "cli-ttlq");
+        final long pttlMillis = Long.parseLong(pttl.stdout.replace("(integer) ", "").trim());
+        assertTrue(pttlMillis >= 29_000 && pttlMillis <= 30_000,
+                "PTTL just after EXPIRE 30 must be 29000..30000, was " + pttlMillis);
+        assertEquals("(integer) 1\n", run("--servers", servers, "EXISTS", "cli-ttlq").stdout);
+        assertEquals("(integer) 0\n", run("--servers", servers, "EXISTS", "cli-absent-ttl").stdout);
+        assertEquals("(integer) -2\n", run("--servers", servers, "TTL", "cli-absent-ttl").stdout);
+
         // HELP lists the surface
         Result help = run("--servers", servers, "HELP");
         assertEquals(0, help.exit, () -> "HELP exit " + help.exit + "; stderr: " + help.stderr);
-        for (final String expected : List.of("PING", "ECHO", "SET", "GET", "DEL", "EXPIRE", "PERSIST", "FLUSHALL",
+        for (final String expected : List.of("PING", "ECHO", "SET", "GET", "DEL", "EXPIRE", "PERSIST",
+                "TTL", "PTTL", "EXISTS", "FLUSHALL",
                 "INFO", "CLUSTER INFO", "CLUSTER NODES", "BENCH", "HELP", "QUIT / EXIT")) {
             assertTrue(help.stdout.contains(expected), "HELP must name '" + expected + "'; was: " + help.stdout);
         }
