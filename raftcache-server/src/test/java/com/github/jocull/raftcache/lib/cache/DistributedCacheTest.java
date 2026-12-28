@@ -5,6 +5,7 @@ import com.github.jocull.raftcache.lib.communication.KeyDataInput;
 import com.github.jocull.raftcache.lib.communication.KeyDataOutput;
 import com.github.jocull.raftcache.lib.data.PartitionMap;
 import com.github.jocull.raftcache.lib.event.EventBus;
+import com.github.jocull.raftcache.lib.event.EventSubscriber;
 import com.github.jocull.raftcache.lib.raft.NodeStates;
 import com.github.jocull.raftcache.lib.raft.RaftLog;
 import com.github.jocull.raftcache.lib.raft.RaftManager;
@@ -18,6 +19,7 @@ import org.junit.jupiter.params.provider.Arguments;
 import org.junit.jupiter.params.provider.MethodSource;
 
 import java.nio.charset.StandardCharsets;
+import java.util.ArrayList;
 import java.time.Duration;
 import java.time.Instant;
 import java.util.Comparator;
@@ -357,6 +359,66 @@ public class DistributedCacheTest {
                 clusterClock.advanceMillis(2100L);
                 assertTrue(cache.get("single-ttl-key").isEmpty(),
                         "Key must read absent once its deadline has passed, on the single-node cluster");
+            }
+        }
+    }
+
+    // The scheduled sweeper: expired entries are read as absent immediately (lazy),
+    // but the sweeper must physically drop them (a DeleteDataEvent per removal) so
+    // expired keys do not accumulate for the life of the process.
+    @Test
+    void testScheduledSweepPhysicallyDropsExpiredEntries() {
+        final InMemoryTopologyDiscovery inMemoryTopologyDiscovery = new InMemoryTopologyDiscovery();
+        final MutableClock clusterClock = new MutableClock(Instant.EPOCH);
+        final EventBus mapEventBus = new EventBus();
+        final PartitionMap partitionMap = new PartitionMap(mapEventBus, 4, clusterClock);
+        final List<String> sweptKeys = java.util.Collections.synchronizedList(new java.util.ArrayList<>());
+        mapEventBus.subscribe(new EventSubscriber() {
+            @Override
+            public void onEvent(Object event) {
+                if (event instanceof com.github.jocull.raftcache.lib.event.events.DeleteDataEvent deleted) {
+                    sweptKeys.add(deleted.getKey());
+                }
+            }
+        });
+        try (final PassThruMiddleware middleware = new PassThruMiddleware();
+             final RaftManager raftManager = new RaftManager(inMemoryTopologyDiscovery, middleware)) {
+            final RaftNode nodeA = raftManager.newNode("nodeA", new NodeAddress("addressA"));
+            inMemoryTopologyDiscovery.addKnownNode(nodeA.getNodeAddress());
+            middleware.addNode(nodeA);
+            middleware.getAddressRaftNodeMap().values().forEach(raftNode -> raftNode.connectWithTopology().join());
+            middleware.getAddressRaftNodeMap().values().forEach(raftNode -> raftNode.start().join());
+            assertNotNull(awaitLeader(middleware, "Did not get expected single-node leader"));
+
+            try (final DistributedCache cache = new DistributedCache(raftManager.getEventBus(),
+                    List.of(nodeA), partitionMap, Duration.ofMillis(200L))) {
+                assertDoesNotThrow(
+                        () -> cache.put("sweep-key", Map.of("value", "v1".getBytes(StandardCharsets.UTF_8))).get(5, TimeUnit.SECONDS),
+                        "Expected put to commit on the single-node cluster within the timeout");
+                assertDoesNotThrow(
+                        () -> cache.expire("sweep-key", Duration.ofMillis(1000L)).get(5, TimeUnit.SECONDS),
+                        "Expected expire to commit on the single-node cluster within the timeout");
+
+                // Before the deadline, sweeps run but remove nothing.
+                try {
+                    TimeUnit.MILLISECONDS.sleep(450L);
+                } catch (InterruptedException interrupted) {
+                    Thread.currentThread().interrupt();
+                }
+                assertFalse(sweptKeys.contains("sweep-key"), "No sweep may drop the key before its deadline");
+
+                clusterClock.advanceMillis(1500L); // past the deadline
+                final long deadline = System.currentTimeMillis() + 5_000L;
+                while (System.currentTimeMillis() < deadline && !sweptKeys.contains("sweep-key")) {
+                    try {
+                        TimeUnit.MILLISECONDS.sleep(50L);
+                    } catch (InterruptedException interrupted) {
+                        Thread.currentThread().interrupt();
+                        break;
+                    }
+                }
+                assertTrue(sweptKeys.contains("sweep-key"),
+                        "The scheduled sweeper must physically drop the expired entry");
             }
         }
     }

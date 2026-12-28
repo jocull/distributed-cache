@@ -15,6 +15,9 @@ import com.github.jocull.raftcache.lib.raft.NodeStates;
 import com.github.jocull.raftcache.lib.raft.RaftLog;
 import com.github.jocull.raftcache.lib.raft.RaftNode;
 
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
+
 import java.time.Duration;
 import java.util.ArrayList;
 import java.util.List;
@@ -22,6 +25,10 @@ import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.Executors;
+import java.util.concurrent.ScheduledExecutorService;
+import java.util.concurrent.ThreadFactory;
+import java.util.concurrent.TimeUnit;
 import java.util.stream.Collectors;
 
 /**
@@ -59,11 +66,22 @@ import java.util.stream.Collectors;
  * remote and local writes commit and apply identically.
  */
 public class DistributedCache implements AutoCloseable {
+    private static final Logger LOGGER = LoggerFactory.getLogger(DistributedCache.class);
+
+    /** How often the sweeper drops physically-expired entries; expiry itself stays lazy. */
+    private static final Duration DEFAULT_SWEEP_INTERVAL = Duration.ofSeconds(60);
+
     private final List<RaftNode> nodes;
     private final PartitionMap partitionMap;
     private final StateMachineBridge stateMachineBridge;
+    private final ScheduledExecutorService sweepExecutor;
 
     public DistributedCache(EventBus clusterEventBus, List<RaftNode> nodes, PartitionMap partitionMap) {
+        this(clusterEventBus, nodes, partitionMap, sweepIntervalFromProperty());
+    }
+
+    DistributedCache(EventBus clusterEventBus, List<RaftNode> nodes, PartitionMap partitionMap,
+                     Duration sweepInterval) {
         Objects.requireNonNull(clusterEventBus, "clusterEventBus");
         Objects.requireNonNull(nodes, "nodes");
         Objects.requireNonNull(partitionMap, "partitionMap");
@@ -73,6 +91,7 @@ public class DistributedCache implements AutoCloseable {
         this.nodes = List.copyOf(nodes);
         this.partitionMap = partitionMap;
         this.stateMachineBridge = new StateMachineBridge(clusterEventBus, partitionMap);
+        this.sweepExecutor = startSweeper(sweepInterval);
         // Wire the snapshot source (SNAPSHOTS.md stage 5) on the node this facade OWNS:
         // the node living on the event bus this cache's bridge subscribes to. A facade
         // supplies the state of exactly that node's state machine -- wiring every node in
@@ -240,8 +259,54 @@ public class DistributedCache implements AutoCloseable {
                 });
     }
 
+    /**
+     * Physically drops expired entries on a daemon thread, off every raft
+     * executor (a sweep must never stall heartbeats). Expiry stays lazy --
+     * reads serve expired entries as absent immediately; this only reclaims
+     * memory, bounding accumulation to the TTL window plus one interval.
+     * A throwing sweep is logged and rescheduled, never fatal to the cadence.
+     *
+     * @return the executor, or {@code null} when the interval disables sweeping
+     */
+    private ScheduledExecutorService startSweeper(Duration interval) {
+        if (interval == null || interval.isZero() || interval.isNegative()) {
+            return null;
+        }
+        final ThreadFactory daemon = r -> {
+            final Thread thread = new Thread(r, "raftcache-sweep");
+            thread.setDaemon(true);
+            return thread;
+        };
+        final ScheduledExecutorService executor = Executors.newSingleThreadScheduledExecutor(daemon);
+        executor.scheduleAtFixedRate(() -> {
+            try {
+                final int removed = partitionMap.sweepExpired();
+                if (removed > 0) {
+                    LOGGER.debug("Sweep dropped {} expired entries", removed);
+                }
+            } catch (Throwable failure) {
+                LOGGER.warn("Scheduled sweep failed ({}); next sweep still runs", failure.toString());
+            }
+        }, interval.toMillis(), interval.toMillis(), TimeUnit.MILLISECONDS);
+        return executor;
+    }
+
+    private static Duration sweepIntervalFromProperty() {
+        final String raw = System.getProperty("cache.sweepIntervalSeconds", "60");
+        try {
+            return Duration.ofSeconds(Long.parseLong(raw.trim()));
+        } catch (NumberFormatException e) {
+            LOGGER.warn("Ignoring unparseable cache.sweepIntervalSeconds='{}'; using {}s",
+                    raw, DEFAULT_SWEEP_INTERVAL.toSeconds());
+            return DEFAULT_SWEEP_INTERVAL;
+        }
+    }
+
     @Override
     public void close() {
         stateMachineBridge.close();
+        if (sweepExecutor != null) {
+            sweepExecutor.shutdownNow();
+        }
     }
 }
