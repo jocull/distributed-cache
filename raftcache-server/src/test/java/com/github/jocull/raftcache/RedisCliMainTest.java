@@ -199,10 +199,28 @@ class RedisCliMainTest {
         assertEquals(3, run("--servers", servers, "GET", "cli-k").exit,
                 "key must be absent after DEL");
 
+        // PERSIST → OK, and the key then outlives its former TTL
+        Result persistSet = run("--servers", servers, "SET", "cli-persist", "persist-value");
+        assertEquals(0, persistSet.exit, () -> "SET cli-persist; stderr: " + persistSet.stderr);
+        Result persistExpire = run("--servers", servers, "EXPIRE", "cli-persist", "2");
+        assertEquals(0, persistExpire.exit, () -> "EXPIRE cli-persist; stderr: " + persistExpire.stderr);
+        Result persist = run("--servers", servers, "PERSIST", "cli-persist");
+        assertEquals(0, persist.exit, () -> "PERSIST exit " + persist.exit + "; stderr: " + persist.stderr);
+        assertEquals("(status) OK\n", persist.stdout);
+        try {
+            TimeUnit.MILLISECONDS.sleep(2_500);
+        } catch (InterruptedException interrupted) {
+            Thread.currentThread().interrupt();
+        }
+        Result survived = run("--servers", servers, "GET", "cli-persist");
+        assertEquals(0, survived.exit,
+                () -> "persisted key must survive its former TTL; stderr: " + survived.stderr);
+        assertEquals("persist-value\n", survived.stdout);
+
         // HELP lists the surface
         Result help = run("--servers", servers, "HELP");
         assertEquals(0, help.exit, () -> "HELP exit " + help.exit + "; stderr: " + help.stderr);
-        for (final String expected : List.of("PING", "ECHO", "SET", "GET", "DEL", "EXPIRE", "FLUSHALL",
+        for (final String expected : List.of("PING", "ECHO", "SET", "GET", "DEL", "EXPIRE", "PERSIST", "FLUSHALL",
                 "INFO", "CLUSTER INFO", "CLUSTER NODES", "BENCH", "HELP", "QUIT / EXIT")) {
             assertTrue(help.stdout.contains(expected), "HELP must name '" + expected + "'; was: " + help.stdout);
         }

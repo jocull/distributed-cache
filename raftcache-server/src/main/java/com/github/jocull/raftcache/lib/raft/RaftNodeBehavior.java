@@ -574,6 +574,14 @@ abstract class RaftNodeBehavior implements NodeCommunicationReceiver {
                 sender.sendCacheWriteResponse(new CacheWriteResponse(request, CacheStatus.NOT_LEADER, hint)));
     }
 
+    @Override
+    public void onCachePersist(NodeConnectionOutbound sender, CachePersistRequest request) {
+        LOGGER.warn("{} CachePersistRequest from {} (key={}) — {} does not serve writes; replying NOT_LEADER (leader hint when discoverable)",
+                self.getId(), sender.getRemoteNodeId(), request.getPayload().getKey(), state);
+        leaderHint().thenAccept(hint ->
+                sender.sendCacheWriteResponse(new CacheWriteResponse(request, CacheStatus.NOT_LEADER, hint)));
+    }
+
     // FLUSHALL (2026-12-07): no key to name in the log line — the payload is the empty marker.
     @Override
     public void onCacheFlush(NodeConnectionOutbound sender, CacheFlushRequest request) {

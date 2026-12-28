@@ -2,6 +2,7 @@ package com.github.jocull.raftcache.lib.data;
 
 import com.github.jocull.raftcache.lib.communication.KeyDataDeleteInput;
 import com.github.jocull.raftcache.lib.communication.KeyDataExpireInput;
+import com.github.jocull.raftcache.lib.communication.KeyDataPersistInput;
 import com.github.jocull.raftcache.lib.communication.KeyDataFlushInput;
 import com.github.jocull.raftcache.lib.communication.KeyDataInput;
 import com.github.jocull.raftcache.lib.communication.KeyDataReadInput;
@@ -175,6 +176,10 @@ public class StateMachineBridge extends EventSubscriber implements AutoCloseable
             final KeyDataExpireInput input = (KeyDataExpireInput) entry;
             final boolean updated = partitionMap.expireData(input);
             LOGGER.debug("Applied expire log @ index {} (key={}, ttl={}, live entry={})", index, input.getKey(), input.getTtl(), updated);
+        } else if (entry instanceof KeyDataPersistInput) {
+            final KeyDataPersistInput input = (KeyDataPersistInput) entry;
+            final boolean cleared = partitionMap.persistData(input);
+            LOGGER.debug("Applied persist log @ index {} (key={}, TTL cleared={})", index, input.getKey(), cleared);
         } else if (entry instanceof KeyDataFlushInput) {
             // FLUSHALL (2026-12-07): the replicated clear-all — the empty marker entry
             // needs no payload to apply. Idempotent: reapplying (or applying on a

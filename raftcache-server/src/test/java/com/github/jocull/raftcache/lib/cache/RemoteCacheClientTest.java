@@ -202,6 +202,30 @@ class RemoteCacheClientTest {
         }
     }
 
+    // t14 — persist: clearing the TTL cluster-wide, so the key outlives its deadline
+
+    @Test
+    void t14_persistClearsTheTtlClusterWide() {
+        final MutableClock clock = new MutableClock(Instant.EPOCH);
+        try (ClusterKit kit = new ClusterKit(clock)) {
+            final RaftNode leader = kit.awaitLeader("No leader up after cluster build", WAIT, UNIT);
+            final int leaderIdx = kit.indexOf(leader);
+            try (RemoteCacheClient client = new RemoteCacheClient(allAddresses(kit))) {
+                client.put("immortal", data()).join();
+                client.expire("immortal", Duration.ofMillis(2000L)).join();
+                client.persist("immortal").join();
+                final long index = kit.cache(leaderIdx).getLastAppliedIndex();
+                kit.awaitAppliedAll(index, "persist must converge on every node", WAIT, UNIT);
+
+                clock.advanceMillis(3000L); // past the former 2000ms deadline
+                assertTrue(client.get("immortal").join().isPresent(), "persisted key must survive its former deadline");
+                for (int i = 0; i < kit.nodeCount(); i++) {
+                    assertTrue(kit.localHas(i, "immortal"), "node " + i + " must agree the key is persisted");
+                }
+            }
+        }
+    }
+
     // t5 — construction & argument contract
 
     @Test

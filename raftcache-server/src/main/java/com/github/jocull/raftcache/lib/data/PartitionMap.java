@@ -1,6 +1,7 @@
 package com.github.jocull.raftcache.lib.data;
 
 import com.github.jocull.raftcache.lib.communication.KeyDataExpireInput;
+import com.github.jocull.raftcache.lib.communication.KeyDataPersistInput;
 import com.github.jocull.raftcache.lib.communication.KeyDataOutput;
 import com.github.jocull.raftcache.lib.communication.KeyDataInput;
 import com.github.jocull.raftcache.lib.event.EventBus;
@@ -183,6 +184,29 @@ public class PartitionMap {
                 .expireEntry(input.getKey(), version, now, input.getTtl().toMillis());
         keyMutationVersions.put(input.getKey(), version);
         return updated;
+    }
+
+    /**
+     * Applies a PERSIST to {@code input.getKey()} -- its expiration is cleared, so the
+     * entry no longer expires. A PERSIST is a mutation of the key: it supersedes every
+     * earlier effect on it (a retry of a pre-persist write must stay a no-op).
+     *
+     * @return whether the entry existed, was live, and had a TTL to clear (absent,
+     *         expired, or already-persistent keys are no-ops, never resurrected)
+     */
+    public synchronized boolean persistData(KeyDataPersistInput input) {
+        if (input == null) {
+            throw new IllegalArgumentException("input must not be null");
+        }
+        if (input.getKey() == null) {
+            throw new IllegalArgumentException("key must not be null");
+        }
+        final long version = globalVersion.incrementAndGet();
+        final long now = clock.millis();
+        final boolean cleared = partitionMap.get(getPartitionForKey(input.getKey()))
+                .persistEntry(input.getKey(), version, now);
+        keyMutationVersions.put(input.getKey(), version);
+        return cleared;
     }
 
     /**

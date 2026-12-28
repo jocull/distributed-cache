@@ -2,6 +2,7 @@ package com.github.jocull.raftcache.lib.raft.messages;
 
 import com.github.jocull.raftcache.lib.communication.KeyDataDeleteInput;
 import com.github.jocull.raftcache.lib.communication.KeyDataExpireInput;
+import com.github.jocull.raftcache.lib.communication.KeyDataPersistInput;
 import com.github.jocull.raftcache.lib.communication.KeyDataFlushInput;
 import com.github.jocull.raftcache.lib.communication.KeyDataInput;
 import com.github.jocull.raftcache.lib.communication.KeyDataOutput;
@@ -82,7 +83,7 @@ import java.util.UUID;
  * package-private wire-reconstruction factories on {@code Request}/{@code StateRequest}.
  */
 public final class WireCodec {
-    private static final int FRAME_VARIANTS = 26;
+    private static final int FRAME_VARIANTS = 27;
 
     private WireCodec() {
     }
@@ -126,7 +127,7 @@ public final class WireCodec {
         roundTrip(new PreVoteResponse(2, true));
         roundTrip(new AcknowledgeEntries(1, true, new TermIndex(1, 1L)));
         // The replication frame is the hot path that paid the cold cost — exercise it with
-        // ALL seven RaftLog entry variants so every nested type (KeyData* payloads, String,
+        // ALL eight RaftLog entry variants so every nested type (KeyData* payloads, String,
         // membership) is class-loaded, not just the one the cluster happens to send first.
         roundTrip(new AppendEntries(1, new TermIndex(0, 0L), new TermIndex(1, 1L), List.of(
                 new AppendEntries.RaftLog(new TermIndex(1, 1L),
@@ -142,7 +143,10 @@ public final class WireCodec {
                         clusterJoinSample()),
                 // READS-VIA-RAFT (2026-12-09): the read-only entry variant.
                 new AppendEntries.RaftLog(new TermIndex(1, 7L),
-                        new KeyDataReadInput("warm")))));
+                        new KeyDataReadInput("warm")),
+                // PERSIST: the TTL-clear entry variant.
+                new AppendEntries.RaftLog(new TermIndex(1, 8L),
+                        new KeyDataPersistInput("warm")))));
         roundTrip(new InstallSnapshot(1, "warm", 1L, 1, 0L, new byte[]{1, 2, 3}, true));
         roundTrip(new InstallSnapshotResponse(1, 1L, 0L));
         roundTrip(new Handshake(new NodeAddress("loopback:1"), new NodeAddress("loopback:2")));
@@ -151,6 +155,7 @@ public final class WireCodec {
         roundTrip(new CachePutRequest(new KeyDataInput("warm", Map.of("d", new byte[]{1}))));
         roundTrip(new CacheDeleteRequest(new KeyDataDeleteInput("warm")));
         roundTrip(new CacheExpireRequest(new KeyDataExpireInput("warm", Duration.ofMillis(1))));
+        roundTrip(new CachePersistRequest(new KeyDataPersistInput("warm")));
         roundTrip(new CacheReadRequest("warm"));
         roundTrip(new CacheWriteResponse(new Request(), CacheStatus.OK, new NodeAddress("loopback:1")));
         roundTrip(new CacheReadResponse(new Request(), true,
@@ -257,6 +262,9 @@ public final class WireCodec {
         if (message instanceof CacheExpireRequest) {
             return WireMessage.newBuilder().setCacheExpireRequest(toProto((CacheExpireRequest) message)).build().toByteArray();
         }
+        if (message instanceof CachePersistRequest) {
+            return WireMessage.newBuilder().setCachePersistRequest(toProto((CachePersistRequest) message)).build().toByteArray();
+        }
         if (message instanceof CacheReadRequest) {
             return WireMessage.newBuilder().setCacheReadRequest(toProto((CacheReadRequest) message)).build().toByteArray();
         }
@@ -342,6 +350,8 @@ public final class WireCodec {
                 return fromProto(message.getCacheDeleteRequest());
             case CACHE_EXPIRE_REQUEST:
                 return fromProto(message.getCacheExpireRequest());
+            case CACHE_PERSIST_REQUEST:
+                return fromProto(message.getCachePersistRequest());
             case CACHE_READ_REQUEST:
                 return fromProto(message.getCacheReadRequest());
             case CACHE_WRITE_RESPONSE:
@@ -431,6 +441,12 @@ public final class WireCodec {
                 .build();
     }
 
+    private static com.github.jocull.raftcache.lib.raft.messages.proto.KeyDataPersistInput toProto(KeyDataPersistInput input) {
+        return com.github.jocull.raftcache.lib.raft.messages.proto.KeyDataPersistInput.newBuilder()
+                .setKey(input.getKey())
+                .build();
+    }
+
     // FLUSHALL (2026-12-07): the empty marker payload — nothing to map, the default
     // instance IS the wire form.
     private static com.github.jocull.raftcache.lib.raft.messages.proto.KeyDataFlushInput toProto(KeyDataFlushInput input) {
@@ -476,11 +492,13 @@ public final class WireCodec {
         } else if (value instanceof KeyDataReadInput) {
             // READS-VIA-RAFT (2026-12-09, JEPSEN.md §6): the read-only entry.
             builder.setKeyDataRead(toProto((KeyDataReadInput) value));
+        } else if (value instanceof KeyDataPersistInput) {
+            builder.setKeyDataPersist(toProto((KeyDataPersistInput) value));
         } else {
             throw new IllegalArgumentException(
                     "Unsupported RaftLog entry type: " + value.getClass().getName()
                             + " — the state machine applies KeyDataInput / KeyDataDeleteInput /"
-                            + " KeyDataExpireInput / KeyDataFlushInput / KeyDataReadInput / String /"
+                            + " KeyDataExpireInput / KeyDataFlushInput / KeyDataReadInput / KeyDataPersistInput / String /"
                             + " ClusterJoinRequest entries only (see wire.proto RaftLog.oneof entry)");
         }
         return builder.build();
@@ -646,6 +664,13 @@ public final class WireCodec {
                 .build();
     }
 
+    private static com.github.jocull.raftcache.lib.raft.messages.proto.CachePersistRequest toProto(CachePersistRequest request) {
+        return com.github.jocull.raftcache.lib.raft.messages.proto.CachePersistRequest.newBuilder()
+                .setRequestId(request.getRequestId().toString())
+                .setPayload(toProto(request.getPayload()))
+                .build();
+    }
+
     private static com.github.jocull.raftcache.lib.raft.messages.proto.CacheFlushRequest toProto(CacheFlushRequest request) {
         return com.github.jocull.raftcache.lib.raft.messages.proto.CacheFlushRequest.newBuilder()
                 .setRequestId(request.getRequestId().toString())
@@ -770,6 +795,10 @@ public final class WireCodec {
 
     private static CacheExpireRequest fromProto(com.github.jocull.raftcache.lib.raft.messages.proto.CacheExpireRequest request) {
         return new CacheExpireRequest(UUID.fromString(request.getRequestId()), fromProto(request.getPayload()));
+    }
+
+    private static CachePersistRequest fromProto(com.github.jocull.raftcache.lib.raft.messages.proto.CachePersistRequest request) {
+        return new CachePersistRequest(UUID.fromString(request.getRequestId()), fromProto(request.getPayload()));
     }
 
     private static CacheFlushRequest fromProto(com.github.jocull.raftcache.lib.raft.messages.proto.CacheFlushRequest request) {
@@ -987,6 +1016,9 @@ public final class WireCodec {
             case KEY_DATA_READ:
                 value = fromProto(entry.getKeyDataRead());
                 break;
+            case KEY_DATA_PERSIST:
+                value = fromProto(entry.getKeyDataPersist());
+                break;
             case ENTRY_NOT_SET:
             default:
                 throw new com.google.protobuf.InvalidProtocolBufferException(
@@ -1013,6 +1045,10 @@ public final class WireCodec {
 
     private static KeyDataExpireInput fromProto(com.github.jocull.raftcache.lib.raft.messages.proto.KeyDataExpireInput input) {
         return new KeyDataExpireInput(input.getKey(), Duration.ofNanos(input.getTtlNanos()));
+    }
+
+    private static KeyDataPersistInput fromProto(com.github.jocull.raftcache.lib.raft.messages.proto.KeyDataPersistInput input) {
+        return new KeyDataPersistInput(input.getKey());
     }
 
     private static KeyDataFlushInput fromProto(com.github.jocull.raftcache.lib.raft.messages.proto.KeyDataFlushInput input) {

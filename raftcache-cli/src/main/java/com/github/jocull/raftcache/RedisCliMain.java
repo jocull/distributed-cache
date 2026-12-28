@@ -102,7 +102,7 @@ public final class RedisCliMain {
             "usage: RedisCliMain --servers <host:port[,host:port...]> [--timeout <iso8601>] "
                     + "[--tls <true|false>] [--password <password>] [COMMAND [args]]\n"
                     + "  one-shot commands: PING | ECHO <text> | SET <key> <value> | GET <key> | DEL <key> | "
-                    + "EXPIRE <key> <seconds> | FLUSHALL | FAILOVER [--node <host:port>] | INFO | CLUSTER <info|nodes> | BENCH --duration <n> [bench flags] | HELP\n"
+                    + "EXPIRE <key> <seconds> | PERSIST <key> | FLUSHALL | FAILOVER [--node <host:port>] | INFO | CLUSTER <info|nodes> | BENCH --duration <n> [bench flags] | HELP\n"
                     + "  interactive: omit COMMAND — reads lines until QUIT/EXIT or EOF";
 
     private static final List<String> HELP_LINES = List.of(
@@ -113,6 +113,7 @@ public final class RedisCliMain {
             "  GET <key>               fetch the key's value; absent -> (nil)  [one-shot: exit 3]",
             "  DEL <key>               remove the key                                         (status) OK",
             "  EXPIRE <key> <seconds>  set the key's TTL in seconds                           (status) OK",
+            "  PERSIST <key>           remove the key's TTL (make it persistent)              (status) OK",
             "  FLUSHALL                clear every key of the cache (Raft-committed)          (status) OK",
             "  FAILOVER                hand leadership to the most up-to-date follower       (status) OK",
             "                          FAILOVER --node <host:port>  name the target explicitly (a behind",
@@ -658,6 +659,14 @@ public final class RedisCliMain {
                     return Outcome.config("EXPIRE seconds must be non-negative: " + args.get(1));
                 }
                 await(session.client().expire(args.get(0), Duration.ofSeconds(seconds)), session, "EXPIRE");
+                return Outcome.ok(List.of("(status) OK"));
+            case "PERSIST":
+                if (args.size() != 1) {
+                    return Outcome.config("PERSIST needs: <key>");
+                }
+                // (status) OK, like EXPIRE: the wire verb is a silent no-op on an absent,
+                // expired, or already-persistent key that still completes normally.
+                await(session.client().persist(args.get(0)), session, "PERSIST");
                 return Outcome.ok(List.of("(status) OK"));
             case "FLUSHALL":
                 if (!args.isEmpty()) {

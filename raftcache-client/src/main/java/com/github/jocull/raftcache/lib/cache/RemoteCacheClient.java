@@ -3,6 +3,7 @@ package com.github.jocull.raftcache.lib.cache;
 import com.github.jocull.raftcache.lib.communication.KeyDataDeleteInput;
 import com.github.jocull.raftcache.lib.communication.KeyDataExpireInput;
 import com.github.jocull.raftcache.lib.communication.KeyDataFlushInput;
+import com.github.jocull.raftcache.lib.communication.KeyDataPersistInput;
 import com.github.jocull.raftcache.lib.communication.KeyDataInput;
 import com.github.jocull.raftcache.lib.communication.KeyDataOutput;
 import com.github.jocull.raftcache.lib.raft.NodeStates;
@@ -12,6 +13,7 @@ import com.github.jocull.raftcache.lib.raft.middleware.TransportSecurity;
 import com.github.jocull.raftcache.lib.raft.messages.CacheDeleteRequest;
 import com.github.jocull.raftcache.lib.raft.messages.CacheExpireRequest;
 import com.github.jocull.raftcache.lib.raft.messages.CacheFlushRequest;
+import com.github.jocull.raftcache.lib.raft.messages.CachePersistRequest;
 import com.github.jocull.raftcache.lib.raft.messages.CachePutRequest;
 import com.github.jocull.raftcache.lib.raft.messages.CacheReadRequest;
 import com.github.jocull.raftcache.lib.raft.messages.CacheReadResponse;
@@ -272,6 +274,19 @@ public final class RemoteCacheClient implements AutoCloseable {
         }
         Objects.requireNonNull(ttl, "ttl must not be null");
         return write(new CacheExpireRequest(new KeyDataExpireInput(key, ttl)));
+    }
+
+    /**
+     * Removes the expiration of {@code key}, routed to the current leader, so the entry
+     * no longer expires. A PERSIST on an absent, already-expired, or already-persistent
+     * key is a no-op -- the future still completes normally and the key is never
+     * resurrected.
+     */
+    public CompletableFuture<Void> persist(String key) {
+        if (key == null) {
+            throw new IllegalArgumentException("key must not be null");
+        }
+        return write(new CachePersistRequest(new KeyDataPersistInput(key)));
     }
 
     /**

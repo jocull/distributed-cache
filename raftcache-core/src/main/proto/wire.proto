@@ -116,6 +116,12 @@ message KeyDataExpireInput {
   int64 ttl_nanos   = 2;
 }
 
+// Persist: clear the key's TTL (the entry becomes persistent). Key only, like
+// the delete payload -- the state machine needs nothing else to clear it.
+message KeyDataPersistInput {
+  string key = 1;
+}
+
 // Read result (B §3.2's payload, born wireable directly — the 'KeyDataOutput
 // NOT Serializable' pre-emption of Task 1 lands here).
 message KeyDataOutput {
@@ -154,6 +160,8 @@ message RaftLog {
     // READS-VIA-RAFT (2026-12-09, JEPSEN.md §6): the read-only entry — next unused
     // number (1–7 frozen), per the append-only rule.
     KeyDataReadInput    key_data_read       = 8;
+    // PERSIST: the replicated TTL-clear entry — next unused number (1–8 frozen).
+    KeyDataPersistInput key_data_persist    = 9;
   }
 }
 
@@ -297,6 +305,12 @@ message CacheDeleteRequest {
 message CacheExpireRequest {
   string             request_id = 1;
   KeyDataExpireInput payload      = 2;
+}
+
+// Persist: clear the key's TTL (the replicated KeyDataPersistInput entry).
+message CachePersistRequest {
+  string              request_id = 1;
+  KeyDataPersistInput payload    = 2;
 }
 
 // Flush (FLUSHALL, 2026-12-07): the empty marker payload — the state machine
@@ -474,9 +488,9 @@ message Acknowledgement {
 // (2026-11-27); 22 (cache_flush_request) by FLUSHALL (2026-12-07);
 // 23–24 (failover_request/failover_response) by FAILOVER (2026-12-08);
 // 25–26 (log_fetch_request/log_fetch_response) by LEADER-CATCHUP (2026-12-21,
-// LEADER-CATCHUP-SPEC.md).
+// LEADER-CATCHUP-SPEC.md); 27 (cache_persist_request) by PERSIST.
 // To add a new wire message later: append a new variant with the next unused
-// number (1–26 are already allocated).
+// number (1–27 are already allocated).
 message WireMessage {
   oneof message {
     AcknowledgeEntries        acknowledge_entries         = 1;
@@ -521,5 +535,8 @@ message WireMessage {
     // append-only rule.
     LogFetchRequest           log_fetch_request           = 25;
     LogFetchResponse          log_fetch_response          = 26;
+    // PERSIST: the TTL-clear verb — the next unused number after the
+    // LEADER-CATCHUP append, per the same append-only rule.
+    CachePersistRequest       cache_persist_request       = 27;
   }
 }

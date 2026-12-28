@@ -2,6 +2,7 @@ package com.github.jocull.raftcache.lib.raft;
 
 import com.github.jocull.raftcache.lib.communication.KeyDataDeleteInput;
 import com.github.jocull.raftcache.lib.communication.KeyDataExpireInput;
+import com.github.jocull.raftcache.lib.communication.KeyDataPersistInput;
 import com.github.jocull.raftcache.lib.communication.KeyDataFlushInput;
 import com.github.jocull.raftcache.lib.communication.KeyDataInput;
 import com.github.jocull.raftcache.lib.communication.KeyDataOutput;
@@ -13,6 +14,7 @@ import com.github.jocull.raftcache.lib.raft.messages.AcknowledgeEntries;
 import com.github.jocull.raftcache.lib.raft.messages.AppendEntries;
 import com.github.jocull.raftcache.lib.raft.messages.CacheDeleteRequest;
 import com.github.jocull.raftcache.lib.raft.messages.CacheExpireRequest;
+import com.github.jocull.raftcache.lib.raft.messages.CachePersistRequest;
 import com.github.jocull.raftcache.lib.raft.messages.CacheFlushRequest;
 import com.github.jocull.raftcache.lib.raft.messages.CachePutRequest;
 import com.github.jocull.raftcache.lib.raft.messages.CacheReadRequest;
@@ -1330,6 +1332,30 @@ class RaftNodeBehaviorLeader extends RaftNodeBehavior {
                         sender.sendCacheWriteResponse(new CacheWriteResponse(request, CacheStatus.NOT_LEADER, null));
                     } else {
                         LOGGER.debug("{} CacheExpire (key={}) committed and applied — replying OK", self.getId(), payload.getKey());
+                        sender.sendCacheWriteResponse(new CacheWriteResponse(request, CacheStatus.OK, null));
+                    }
+                });
+    }
+
+    @Override
+    public void onCachePersist(NodeConnectionOutbound sender, CachePersistRequest request) {
+        final KeyDataPersistInput payload = request.getPayload();
+        if (catchUpPending()) {
+            LOGGER.warn("{} CachePersist (key={}) arrived before the takeover catch-up settled — replying NOT_LEADER (retryable)",
+                    self.getId(), payload.getKey());
+            sender.sendCacheWriteResponse(new CacheWriteResponse(request, CacheStatus.NOT_LEADER, null));
+            return;
+        }
+        LOGGER.debug("{} CachePersistRequest from {} (key={}) — submitting to the commit log",
+                self.getId(), sender.getRemoteNodeId(), payload.getKey());
+        self.submit(payload)
+                .whenComplete((ignored, error) -> {
+                    if (error != null) {
+                        LOGGER.warn("{} CachePersist (key={}) did not commit ({}: {}) — replying NOT_LEADER (retryable)",
+                                self.getId(), payload.getKey(), error.getClass().getSimpleName(), error.getMessage());
+                        sender.sendCacheWriteResponse(new CacheWriteResponse(request, CacheStatus.NOT_LEADER, null));
+                    } else {
+                        LOGGER.debug("{} CachePersist (key={}) committed and applied — replying OK", self.getId(), payload.getKey());
                         sender.sendCacheWriteResponse(new CacheWriteResponse(request, CacheStatus.OK, null));
                     }
                 });

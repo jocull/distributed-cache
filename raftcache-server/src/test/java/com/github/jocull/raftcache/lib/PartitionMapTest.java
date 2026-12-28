@@ -1,6 +1,7 @@
 package com.github.jocull.raftcache.lib;
 
 import com.github.jocull.raftcache.lib.communication.KeyDataExpireInput;
+import com.github.jocull.raftcache.lib.communication.KeyDataPersistInput;
 import com.github.jocull.raftcache.lib.communication.KeyDataInput;
 import com.github.jocull.raftcache.lib.communication.KeyDataOutput;
 import com.github.jocull.raftcache.lib.data.DataVersion;
@@ -425,6 +426,52 @@ public class PartitionMapTest {
         assertEquals(1, deleteEvents.size(), "The sweep should emit one DeleteDataEvent");
         assertEquals("ttl-key", deleteEvents.get(0).getKey());
         assertTrue(pm.getData("ttl-key").isEmpty(), "The swept key must still read as absent");
+    }
+
+    @Test
+    void testPersistClearsTheTtlSoTheEntrySurvivesItsFormerDeadline() {
+        final MutableClock clock = new MutableClock(Instant.EPOCH);
+        final PartitionMap pm = new PartitionMap(eventBus, 256, clock);
+
+        pm.setData(input("keep-forever", "v1"));
+        assertTrue(pm.expireData(new KeyDataExpireInput("keep-forever", Duration.ofMillis(1000L))),
+                "Setup: EXPIRE of a live key should succeed");
+        assertTrue(pm.persistData(new KeyDataPersistInput("keep-forever")),
+                "PERSIST of a live key with a TTL should report that it cleared one");
+
+        clock.advanceMillis(5000L); // far past the former 1000ms deadline
+        assertTrue(pm.getData("keep-forever").isPresent(),
+                "A persisted entry must survive past its former deadline");
+    }
+
+    @Test
+    void testPersistOfAbsentOrAlreadyPersistentKeyIsANoOp() {
+        final MutableClock clock = new MutableClock(Instant.EPOCH);
+        final PartitionMap pm = new PartitionMap(eventBus, 256, clock);
+
+        assertFalse(pm.persistData(new KeyDataPersistInput("absent")),
+                "PERSIST of an absent key should report that it changed nothing");
+        assertTrue(pm.getData("absent").isEmpty(), "PERSIST of an absent key must create no entry");
+
+        pm.setData(input("no-ttl", "v1")); // never given a TTL
+        assertFalse(pm.persistData(new KeyDataPersistInput("no-ttl")),
+                "PERSIST of a key without a TTL should report that it changed nothing");
+        assertTrue(pm.getData("no-ttl").isPresent(), "A no-TTL entry must still be present");
+    }
+
+    @Test
+    void testLatePersistCannotResurrectAnAlreadyExpiredKey() {
+        final MutableClock clock = new MutableClock(Instant.EPOCH);
+        final PartitionMap pm = new PartitionMap(eventBus, 256, clock);
+
+        pm.setData(input("key", "v1"));
+        pm.expireData(new KeyDataExpireInput("key", Duration.ofMillis(1000L)));
+        clock.advanceMillis(1500L); // now past the deadline
+
+        assertFalse(pm.persistData(new KeyDataPersistInput("key")),
+                "A late PERSIST on an already-expired entry must not change it");
+        assertTrue(pm.getData("key").isEmpty(),
+                "A late PERSIST must never resurrect an already-expired entry");
     }
 
     @Test

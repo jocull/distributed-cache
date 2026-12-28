@@ -37,6 +37,12 @@ public interface NodeCommunicationSender {
 
     CompletableFuture<CacheWriteResponse> sendCacheExpire(CacheExpireRequest request);
 
+    // Default so test doubles that only exercise raft verbs still compile; the
+    // production outbound overrides it with the correlated send.
+    default CompletableFuture<CacheWriteResponse> sendCachePersist(CachePersistRequest request) {
+        throw new UnsupportedOperationException("sendCachePersist is not implemented by this sender");
+    }
+
     // FLUSHALL (2026-12-07): the replicated flush verb.
     CompletableFuture<CacheWriteResponse> sendCacheFlush(CacheFlushRequest request);
 

@@ -3,6 +3,7 @@ package com.github.jocull.raftcache.lib.data;
 import com.github.jocull.raftcache.lib.MutableClock;
 import com.github.jocull.raftcache.lib.communication.KeyDataDeleteInput;
 import com.github.jocull.raftcache.lib.communication.KeyDataExpireInput;
+import com.github.jocull.raftcache.lib.communication.KeyDataPersistInput;
 import com.github.jocull.raftcache.lib.communication.KeyDataFlushInput;
 import com.github.jocull.raftcache.lib.communication.KeyDataInput;
 import com.github.jocull.raftcache.lib.communication.KeyDataOutput;
@@ -272,6 +273,27 @@ public class StateMachineBridgeTest {
         // Past the extended deadline -> absent
         s.advanceMillis(7001L); // now == 13001
         assertTrue(s.map.getData("key1").isEmpty(), "key1 must be absent past the extended deadline");
+    }
+
+    @Test
+    void testPersistClearsTheTtlSoTheKeySurvivesItsFormerDeadline() {
+        final TimedStateMachine s = new TimedStateMachine();
+        s.commit(new RaftLog<>(new TermIndex(1, 1), input("key1", "value1")));
+        s.commit(new RaftLog<>(new TermIndex(1, 2), expire("key1", 5000L)));
+
+        s.commit(new RaftLog<>(new TermIndex(1, 3), new KeyDataPersistInput("key1")));
+        s.advanceMillis(6000L); // past the former deadline
+        assertTrue(s.map.getData("key1").isPresent(),
+                "PERSIST must clear the TTL so the key survives its former deadline");
+        assertEquals(3L, s.bridge.getLastAppliedIndex());
+    }
+
+    @Test
+    void testPersistOfAbsentKeyIsANoOp() {
+        final TimedStateMachine s = new TimedStateMachine();
+        s.commit(new RaftLog<>(new TermIndex(1, 1), new KeyDataPersistInput("never-written")));
+        assertTrue(s.map.getData("never-written").isEmpty(), "PERSIST of an absent key must not create an entry");
+        assertEquals(1L, s.bridge.getLastAppliedIndex());
     }
 
     // ---- FLUSHALL (design/FLUSHALL.md §4) ----

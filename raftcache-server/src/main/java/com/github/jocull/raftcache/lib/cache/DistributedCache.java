@@ -3,6 +3,7 @@ package com.github.jocull.raftcache.lib.cache;
 import com.github.jocull.raftcache.lib.AsyncUtilities;
 import com.github.jocull.raftcache.lib.communication.KeyDataDeleteInput;
 import com.github.jocull.raftcache.lib.communication.KeyDataExpireInput;
+import com.github.jocull.raftcache.lib.communication.KeyDataPersistInput;
 import com.github.jocull.raftcache.lib.communication.KeyDataInput;
 import com.github.jocull.raftcache.lib.communication.KeyDataOutput;
 import com.github.jocull.raftcache.lib.data.PartitionMap;
@@ -147,6 +148,23 @@ public class DistributedCache implements AutoCloseable {
         }
         return findLeaderNode()
                 .thenCompose(leader -> leader.submit(new KeyDataExpireInput(key, ttl)));
+    }
+
+    /**
+     * Removes the expiration of {@code key}, routed to the current leader, so the entry
+     * no longer expires. The future completes only after the persist entry has been
+     * committed by a majority and applied.
+     *
+     * <p>A PERSIST on a key that is absent, already expired, or already persistent is a
+     * no-op in the state machine -- the future still completes normally, so retries are
+     * safe and the key is never resurrected.
+     */
+    public CompletableFuture<RaftLog<KeyDataPersistInput>> persist(String key) {
+        if (key == null) {
+            throw new IllegalArgumentException("key must not be null");
+        }
+        return findLeaderNode()
+                .thenCompose(leader -> leader.submit(new KeyDataPersistInput(key)));
     }
 
     /**

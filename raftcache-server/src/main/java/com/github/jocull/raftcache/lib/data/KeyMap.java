@@ -114,6 +114,35 @@ class KeyMap {
     }
 
     /**
+     * Clears the expiration of {@code key}'s entry, making it persistent
+     * ({@link DataVersion#NO_EXPIRY}), recording the new version.
+     *
+     * <p>Returns {@code false} when the key is absent, already expired, or already
+     * persistent — the no-op cases. An expired entry is never resurrected by a late
+     * PERSIST. No event is published: the value is unchanged (see
+     * {@link KeyValue#updateExpiration(DataVersion)}).
+     */
+    public boolean persistEntry(String key, long version, long nowEpochMillis) {
+        if (key == null) {
+            throw new IllegalArgumentException("key must not be null");
+        }
+        final KeyValue keyValue;
+        synchronized (keyMap) {
+            keyValue = keyMap.get(key);
+        }
+        if (keyValue == null) {
+            return false;
+        }
+        final Optional<DataVersion> current = keyValue.getData();
+        if (current.isEmpty() || current.get().isExpired(nowEpochMillis)
+                || current.get().getExpiresAtEpochMillis() == DataVersion.NO_EXPIRY) {
+            return false;
+        }
+        keyValue.updateExpiration(new DataVersion(current.get().getData(), version, DataVersion.NO_EXPIRY));
+        return true;
+    }
+
+    /**
      * Removes every entry of this partition that is expired at {@code nowEpochMillis}.
      *
      * <p>The check-and-remove happens atomically per partition (the iteration holds the map

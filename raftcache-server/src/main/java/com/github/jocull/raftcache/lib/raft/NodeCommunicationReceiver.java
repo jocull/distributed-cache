@@ -33,6 +33,8 @@ public interface NodeCommunicationReceiver {
 
     void onCacheExpire(NodeConnectionOutbound sender, CacheExpireRequest request);
 
+    void onCachePersist(NodeConnectionOutbound sender, CachePersistRequest request);
+
     // FLUSHALL (2026-12-07): the replicated flush verb.
     void onCacheFlush(NodeConnectionOutbound sender, CacheFlushRequest request);
 
