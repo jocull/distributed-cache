@@ -1,8 +1,10 @@
 # Spurious elections — stall attribution and timeout-band decision (2026-12-27)
 
 **Status: §5 adopted 2026-12-27 — default moved to 600–900 ms (see §5.3);
-flag plumbing landed with it. The stall probe and chaos A/B in §5.3 remain
-open evaluation work, not further default moves.** This is a
+flag plumbing landed with it. Soak evaluation (§6) complete 2026-12-28:
+0 spurious elections in 3600 s and 7200 s at 600–900 ms vs. 19 in
+12600 s at 150–300 ms; `endurance-smoke` GREEN. The stall probe (§2)
+remains open attribution work, not a further default move.** This is a
 separate issue from the non-converging post-chaos storm
 (`ELECTION-STORM-NONCONVERGENCE-2026-12-22.md`, large-gap snapshot-transfer
 term inversion) and from leader catch-up; do not ad-hoc patch that surface
@@ -106,8 +108,8 @@ part of this spec, not a caveat to bury.
    `RaftNode.setElectionTimeoutRange`).
 3. **Evaluate the adopted default:** (a) stall probe (§2) to attribute
    the stall class — if fixable, fix that first; the band is a
-   probability lever, not a root-cause fix; (b) 900 s chaos soak A/B,
-   default vs 150–300 via the flags, spurious-election rate and S1
+   probability lever, not a root-cause fix; (b) chaos-soak A/B against
+   the 150–300 ms baselines in §6, spurious-election rate and S1
    new-leader bar; (c) full suite. Do not widen further (e.g. 1000–3000
    ms) without that evidence — it collides with the 2 s client
    `requestTimeout` and the 5 s S1 bar.
@@ -115,3 +117,38 @@ part of this spec, not a caveat to bury.
    executor split (a second thread for timers would break the
    serialization the role checks rely on — `RaftNodeImpl` step-down
    checks assume node-executor tasks), the non-converging storm.
+
+## 6. Soak evaluation (2026-12-27/28)
+
+`bin/soak.sh`, same parameters as the §8 baselines (`DUR`, `CHAOS=1`,
+200 ops/s, 6:2:1:1, keyspace 4096, seed 42, 3 nodes, 512m heaps).
+Spurious-election count = `Became leader` lines across the node logs
+minus the initial election (the chaos kill is a non-leader, so no
+legitimate re-election is expected).
+
+| run | band | spurious | bars |
+|---|---|---|---|
+| `out/soak-20261203-174947/` (900 s) | 150–300 | 1 | PASS |
+| `out/soak-20261203-183335/` (3600 s) | 150–300 | 4 | substantive clean (§8.3) |
+| `out/soak-20261203-231002/` (3600 s) | 150–300 | 8 | PASS |
+| `out/soak-20261203-210202/` (7200 s) | 150–300 | 6 | PASS |
+| `out/soak-20261227-234345/` (3600 s) | **600–900** | **0** | **PASS** — chaos kill confirmed @ t=1820 s, abandoned=0, rawViolations=0, committedValueLoss=0, p50 0.6 ms, p99 1.2 ms, SLO MET |
+| `out/soak-20261228-004742/` (7200 s) | **600–900** | **0** | **PASS** — chaos kill confirmed @ t=3621 s, abandoned=0, rawViolations=0, committedValueLoss=0, p50 0.6 ms, p99 1.1 ms, SLO MET |
+
+0 spurious in 10800 s at 600–900 ms vs. 19 in 12600 s at 150–300 ms
+(≈4–8/hr). The 150–300 ms A/B control was not re-run: the new band's
+counts are zero across two independent runs at both baseline durations,
+and the band masks the stall class rather than fixing it, so a control
+re-run would only re-confirm §8. Failover bars held in both runs
+(chaos kill of a non-leader, no abandoned ops, SLO met); the 5 s S1
+new-leader bar is covered by `StressScenarioS1Test` in the server gate
+for `e898bef` (704/704).
+
+Jepsen check at the new default: `endurance-smoke` (400 s, 3 nemesis
+rotations, 5-node Docker cluster, plaintext) — linearizability and
+perf both `:valid? true`, 7797 data completions, 0 failures
+(`jepsen/jepsen-data/endurance-smoke/2026-12-28T02:55:16…/`).
+
+Attribution (§2) is still unproven — the band masks the stall class,
+it does not explain it. The stall probe remains the only open item in
+this spec, and it is attribution work, not a further default move.

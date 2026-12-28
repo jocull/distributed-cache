@@ -204,3 +204,21 @@ degrades to the proceed path — no worse than before the change.
   choreography it pins (NOT_LEADER + leader hint carrying the write to the
   higher-term leader) is unchanged.
 
+## `applied < M` combined fetch (2026-12-27, `2a2516b`)
+
+The compacted-holder shape the closeout above left as the fallback — a
+reachable holder whose *applied* position `A` lags the committed point `M`
+(`A < M`), previously discarded because `snapshotAppliedIndex >= best`
+filtered it and `adoptFromSnapshot` rejected below `M` — is now served in
+memory: on `covered=false` the holder sends its snapshot at `A` plus the
+trailing entries `(A+1..M]` (existing `entries` field, no `.proto` change).
+The leader adopts the snapshot, appends the tail with contiguity validation,
+and commits to `M`. Degrades to the snapshot-only offer when the tail is
+unservable or the frame would exceed 64 MiB. Holders-down (`M == C`) is
+unchanged: leader proceeds.
+
+Verified: `RaftNodeBehaviorLeaderCatchupTest` 12/12 (two new pins beside
+`compactedHolder_degradesToProceed`, which stays green),
+`mvn test -pl raftcache-server` 700/700, full `mvn test` green,
+`bin/demo3nodes.sh` 6/6.
+
