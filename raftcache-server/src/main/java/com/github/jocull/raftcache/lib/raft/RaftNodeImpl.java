@@ -112,6 +112,9 @@ class RaftNodeImpl implements RaftNode {
     // reads, two-kill-storm no regression, full battery GREEN. Opt OUT per node JVM with
     // -Dnode.leaderCatchup=false — same -D convention as readIndex.
     private volatile boolean leaderCatchup = true;
+    // Default 600–900 ms; overridable via -Dnode.electionTimeoutMinMs/MaxMs.
+    private volatile int electionTimeoutMinMs = 600;
+    private volatile int electionTimeoutMaxMs = 900;
     // The takeover gate's state-query peer deadline (LEADER-CATCHUP-SPEC.md §3/§4): how
     // long one peer may hold the gate — reads chained, writes NOT_LEADER — before it
     // counts as a non-responder for THIS takeover. Tighter than the 5 s request timeout on
@@ -1236,6 +1239,34 @@ class RaftNodeImpl implements RaftNode {
     @Override
     public boolean leaderCatchup() {
         return leaderCatchup;
+    }
+
+    @Override
+    public void setElectionTimeoutRange(int minMs, int maxMs) {
+        if (minMs < 1 || maxMs <= minMs) {
+            return; // invalid range: keep the current band
+        }
+        electionTimeoutMinMs = minMs;
+        electionTimeoutMaxMs = maxMs;
+    }
+
+    @Override
+    public int electionTimeoutMinMs() {
+        return electionTimeoutMinMs;
+    }
+
+    @Override
+    public int electionTimeoutMaxMs() {
+        return electionTimeoutMaxMs;
+    }
+
+    int nextElectionTimeoutMs() {
+        final int min = electionTimeoutMinMs;
+        final int max = electionTimeoutMaxMs;
+        if (min < 1 || max <= min) {
+            return 600 + random.nextInt(301);
+        }
+        return min + random.nextInt(max - min + 1);
     }
 
     @Override

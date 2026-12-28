@@ -108,8 +108,7 @@ class RaftNodeBehaviorFollower extends RaftNodeBehavior {
             electionTimeout.cancel(false);
         }
 
-        // The election timeout is randomized to be between 150ms and 300ms.
-        final int timeoutMs = 150 + self.random.nextInt(151);
+        final int timeoutMs = self.nextElectionTimeoutMs();
         final Executor executor = CompletableFuture.delayedExecutor(timeoutMs, TimeUnit.MILLISECONDS, self.nodeExecutor);
         electionTimeout = CompletableFuture.runAsync(this::onElectionTimeout, executor);
         LOGGER.trace("{} Scheduled next election timeout ({} ms)", self.getId(), timeoutMs);

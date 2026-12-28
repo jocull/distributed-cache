@@ -78,12 +78,11 @@ class RaftNodeBehaviorCandidate extends RaftNodeBehavior {
             self.getActiveConnections().forEach(c -> c.sendVoteRequest(voteRequest));
         }
 
-        // The election timeout is randomized to be between 150ms and 300ms.
         // For candidates, there will not be a repeat of this event. Instead, the
         // node will become a fresh candidate in the next term instead.
         //
         // The election timeout runs while we wait for responses back.
-        final int timeoutMs = 150 + this.self.random.nextInt(151);
+        final int timeoutMs = this.self.nextElectionTimeoutMs();
         final Executor executor = CompletableFuture.delayedExecutor(timeoutMs, TimeUnit.MILLISECONDS, this.self.nodeExecutor);
         electionTimeout = CompletableFuture.runAsync(this::onElectionTimeout, executor);
         LOGGER.trace("{} Scheduled next election timeout ({} ms)", this.self.getId(), timeoutMs);

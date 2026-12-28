@@ -295,6 +295,9 @@ class RaftNodeFlakySlowNodeTest {
                 .addKnownNode(nodeC.getNodeAddress());
         mw.addNode(nodeA).addNode(nodeB).addNode(nodeC);
 
+        // Pin 150–300 ms: the 200 ms fault floor only misses heartbeats against it.
+        mw.getAddressRaftNodeMap().values().forEach(n -> n.setElectionTimeoutRange(150, 300));
+
         // Starting the nodes kicks off the election timeouts.
         mw.getAddressRaftNodeMap().values().forEach(raftNode -> raftNode.connectWithTopology().join());
         mw.getAddressRaftNodeMap().values().forEach(raftNode -> raftNode.start().join());

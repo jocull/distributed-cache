@@ -250,6 +250,36 @@ public final class NodeMain {
                             + "is not caught up (design/LEADER-CATCHUP-SPEC.md)");
         }
 
+        // Election-timeout band (default 600–900 ms); -Dnode.electionTimeoutMinMs/MaxMs, read before start().
+        int electionTimeoutMinMs = 600;
+        int electionTimeoutMaxMs = 900;
+        try {
+            final String minProp = System.getProperty("node.electionTimeoutMinMs");
+            final String maxProp = System.getProperty("node.electionTimeoutMaxMs");
+            if (minProp != null) {
+                electionTimeoutMinMs = Integer.parseInt(minProp);
+            }
+            if (maxProp != null) {
+                electionTimeoutMaxMs = Integer.parseInt(maxProp);
+            }
+            if (electionTimeoutMinMs < 1 || electionTimeoutMaxMs <= electionTimeoutMinMs) {
+                LOGGER.warn("invalid election-timeout band [{}..{}] (-Dnode.electionTimeoutMinMs/MaxMs) "
+                                + "— keeping the 600–900 ms default",
+                        electionTimeoutMinMs, electionTimeoutMaxMs);
+                electionTimeoutMinMs = 600;
+                electionTimeoutMaxMs = 900;
+            }
+        } catch (NumberFormatException e) {
+            LOGGER.warn("unparseable election-timeout flag (-Dnode.electionTimeoutMinMs/MaxMs) "
+                    + "— keeping the 600–900 ms default");
+        }
+        node.setElectionTimeoutRange(electionTimeoutMinMs, electionTimeoutMaxMs);
+        if (electionTimeoutMinMs != 600 || electionTimeoutMaxMs != 900) {
+            LOGGER.info("election-timeout band set to [{}..{}] ms via -Dnode.electionTimeoutMinMs/MaxMs "
+                            + "(default 600–900 ms)",
+                    electionTimeoutMinMs, electionTimeoutMaxMs);
+        }
+
         // Phase 2 (Main.java:140-149) — peers from the D2 flags; self is already excluded
         // at parse time (skipped with a WARN), and the node is registered on its own
         // middleware so the server-side handshake resolves it.
@@ -308,7 +338,7 @@ public final class NodeMain {
     /**
      * Optional bootstrap wait (test-harness opt-in): defer {@code start()} until this
      * node's cluster topology already names every configured peer. Why: {@code start()}
-     * schedules the first election 150–300 ms out, and a node whose topology is still
+     * schedules the first election 600–900 ms out, and a node whose topology is still
      * 1-of-1 (itself) passes BOTH self-majority shortcuts (the pre-vote check and the
      * candidate's own vote each count 1 ≥ majority(1)) and self-elects — a lone leader
      * coexisting with the quorum its peers form (the documented split-brain startup

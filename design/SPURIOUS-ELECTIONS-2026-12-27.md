@@ -1,7 +1,8 @@
 # Spurious elections — stall attribution and timeout-band decision (2026-12-27)
 
-**Status: UNSIGNED — spec-first investigation. No timeout code has been
-changed.** Sign-off on §5 is required before any implementation. This is a
+**Status: §5 adopted 2026-12-27 — default moved to 600–900 ms (see §5.3);
+flag plumbing landed with it. The stall probe and chaos A/B in §5.3 remain
+open evaluation work, not further default moves.** This is a
 separate issue from the non-converging post-chaos storm
 (`ELECTION-STORM-NONCONVERGENCE-2026-12-22.md`, large-gap snapshot-transfer
 term inversion) and from leader catch-up; do not ad-hoc patch that surface
@@ -91,19 +92,25 @@ part of this spec, not a caveat to bury.
   Record it as a separate candidate; do not bundle it into a timeout
   change.
 
-## 5. Decision (proposed, unsigned)
+## 5. Decision (adopted 2026-12-27)
 
-1. **No default change.** The 150–300 ms band stays the default.
-2. **Flag-gate the band, opt-in only:** `-Dnode.electionTimeoutMinMs`
-   (default 150) and `-Dnode.electionTimeoutMaxMs` (default 300), parsed
-   in `NodeMain` like the other `-Dnode.*` flags and shared by the
-   follower and candidate schedulers. A/B candidate band: **600–900 ms**.
-3. **Gate before any default move:** (a) stall probe (§2) lands and one
-   soak attributes the stall class; (b) 900 s chaos soak A/B, flag ON vs
-   OFF, spurious-election rate and S1 new-leader bar; (c) full suite.
-   If the probe attributes the stall to a fixable cause, fix that first
-   and re-evaluate the band — the band is a probability lever, not a
-   root-cause fix.
+1. **Default: 600–900 ms.** Floor above the observed 581 ms stall class;
+   +525 ms mean detection (225 → 750 ms), still inside the 5 s S1 bar.
+2. **Flag-gate the band:** `-Dnode.electionTimeoutMinMs` (default 600)
+   and `-Dnode.electionTimeoutMaxMs` (default 900), parsed in `NodeMain`
+   like the other `-Dnode.*` flags and shared by the follower and
+   candidate schedulers via `RaftNodeImpl.nextElectionTimeoutMs()`.
+   Landed 2026-12-27 (`ElectionTimeoutRangeTest`); invalid pairs are
+   ignored. Restore the old band with `-Dnode.electionTimeoutMinMs=150
+   -Dnode.electionTimeoutMaxMs=300` (in-process tests use
+   `RaftNode.setElectionTimeoutRange`).
+3. **Evaluate the adopted default:** (a) stall probe (§2) to attribute
+   the stall class — if fixable, fix that first; the band is a
+   probability lever, not a root-cause fix; (b) 900 s chaos soak A/B,
+   default vs 150–300 via the flags, spurious-election rate and S1
+   new-leader bar; (c) full suite. Do not widen further (e.g. 1000–3000
+   ms) without that evidence — it collides with the 2 s client
+   `requestTimeout` and the 5 s S1 bar.
 4. **Out of scope here:** pre-append tail ack (§4), heartbeat cadence,
    executor split (a second thread for timers would break the
    serialization the role checks rely on — `RaftNodeImpl` step-down

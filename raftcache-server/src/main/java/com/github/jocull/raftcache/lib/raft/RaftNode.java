@@ -276,4 +276,19 @@ public interface RaftNode {
     default boolean leaderCatchup() {
         return true;
     }
+
+    /** Election-timeout band; set before {@code start()}. Invalid ranges ignored. */
+    default void setElectionTimeoutRange(int minMs, int maxMs) {
+        // Intentionally empty: see above.
+    }
+
+    /** Minimum of the election-timeout band, in milliseconds. Default {@code 600}. */
+    default int electionTimeoutMinMs() {
+        return 600;
+    }
+
+    /** Maximum of the election-timeout band, in milliseconds. Default {@code 900}. */
+    default int electionTimeoutMaxMs() {
+        return 900;
+    }
 }
