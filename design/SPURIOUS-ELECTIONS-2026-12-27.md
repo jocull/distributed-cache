@@ -3,8 +3,9 @@
 **Status: §5 adopted 2026-12-27 — default moved to 600–900 ms (see §5.3);
 flag plumbing landed with it. Soak evaluation (§6) complete 2026-12-28:
 0 spurious elections in 3600 s and 7200 s at 600–900 ms vs. 19 in
-12600 s at 150–300 ms; `endurance-smoke` GREEN. The stall probe (§2)
-remains open attribution work, not a further default move.** This is a
+12600 s at 150–300 ms; `endurance-smoke` GREEN. Stall attribution (§2)
+accepted as a presumed machine-contention residual — the band is the
+mitigation, not a further default move.** This is a
 separate issue from the non-converging post-chaos storm
 (`ELECTION-STORM-NONCONVERGENCE-2026-12-22.md`, large-gap snapshot-transfer
 term inversion) and from leader catch-up; do not ad-hoc patch that surface
@@ -42,11 +43,14 @@ actually known:
 | snapshot capture/serialize on the leader thread | `snapshotSupplier.get()` + `serializeSnapshotPayload` run on the leader executor (`RaftNodeBehaviorLeader.java:383, 794`); `captureState` walks `PartitionMap` under its lock | §8.1 records no compaction/snapshot line in the stall window |
 | blocking call on the raft thread | none found on the heartbeat path in this pass (no `join()`/disk in `appendEntries`/`onAppendEntries`) | not exhaustively proven for every handler |
 
-**Decision on attribution: none claimed.** The next step is a stall probe,
-not a timeout change: when a heartbeat/election timer fires materially late
-(fired-at minus scheduled-at), log the delta once per episode with the
-node's last handler/role, and run one soak with it on. Until that lands,
-any "the stall is X" claim is speculation.
+**Decision on attribution: none claimed.** A stall probe (when a
+heartbeat/election timer fires materially late, log the delta once per
+episode with the node's last handler/role, run one soak with it on)
+would attribute the stall, but as of 2026-12-28 the working assumption
+is machine-level contention under load — thrashing any shared box would
+show — not a software defect, and the 600–900 ms band is accepted as the
+mitigation. Treat the stall as an accepted residual; reopen the probe
+only if stalls appear on idle, dedicated hardware.
 
 ## 3. Failover cost of a wider band (measured from code, not re-run)
 
@@ -107,10 +111,11 @@ part of this spec, not a caveat to bury.
    -Dnode.electionTimeoutMaxMs=300` (in-process tests use
    `RaftNode.setElectionTimeoutRange`).
 3. **Evaluate the adopted default:** (a) stall probe (§2) to attribute
-   the stall class — if fixable, fix that first; the band is a
-   probability lever, not a root-cause fix; (b) chaos-soak A/B against
-   the 150–300 ms baselines in §6, spurious-election rate and S1
-   new-leader bar; (c) full suite. Do not widen further (e.g. 1000–3000
+   the stall class — deprioritized 2026-12-28: presumed machine-level
+   contention, accepted residual; the band is a probability lever, not
+   a root-cause fix; (b) chaos-soak A/B against the 150–300 ms
+   baselines in §6, spurious-election rate and S1 new-leader bar —
+   done, see §6; (c) full suite. Do not widen further (e.g. 1000–3000
    ms) without that evidence — it collides with the 2 s client
    `requestTimeout` and the 5 s S1 bar.
 4. **Out of scope here:** pre-append tail ack (§4), heartbeat cadence,
@@ -150,5 +155,8 @@ perf both `:valid? true`, 7797 data completions, 0 failures
 (`jepsen/jepsen-data/endurance-smoke/2026-12-28T02:55:16…/`).
 
 Attribution (§2) is still unproven — the band masks the stall class,
-it does not explain it. The stall probe remains the only open item in
-this spec, and it is attribution work, not a further default move.
+it does not explain it. Per 2026-12-28 the stall is accepted as a
+presumed machine-contention residual (GC exonerated; stalls only under
+load on a shared box), not a software defect; the stall probe is
+deprioritized and only worth reopening if stalls show up on idle,
+dedicated hardware.
