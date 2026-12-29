@@ -7,7 +7,10 @@
     :partition        – bidirectional iptables DROP isolating `:value` (collection of nodes)
     :heal-partition   – iptables -F OUTPUT on all 5 containers
     :slow             – egress `tc netem` delay on `:value` ([node delay-ms], victim only)
-    :heal-delay       – delete the netem qdisc on all 5 containers
+    :slow-jitter      – egress `tc netem` delay + jitter + 5% loss on `:value`
+                        ([node base-ms jitter-ms], victim only)
+    :slow-bidirectional – egress + ingress (ifb) netem delay+jitter on `:value` (node)
+    :heal-delay       – delete netem qdiscs / tear down ifb on all 5 containers
 
   All effects are applied from the host via `docker` CLI and `sudo nsenter`
   (only the net namespace is entered, so the host's `tc`/`iptables` binaries
@@ -104,8 +107,25 @@
     (when (or (not= exit 0) (not (str/includes? out "netem")))
       (throw (RuntimeException. (str "netem delay did not land on " node ": " out))))))
 
+(defn- ip-try! [node args]
+  "Best-effort `ip` inside `node`'s netns (ifb bring-up/teardown tolerates
+   already-present / already-absent devices)."
+  (try
+    (let [pid (container-pid node)
+          {:keys [err exit]}
+          (apply sh/sh (concat ["sudo" "nsenter" "--net" "-t" pid "ip"]
+                               (vec args)))]
+      (when (not= exit 0)
+        (throw (RuntimeException. (str "ip on " node " failed: " err)))))
+    (catch Exception _)))
+
 (defn- clear-delay! [node]
-  (try (tc! node ["qdisc" "del" "dev" "eth0" "root"]) (catch Exception _)))
+  (try (tc! node ["qdisc" "del" "dev" "eth0" "root"]) (catch Exception _))
+  ;; Tear down the ingress/ifb shape if present (no-ops when absent).
+  (try (tc! node ["qdisc" "del" "dev" "ifb0" "root"]) (catch Exception _))
+  (try (tc! node ["filter" "del" "dev" "eth0" "parent" "ffff:"]) (catch Exception _))
+  (try (tc! node ["qdisc" "del" "dev" "eth0" "ingress"]) (catch Exception _))
+  (ip-try! node ["link" "del" "ifb0"]))
 
 (defn heal-delays! []
   (doseq [n all-nodes]
@@ -138,12 +158,49 @@
     (try (iptables-flush n) (catch Exception _))))
 
 (defn slow! [[node delay-ms]]
-  "Egress-only delay: the victim's own sends (heartbeats, AppendEntries,
-  replies) are delayed; peers' traffic *to* it is not (ingress delay needs an
-  ifb qdisc). Slowing the leader still breaks heartbeat cadence and forces
-  elections — the shape S7 pins both-sides in-JVM; this is the honest
-  kernel-level version of it."
+  "Egress-only constant delay: the victim's own sends (heartbeats,
+  AppendEntries, replies) are delayed; peers' traffic *to* it is not.
+  Cadence is preserved, so no election timeout (600–900 ms) ever fires —
+  this shape proves safety + availability under latency, not failover.
+  Use :slow-jitter / :slow-bidirectional for failover-forcing shapes."
   (delay! node delay-ms))
+
+(defn- jitter! [node base-ms jitter-ms]
+  "Egress netem delay with uniform jitter (±jitter-ms) and 5% loss. Jitter
+   makes receiver gaps vary by up to 2×jitter around the 50 ms heartbeat
+   cadence, so gaps can exceed the 600–900 ms election timeout and force
+   pre-votes/elections; loss extends some gaps further."
+  (tc! node ["qdisc" "replace" "dev" "eth0" "root" "netem"
+             "delay" (str base-ms "ms") (str jitter-ms "ms") "loss" "5%"])
+  (let [pid (container-pid node)
+        {:keys [out exit]}
+        (sh/sh "sudo" "nsenter" "--net" "-t" pid "tc" "qdisc" "show" "dev" "eth0")]
+    (when (or (not= exit 0) (not (str/includes? out "netem")))
+      (throw (RuntimeException. (str "netem jitter did not land on " node ": " out))))))
+
+(defn slow-jitter! [[node base-ms jitter-ms]]
+  (jitter! node base-ms jitter-ms))
+
+(defn slow-bidirectional! [node]
+  "Both directions at once: egress jitter on eth0 plus ingress jitter via
+   an ifb device redirecting eth0's input. Slows the victim's sends AND
+   its receipt of ACKs/votes — the shape that stalls a leader's commit
+   view as well as its heartbeat cadence. Fixed 900/500 ms profile."
+  (jitter! node 900 500)
+  (try (sh/sh "sudo" "modprobe" "ifb") (catch Exception _))
+  (ip-try! node ["link" "add" "name" "ifb0" "type" "ifb"])
+  (ip-try! node ["link" "set" "ifb0" "up"])
+  (tc! node ["qdisc" "add" "dev" "eth0" "ingress"])
+  (tc! node ["filter" "add" "dev" "eth0" "parent" "ffff:" "protocol" "ip"
+             "u32" "match" "u8" "0x0" "0x0" "flowid" ":1"
+             "action" "mirred" "egress" "redirect" "dev" "ifb0"])
+  (tc! node ["qdisc" "replace" "dev" "ifb0" "root" "netem"
+             "delay" "900ms" "500ms" "loss" "5%"])
+  (let [pid (container-pid node)
+        {:keys [out exit]}
+        (sh/sh "sudo" "nsenter" "--net" "-t" pid "tc" "qdisc" "show" "dev" "ifb0")]
+    (when (or (not= exit 0) (not (str/includes? out "netem")))
+      (throw (RuntimeException. (str "ifb netem did not land on " node ": " out))))))
 
 ;; Nemesis record
 
@@ -160,6 +217,8 @@
       :partition      (partition! (:value op))
       :heal-partition (heal-partition)
       :slow           (slow! (:value op))
+      :slow-jitter    (slow-jitter! (:value op))
+      :slow-bidirectional (slow-bidirectional! (:value op))
       :heal-delay     (heal-delays!)
       (throw (RuntimeException. (str "Unknown nemesis f: " (:f op)))))
     (assoc op :type :info))

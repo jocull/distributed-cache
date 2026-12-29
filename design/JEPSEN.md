@@ -221,6 +221,14 @@ Maven module (added to the root `pom.xml` `<modules>`; independent groupId
     The `slow-node` suite gates on WGL plus a `slow-availability` checker: ≥ 10 data
     ops invoked inside slow windows, ≥ half `:ok` (WGL alone would pass a stalled
     cluster, whose ops only complete as `:info`); negctl proves both directions.
+  - **Jitter / bidirectional (failover-forcing).** Constant delay preserves
+    heartbeat cadence, so with the 600–900 ms election timeout it never fires an
+    election (verified: `slow-node-long` kept one leader for 12 cycles). `:slow-jitter`
+    adds uniform jitter (900±500 ms, 5% loss) so receiver gaps exceed the timeout
+    and pre-votes/elections fire; `:slow-bidirectional` adds the same profile on
+    ingress via an `ifb` device redirecting `eth0` input (slows ACK/vote receipt
+    too). Both rotate through every node once per run so the leader is hit
+    deterministically. Live runs confirmed term turnover under both shapes.
   - `Nemesis.invoke!` always returns `(assoc op :type :info)`; on error it throws
     and the worker converts that to `:info` — never `:fail`.
   - Rules live inside each container's netns and affect only inter-container
@@ -241,6 +249,8 @@ Maven module (added to the root `pom.xml` `<modules>`; independent groupId
 | `partition-random` | one random node isolated (1 v 4) then heal, repeated — minority side fails reads (NOT_LEADER/no-quorum), never serves stale |
 | `slow-node` | egress netem delay (200–400 ms) on a random node, heal, twice — slow-leader shape at kernel level; WGL + in-window `:ok`-availability bar |
 | `slow-node-long` | 5 keys, conc 10, 100 ops/key (500 total) under twelve slow/heal cycles over a shuffled node rotation (~96 s of delay) — long analysis run for leadership turnover and catch-up under sustained slowness, same bars |
+| `slow-node-jitter` | delay+jitter (900±500 ms, 5% loss, egress) on each node once, heal between — failover-forcing: jitter breaks heartbeat cadence so elections fire while slowed |
+| `slow-node-bidirectional` | delay+jitter (900±500 ms, 5% loss, egress + ifb ingress) on each node once, heal between — ACK/vote receipt degraded too; same bars |
 | `mixed` | kills + partitions interleaved, 5 keys |
 | `snapshot-install` | the token-through-snapshot path: one node killed at t≈0 and held down 15 s while the other four commit 512+ ops, forcing the leader to compact past its index; on restart its volatile log is empty, so it MUST adopt a snapshot (state + idempotency-token set) before serving — 5 keys × 200 ops (1000 total) |
 | `soak` | long-duration soak: 5 keys × 20 ops (100 data ops, concurrency 10), 8 kill/start cycles + 2 partition/heal cycles (~82 s of fault injection) — consistency over a long fault tail; primary sustained throughput/latency sample |

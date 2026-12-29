@@ -95,14 +95,16 @@
 (defn- slow-op [time type f proc]
   {:type type :process proc :f f :value nil :time time})
 
-(defn- slow-window-history [completion]
-  "A :slow window containing 12 data invokes, each completing as `completion`
-   (:info = stalled cluster, :ok = live cluster). Single data process, ops
-   sequential — the shape the availability checker's pending-map expects."
+(defn- slow-window-history [completion shape]
+  "A slow window of `shape` (:slow / :slow-jitter / :slow-bidirectional)
+   containing 12 data invokes, each completing as `completion`
+   (:info = stalled cluster, :ok = live cluster). Single data process,
+   ops sequential — the shape the availability checker's pending-map
+   expects. Exercises every window-opening shape, not just :slow."
   (let [body (vec (for [i (range 12)]
                     [(slow-op (+ 1 (* i 2)) :invoke :write 0)
                      (slow-op (+ 2 (* i 2)) completion :write 0)]))]
-    (->> (into [(slow-op 0 :invoke :slow :nemesis)]
+    (->> (into [(slow-op 0 :invoke shape :nemesis)]
                (into (vec (flatten body)) [(slow-op 25 :invoke :heal-delay :nemesis)]))
          h/history)))
 
@@ -136,8 +138,8 @@
   []
   (let [stale-res     (check "negctl-stale" (stale-read-history))
         valid-res     (check "negctl-valid" (valid-history))
-        stalled-res   (check-availability "negctl-slow-stalled" (slow-window-history :info))
-        live-res      (check-availability "negctl-slow-live" (slow-window-history :ok))
+        stalled-res   (check-availability "negctl-slow-stalled" (slow-window-history :info :slow-jitter))
+        live-res      (check-availability "negctl-slow-live" (slow-window-history :ok :slow-bidirectional))
         stale-hard?   (false? (:valid? stale-res))
         stale-wgl?    (false? (get-in stale-res [:linearizability :valid?]))
         stale-flagged? (seq (get-in stale-res [:linearizability :failures]))

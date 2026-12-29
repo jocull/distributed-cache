@@ -1,5 +1,5 @@
 (ns raftcache.tests
-  "Thirteen Jepsen test suites for RaftCache (design/JEPSEN.md §5).
+  "Fifteen Jepsen test suites for RaftCache (design/JEPSEN.md §5).
 
   Suites (in recommended run order):
     register           – 1 key, conc 1, no nemesis (baseline linearizability)
@@ -14,6 +14,10 @@
                           level; WGL + in-window :ok-availability bar)
     slow-node-long     – 5 keys, conc 10, 100 ops/key under twelve slow/heal
                           cycles (~96 s of delay) — the long analysis run
+    slow-node-jitter   – 5 keys, conc 10, delay+jitter (900±500 ms, 5% loss)
+                          on a random node, heal, twice — failover-forcing
+    slow-node-bidir.   – 5 keys, conc 10, both-direction jitter via ifb,
+                          heal, twice
     mixed              – 5 keys, conc 10, interleaved kills + partitions
     snapshot-install   – 5 keys, conc 10, 200 ops/key: target held down until
                          the leader compacts past it, then restarted so it MUST
@@ -161,11 +165,14 @@
                                               (and (<= s t) (or (nil? e) (<= t e))))
                                             windows))))]
         (cond
-          (and (= :nemesis (:process op)) (= :invoke (:type op)) (= :slow (:f op)))
+          (and (= :nemesis (:process op)) (= :invoke (:type op))
+               (#{:slow :slow-jitter :slow-bidirectional} (:f op)))
           (recur (rest ops) windows (:time op) pending total ok)
 
           (and (= :nemesis (:process op)) (= :invoke (:type op)) (= :heal-delay (:f op)))
-          (recur (rest ops) (conj windows [open-start (:time op)]) nil pending total ok)
+          (recur (rest ops)
+                 (if open-start (conj windows [open-start (:time op)]) windows)
+                 nil pending total ok)
 
           (= :invoke (:type op))
           (recur (rest ops) windows open-start
@@ -298,6 +305,32 @@
      (gen/sleep 5)
      (assoc {:f :heal-delay} :type :invoke)
      (gen/sleep 3)]))
+
+(defn- nemesis-slow-jitter []
+  "Egress delay+jitter (900±500 ms, 5% loss) on each node once, in a
+   shuffled rotation, then heal — five 5 s holds. Jitter makes heartbeat
+   gaps exceed the 600–900 ms election timeout, so leadership should
+   actually turn over while the leader is slowed (unlike constant :slow,
+   which preserves cadence). Rotation, not random picks, guarantees the
+   leader is hit exactly once per run."
+  (vec (apply concat
+             (for [n (shuffle nodes)]
+               [(assoc {:f :slow-jitter :value [n 900 500]} :type :invoke)
+                (gen/sleep 5)
+                (assoc {:f :heal-delay} :type :invoke)
+                (gen/sleep 3)]))))
+
+(defn- nemesis-slow-bidirectional []
+  "Both-direction jitter (900±500 ms, 5% loss, egress + ifb ingress) on
+   each node once, in a shuffled rotation, then heal — five 5 s holds.
+   Slows ACK/vote receipt as well as heartbeats, so a slowed leader's
+   commit view stalls too. Rotation guarantees the leader is hit."
+  (vec (apply concat
+             (for [n (shuffle nodes)]
+               [(assoc {:f :slow-bidirectional :value n} :type :invoke)
+                (gen/sleep 5)
+                (assoc {:f :heal-delay} :type :invoke)
+                (gen/sleep 3)]))))
 
 (defn- nemesis-mixed []
   (let [n (rand/long 5)
@@ -439,6 +472,30 @@
                     (gen/any
                       (independent/concurrent-generator 2 [1 2 3 4 5] fgen-slow-long)
                       (gen/nemesis (nemesis-slow-node-long)))
+                    nemy/base)
+         :checker (slow-checker)))
+
+(def slow-node-jitter
+  "5 keys, conc 10, egress delay+jitter (900±500 ms, 5% loss) on each
+   node once (shuffled rotation), heal between — the failover-forcing
+   shape: jitter breaks heartbeat cadence so elections fire while the
+   victim is slowed. Same WGL + slow-availability bars as `slow-node`."
+  (assoc (base-test "slow-node-jitter" 10
+                    (gen/any
+                      (independent/concurrent-generator 2 [1 2 3 4 5] fgen)
+                      (gen/nemesis (nemesis-slow-jitter)))
+                    nemy/base)
+         :checker (slow-checker)))
+
+(def slow-node-bidirectional
+  "5 keys, conc 10, both-direction delay+jitter (900±500 ms, 5% loss,
+   egress + ifb ingress) on each node once (shuffled rotation), heal
+   between — the slowest shape: ACK/vote receipt is degraded too.
+   Same bars."
+  (assoc (base-test "slow-node-bidirectional" 10
+                    (gen/any
+                      (independent/concurrent-generator 2 [1 2 3 4 5] fgen)
+                      (gen/nemesis (nemesis-slow-bidirectional)))
                     nemy/base)
          :checker (slow-checker)))
 
@@ -967,6 +1024,8 @@
    :partition-random   partition-random
    :slow-node          slow-node
    :slow-node-long     slow-node-long
+   :slow-node-jitter   slow-node-jitter
+   :slow-node-bidirectional slow-node-bidirectional
    :mixed              mixed
    :snapshot-install   snapshot-install
    :soak               soak

@@ -9,7 +9,7 @@ The spec behind this harness is [`design/JEPSEN.md`](../design/JEPSEN.md).
 
 ## What it covers
 
-Thirteen suites make up the standard `all` battery, plus seven standalone
+Fifteen suites make up the standard `all` battery, plus seven standalone
 endurance/storm suites (each ~7 min to 75 min, deliberately kept out of
 `all` — see `tests.clj` `long-suites`). All run over the same 5-node cluster
 (`node1`–`node5`, quorum 3/5):
@@ -25,6 +25,8 @@ endurance/storm suites (each ~7 min to 75 min, deliberately kept out of
 | `partition-random`| 5 keys, concurrency 10                   | two single-node isolation/heal cycles    |
 | `slow-node`       | 5 keys, concurrency 10                   | egress netem delay (200–400 ms) on a random node, heal, twice |
 | `slow-node-long`  | 5 keys, concurrency 10, 100 ops/key      | twelve slow/heal cycles over a shuffled rotation (~96 s of delay) |
+| `slow-node-jitter`| 5 keys, concurrency 10                   | delay+jitter (900±500 ms, 5% loss, egress) on each node once |
+| `slow-node-bidir.`| 5 keys, concurrency 10                   | delay+jitter (900±500 ms, 5% loss, egress + ifb ingress) on each node once |
 | `mixed`           | 5 keys, concurrency 10                   | interleaved kills + partitions           |
 | `snapshot-install`| 5 keys, concurrency 10, 200 ops/key (1000) | target node down 15 s until the leader compacts past it; on restart it must adopt a snapshot (state + idempotency tokens) |
 | `soak`            | 5 keys, concurrency 10, 20 ops/key (100) | long: 8 kill/start + 2 partition/heal    |
