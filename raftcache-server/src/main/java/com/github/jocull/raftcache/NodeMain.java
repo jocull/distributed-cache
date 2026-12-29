@@ -3,6 +3,7 @@ package com.github.jocull.raftcache;
 import com.github.jocull.raftcache.lib.cache.DistributedCache;
 import com.github.jocull.raftcache.lib.data.ColdStore;
 import com.github.jocull.raftcache.lib.data.FileColdStore;
+import com.github.jocull.raftcache.lib.data.HotTierDemoter;
 import com.github.jocull.raftcache.lib.data.PartitionMap;
 import com.github.jocull.raftcache.lib.raft.NodeStates;
 import com.github.jocull.raftcache.lib.raft.RaftManager;
@@ -87,6 +88,7 @@ public final class NodeMain {
     private PartitionMap map;
     private DistributedCache cache;
     private ColdStore coldStore;
+    private HotTierDemoter demoter;
 
     private final Object stateLock = new Object();
     private boolean stopped = false;
@@ -352,9 +354,35 @@ public final class NodeMain {
             return new PartitionMap(eventBus, PARTITION_MAP_SIZE);
         }
         coldStore = new FileColdStore(java.nio.file.Paths.get(dataDir.trim()));
-        LOGGER.info("hot/cold tiering ENABLED: cold store under {} (demotion stays explicit until P3)",
-                dataDir.trim());
-        return new PartitionMap(eventBus, PARTITION_MAP_SIZE, java.time.Clock.systemUTC(), coldStore);
+        final PartitionMap tiered = new PartitionMap(eventBus, PARTITION_MAP_SIZE,
+                java.time.Clock.systemUTC(), coldStore);
+        final HotTierDemoter.Config config = demoterConfig();
+        demoter = new HotTierDemoter(tiered, config);
+        demoter.start(java.time.Duration.ofSeconds(positiveLongProperty("node.hotCold.demoteIntervalSeconds", 10L)));
+        LOGGER.info("hot/cold tiering ENABLED: cold store under {}, demoter budget={} bytes, "
+                        + "high/low watermarks={}/{}",
+                dataDir.trim(), config.budgetBytes(), config.highWatermark(), config.lowWatermark());
+        return tiered;
+    }
+
+    private static HotTierDemoter.Config demoterConfig() {
+        final long explicit = positiveLongProperty("node.hotCold.budgetBytes", -1L);
+        final long budget = explicit > 0L ? explicit
+                : (long) (Runtime.getRuntime().maxMemory() * 0.55);
+        return new HotTierDemoter.Config(budget, 0.8, 0.6,
+                positiveLongProperty("node.hotCold.idleSeconds", 60L) * 1000L, 0.1);
+    }
+
+    private static long positiveLongProperty(String name, long fallback) {
+        try {
+            final long value = Long.parseLong(System.getProperty(name, "").trim());
+            if (value > 0L) {
+                return value;
+            }
+        } catch (NumberFormatException ignore) {
+            // fall through to the default
+        }
+        return fallback;
     }
 
     /**
@@ -446,6 +474,8 @@ public final class NodeMain {
 
     private void teardown() {
         closeQuietly(cache, "cache");
+        closeQuietly(demoter, "hot-tier demoter");
+        demoter = null;
         closeQuietly(coldStore, "cold store");
         coldStore = null;
         closeQuietly(manager, "raft manager"); // stops the node's executor

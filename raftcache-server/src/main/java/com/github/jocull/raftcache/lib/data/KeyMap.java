@@ -25,6 +25,10 @@ class KeyMap {
         return parent.getEventBus();
     }
 
+    long nowMillis() {
+        return parent.getClock().millis();
+    }
+
     public Optional<DataVersion> getEntry(String key) {
         if (key == null) {
             throw new IllegalArgumentException("key must not be null");
@@ -43,7 +47,24 @@ class KeyMap {
         if (data.isEmpty() || data.get().isExpired(parent.getClock().millis())) {
             return Optional.empty();
         }
+        keyValue.touch();
         return data;
+    }
+
+    /** Live entries as demotion candidates — background scan only, never on the hot path. */
+    List<PartitionMap.HotCandidate> candidates() {
+        final long now = parent.getClock().millis();
+        final List<PartitionMap.HotCandidate> candidates = new ArrayList<>();
+        synchronized (keyMap) {
+            for (final Map.Entry<String, KeyValue> entry : keyMap.entrySet()) {
+                final Optional<DataVersion> data = entry.getValue().getData();
+                if (data.isPresent() && !data.get().isExpired(now)) {
+                    candidates.add(new PartitionMap.HotCandidate(entry.getKey(), partition.getPartition(),
+                            entry.getValue().estimatedBytes(), entry.getValue().lastAccessedMillis()));
+                }
+            }
+        }
+        return candidates;
     }
 
     /** The live (not expired) keys of this partition, in map order. */

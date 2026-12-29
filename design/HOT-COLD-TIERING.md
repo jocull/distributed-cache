@@ -1,12 +1,11 @@
 # Hot/cold tiered storage — design intent
 
-Status: **DESIGN INTENT (2026-12-29) — P1 + P2 landed.** P1
-(`design/HOT-COLD-TIERING-P1.md`: `ColdStore` + `FileColdStore`, 12
-tests) and P2 (`design/HOT-COLD-TIERING-P2.md`: `PartitionMap` wiring,
-12 tests) are in. P2 is flag-gated, default OFF
-(`-Dnode.hotCold.enabled` + `-Dnode.hotCold.dataDir`); demotion is an
-explicit `PartitionMap.demote(key)` primitive. The byte-budget
-background demoter and flush queue (§10–§11) are P3. Records the
+Status: **DESIGN INTENT (2026-12-29) — P1–P3 landed.** P1 (cold
+store), P2 (`PartitionMap` wiring), and P3 (background byte-budget
+demoter, `design/HOT-COLD-TIERING-P3.md`) are in; all flag-gated,
+default OFF (`-Dnode.hotCold.*`). Live 3-node smoke with tiering on:
+demotion wrote cold segments on all nodes, reads promoted, rewrites
+served correctly. Remaining: the bounded flush queue (§10, P4). Records the
 clarified model so the tiered store is not mistaken for a durable
 backing database. Follow-up #2 (durable Raft log, F2) is a separate
 concern; see §4.

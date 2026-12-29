@@ -262,6 +262,37 @@ public class PartitionMap {
         return coldStore == null ? 0 : coldStore.entryCount();
     }
 
+    /** A live hot entry as a demotion candidate: key, partition, byte estimate, last touch. */
+    public record HotCandidate(String key, int partition, long estimatedBytes, long lastAccessedMillis) {
+    }
+
+    /**
+     * Every live hot entry, as demotion candidates. A scan of the hot tier:
+     * background demotion only, never the read path. The estimate is key +
+     * field bytes plus a fixed per-entry overhead (see {@link KeyValue}).
+     */
+    public List<HotCandidate> hotCandidates() {
+        final List<HotCandidate> candidates = new ArrayList<>();
+        for (final KeyMap keyMap : partitionMap.values()) {
+            candidates.addAll(keyMap.candidates());
+        }
+        return candidates;
+    }
+
+    /** Estimated hot-tier bytes, summed from the live entries (background use). */
+    public long hotBytes() {
+        long total = 0L;
+        for (final HotCandidate candidate : hotCandidates()) {
+            total += candidate.estimatedBytes();
+        }
+        return total;
+    }
+
+    /** Live hot entries (background use). */
+    public int hotEntryCount() {
+        return hotCandidates().size();
+    }
+
     /**
      * G8 (I-APPLY): the data, the key's mutation version, and the entry's token
      * effect land in ONE critical section (the same monitor that protects the token
