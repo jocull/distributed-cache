@@ -8,6 +8,8 @@ import java.util.ArrayList;
 import java.util.Comparator;
 import java.util.List;
 import java.util.Objects;
+import java.util.concurrent.ArrayBlockingQueue;
+import java.util.concurrent.BlockingQueue;
 import java.util.concurrent.Executors;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.ThreadFactory;
@@ -15,25 +17,29 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicLong;
 
 /**
- * Byte-budgeted hot-tier demotion (HOT-COLD-TIERING.md §10–§11, P3).
+ * Byte-budgeted hot-tier demotion (HOT-COLD-TIERING.md §10–§11, P3/P4).
  *
  * <p>A pass scans the live hot entries, sorts them idle-first and
- * largest-first (byte-weighted LRU), and demotes through
- * {@link PartitionMap#demote(String)} — flush-first, so a failed flush
- * leaves the entry hot and stops the pass for a retry next time. Above
- * the high watermark a pass demotes until either the batch cap
+ * largest-first (byte-weighted LRU), and demotes them. Above the high
+ * watermark a pass demotes until either the batch cap
  * ({@code batchFraction} of the budget) is spent or the tier drops to the
  * low watermark; below the high watermark only idle entries (no touch
  * within {@code idleMillis}) demote, again batch-capped. Writes are never
- * rejected or delayed for tiering: if the queue of work outruns the disk,
- * hot size rides above the watermark until the next pass.
+ * rejected or delayed for tiering: if the flush queue backs up, demotion
+ * pauses rather than blocking apply or reads.
  *
- * <p>{@link #start(Duration)} runs passes on a daemon thread, off every
- * raft executor, like the TTL sweeper. Tests drive {@link #demotePass()}
- * directly against a pinned clock.
+ * <p>When {@link #start(Duration)} has run, demotions go through the
+ * bounded flush queue (P4): {@link PartitionMap#beginDemote} snapshots
+ * the entry, a dedicated {@code raftcache-flush} thread forces the cold
+ * write off the map monitor, and {@link PartitionMap#completeDemote}
+ * drops the hot copy only if it still holds the flushed version. A full
+ * queue stops the pass. Before {@code start()}, {@link #demotePass()}
+ * demotes synchronously through {@link PartitionMap#demote(String)} —
+ * the deterministic mode tests drive.
  */
 public class HotTierDemoter implements AutoCloseable {
     private static final Logger LOGGER = LoggerFactory.getLogger(HotTierDemoter.class);
+    private static final int DEFAULT_QUEUE_CAPACITY = 256;
 
     /**
      * @param budgetBytes     hot-tier byte budget (estimated bytes)
@@ -63,25 +69,40 @@ public class HotTierDemoter implements AutoCloseable {
         }
     }
 
+    private record FlushRequest(String key, DataVersion value, long enqueuedAtMillis) {
+    }
+
     private final PartitionMap map;
     private final Config config;
+    private final BlockingQueue<FlushRequest> flushQueue;
 
     private final AtomicLong passes = new AtomicLong();
     private final AtomicLong demotions = new AtomicLong();
     private final AtomicLong highWatermarkTrips = new AtomicLong();
     private final AtomicLong flushFailures = new AtomicLong();
+    private final AtomicLong lastFlushAgeMillis = new AtomicLong();
 
     private ScheduledExecutorService executor;
+    private Thread flushThread;
+    private volatile boolean running = false;
 
     public HotTierDemoter(PartitionMap map, Config config) {
+        this(map, config, DEFAULT_QUEUE_CAPACITY);
+    }
+
+    public HotTierDemoter(PartitionMap map, Config config, int queueCapacity) {
         this.map = Objects.requireNonNull(map, "map must not be null");
         this.config = Objects.requireNonNull(config, "config must not be null");
+        if (queueCapacity <= 0) {
+            throw new IllegalArgumentException("queueCapacity must be positive: " + queueCapacity);
+        }
+        this.flushQueue = new ArrayBlockingQueue<>(queueCapacity);
     }
 
     /**
-     * One demotion pass over the current hot tier.
-     *
-     * @return how many entries were demoted
+     * One demotion pass over the current hot tier. Started: enqueues
+     * flushes (returns the enqueued count). Not started: demotes
+     * synchronously (returns the demoted count).
      */
     public int demotePass() {
         passes.incrementAndGet();
@@ -118,6 +139,17 @@ public class HotTierDemoter implements AutoCloseable {
             if (overBudget && totalBytes - demotedBytes <= lowWatermarkBytes) {
                 break;
             }
+            if (running) {
+                final int enqueued = enqueueDemote(candidate, now);
+                if (enqueued < 0) {
+                    break; // queue full: demotion pauses, never blocks
+                }
+                if (enqueued == 1) {
+                    demoted++;
+                    demotedBytes += candidate.estimatedBytes();
+                }
+                continue;
+            }
             try {
                 if (map.demote(candidate.key())) {
                     demoted++;
@@ -125,8 +157,6 @@ public class HotTierDemoter implements AutoCloseable {
                     demotions.incrementAndGet();
                 }
             } catch (RuntimeException failure) {
-                // Flush failed: the entry stays hot (PartitionMap.demote contract);
-                // stop the pass and retry next time rather than hammering the disk.
                 flushFailures.incrementAndGet();
                 LOGGER.warn("Demotion pass stopped: flush of '{}' failed ({})", candidate.key(), failure.toString());
                 break;
@@ -139,8 +169,48 @@ public class HotTierDemoter implements AutoCloseable {
         return demoted;
     }
 
+    // 1 = enqueued, 0 = already pending or gone (skip), -1 = queue full (stop the pass)
+    private int enqueueDemote(PartitionMap.HotCandidate candidate, long now) {
+        final java.util.Optional<DataVersion> snapshot = map.beginDemote(candidate.key());
+        if (snapshot.isEmpty()) {
+            return 0;
+        }
+        if (!flushQueue.offer(new FlushRequest(candidate.key(), snapshot.get(), now))) {
+            map.failDemote(candidate.key(), snapshot.get());
+            return -1;
+        }
+        return 1;
+    }
+
+    private void runFlushLoop() {
+        while (running) {
+            final FlushRequest request;
+            try {
+                request = flushQueue.poll(100L, TimeUnit.MILLISECONDS);
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+                return;
+            }
+            if (request == null) {
+                continue;
+            }
+            try {
+                map.flushCold(request.key(), request.value());
+                if (map.completeDemote(request.key(), request.value())) {
+                    demotions.incrementAndGet();
+                    lastFlushAgeMillis.set(map.getClock().millis() - request.enqueuedAtMillis());
+                }
+            } catch (RuntimeException failure) {
+                flushFailures.incrementAndGet();
+                map.failDemote(request.key(), request.value());
+                LOGGER.warn("Flush of '{}' failed ({}); entry stays hot for the next pass",
+                        request.key(), failure.toString());
+            }
+        }
+    }
+
     /**
-     * Runs {@link #demotePass()} on a daemon thread at {@code interval}.
+     * Runs {@link #demotePass()} and the flush loop on daemon threads.
      * A throwing pass is logged and the cadence continues.
      *
      * @throws IllegalStateException if already started
@@ -152,6 +222,10 @@ public class HotTierDemoter implements AutoCloseable {
         if (interval == null || interval.isZero() || interval.isNegative()) {
             throw new IllegalArgumentException("interval must be positive");
         }
+        running = true;
+        flushThread = new Thread(this::runFlushLoop, "raftcache-flush");
+        flushThread.setDaemon(true);
+        flushThread.start();
         final ThreadFactory daemon = r -> {
             final Thread thread = new Thread(r, "raftcache-demote");
             thread.setDaemon(true);
@@ -169,6 +243,16 @@ public class HotTierDemoter implements AutoCloseable {
 
     @Override
     public synchronized void close() {
+        running = false;
+        if (flushThread != null) {
+            flushThread.interrupt();
+            try {
+                flushThread.join(1000L);
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+            }
+            flushThread = null;
+        }
         if (executor != null) {
             executor.shutdownNow();
             executor = null;
@@ -189,5 +273,15 @@ public class HotTierDemoter implements AutoCloseable {
 
     public long flushFailures() {
         return flushFailures.get();
+    }
+
+    /** Flushes waiting in the bounded queue (0 when not started). */
+    public int queueDepth() {
+        return flushQueue.size();
+    }
+
+    /** Age of the most recently completed flush, in milliseconds (0 if none). */
+    public long lastFlushAgeMillis() {
+        return lastFlushAgeMillis.get();
     }
 }

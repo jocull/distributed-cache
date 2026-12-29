@@ -602,7 +602,9 @@ which stay the detailed record.
    capture/install through both tiers, explicit `demote`), flag-gated
    default OFF via `-Dnode.hotCold.*`; byte-budget demoter is P3. **P3 landed:** the background
    byte-budget demoter (`design/HOT-COLD-TIERING-P3.md`) — watermarks,
-   idle/largest-first batching, live 3-node smoke green.
+   idle/largest-first batching, live 3-node smoke green. **P4 landed:** the bounded flush
+   queue (`design/HOT-COLD-TIERING-P4.md`) — two-phase demote, flush off
+   the map monitor, async smoke green.
 3. **EXPIRE / TTL (per-entry expiration)** *(done in this branch — Signed-off work plan item 2,
    commit `f8e901d`)* — TTL as its own capability: per-entry TTLs on values, an expiration
    mechanism (sweep, checked read, and a replicated `EXPIRE` command), consistent across the

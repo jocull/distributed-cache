@@ -32,6 +32,11 @@ public class PartitionMap {
     // through both tiers. Demotion is explicit ({@link #demote(String)});
     // the byte-budget background policy is P3.
     private final ColdStore coldStore;
+    // P4: keys with a flush in flight (key -> version being flushed). Any
+    // mutation clears the entry, so a late flush completion can tell the
+    // hot copy moved on and must not drop it. Guarded by this monitor.
+    private final Map<String, Long> pendingFlushes = new HashMap<>();
+    private final AtomicLong promotions = new AtomicLong();
 
     // APPLIED STATE (BUG-3, 2026-12-14): the applied position (term, index) and the
     // applied-write token set are STATE of this state machine -- they live HERE, with
@@ -228,6 +233,7 @@ public class PartitionMap {
             return Optional.empty();
         }
         partitionMap.get(partition).promoteEntry(key, cold.get());
+        promotions.incrementAndGet();
         return cold;
     }
 
@@ -255,6 +261,83 @@ public class PartitionMap {
         coldStore.put(partition.getPartition(), key, hot.get());
         partitionMap.get(partition).removeEntry(key);
         return true;
+    }
+
+    /**
+     * P4 async demotion, phase 1: snapshots the live hot entry and registers
+     * it as pending-flush. The caller flushes the snapshot via
+     * {@link #flushCold} (off this monitor) and finishes with
+     * {@link #completeDemote}. Empty when untiered, absent, expired, or a
+     * flush for the key is already in flight.
+     */
+    public synchronized Optional<DataVersion> beginDemote(String key) {
+        if (coldStore == null) {
+            return Optional.empty();
+        }
+        if (key == null) {
+            throw new IllegalArgumentException("key must not be null");
+        }
+        if (pendingFlushes.containsKey(key)) {
+            return Optional.empty();
+        }
+        final Optional<DataVersion> hot = partitionMap.get(getPartitionForKey(key)).getEntry(key);
+        hot.ifPresent(value -> pendingFlushes.put(key, value.getVersion()));
+        return hot;
+    }
+
+    /**
+     * P4 async demotion, phase 2: flushes {@code flushed} to the cold tier
+     * (forced). Called off the monitor, so a slow disk never stalls apply.
+     */
+    public void flushCold(String key, DataVersion flushed) {
+        if (coldStore == null) {
+            throw new IllegalStateException("map is untiered: no cold store to flush to");
+        }
+        if (key == null) {
+            throw new IllegalArgumentException("key must not be null");
+        }
+        if (flushed == null) {
+            throw new IllegalArgumentException("flushed must not be null");
+        }
+        coldStore.put(getPartitionForKey(key).getPartition(), key, flushed);
+    }
+
+    /**
+     * P4 async demotion, phase 3: drops the hot copy only if it still holds
+     * exactly the flushed version. A changed/deleted hot copy (a write
+     * cleared the pending registration, or the hot entry moved on) stays,
+     * and the just-landed cold copy is invalidated so it cannot resurrect
+     * a superseded version on the next read.
+     */
+    public synchronized boolean completeDemote(String key, DataVersion flushed) {
+        final Long pending = pendingFlushes.remove(key);
+        if (pending == null || flushed == null || !pending.equals(flushed.getVersion())) {
+            if (flushed != null && coldStore != null) {
+                coldStore.invalidate(getPartitionForKey(key).getPartition(), key);
+            }
+            return false;
+        }
+        final Optional<DataVersion> current = partitionMap.get(getPartitionForKey(key)).getEntry(key);
+        if (current.isPresent() && current.get().getVersion() == flushed.getVersion()) {
+            partitionMap.get(getPartitionForKey(key)).removeEntry(key);
+            return true;
+        }
+        if (coldStore != null) {
+            coldStore.invalidate(getPartitionForKey(key).getPartition(), key);
+        }
+        return false;
+    }
+
+    /** Drops a pending-flush registration (flush failed; entry stays hot). */
+    public synchronized void failDemote(String key, DataVersion flushed) {
+        if (key != null && flushed != null) {
+            pendingFlushes.remove(key, flushed.getVersion());
+        }
+    }
+
+    /** How many cold entries have been promoted into the hot tier. */
+    public long promotions() {
+        return promotions.get();
     }
 
     /** Indexed cold entries, across all partitions (0 when untiered). */
@@ -313,6 +396,7 @@ public class PartitionMap {
         }
         final long version = globalVersion.incrementAndGet();
         partitionMap.get(getPartitionForKey(input.getKey())).setEntry(input.getKey(), new DataVersion(input.getData(), version));
+        pendingFlushes.remove(input.getKey());
         if (coldStore != null) {
             coldStore.invalidate(getPartitionForKey(input.getKey()).getPartition(), input.getKey());
         }
@@ -331,6 +415,7 @@ public class PartitionMap {
         }
         final long version = globalVersion.incrementAndGet();
         final boolean deleted = partitionMap.get(getPartitionForKey(key)).deleteEntry(key, version);
+        pendingFlushes.remove(key);
         boolean coldDeleted = false;
         if (coldStore != null && coldStore.get(getPartitionForKey(key).getPartition(), key).isPresent()) {
             coldStore.invalidate(getPartitionForKey(key).getPartition(), key);
@@ -362,6 +447,7 @@ public class PartitionMap {
         final long version = globalVersion.incrementAndGet();
         final long now = clock.millis();
         promoteCold(input.getKey());
+        pendingFlushes.remove(input.getKey());
         final boolean updated = partitionMap.get(getPartitionForKey(input.getKey()))
                 .expireEntry(input.getKey(), version, now, input.getTtl().toMillis());
         if (updated && coldStore != null) {
@@ -418,6 +504,7 @@ public class PartitionMap {
         final long version = globalVersion.incrementAndGet();
         final long now = clock.millis();
         promoteCold(input.getKey());
+        pendingFlushes.remove(input.getKey());
         final boolean cleared = partitionMap.get(getPartitionForKey(input.getKey()))
                 .persistEntry(input.getKey(), version, now);
         if (cleared && coldStore != null) {
@@ -469,6 +556,7 @@ public class PartitionMap {
         // counter: every effect written before the flush is strictly below it, every
         // effect written after it is at or above it.
         lastFlushVersion = globalVersion.get() + 1;
+        pendingFlushes.clear();
         for (final KeyMap keyMap : partitionMap.values()) {
             keyMap.restore(Map.of());
         }
@@ -765,6 +853,7 @@ public class PartitionMap {
         }
         // A full replacement: any cold copy is either in the installed state
         // (now hot) or superseded by its absence.
+        pendingFlushes.clear();
         if (coldStore != null) {
             coldStore.invalidateAll();
         }
