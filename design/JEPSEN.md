@@ -210,6 +210,17 @@ Maven module (added to the root `pom.xml` `<modules>`; independent groupId
     nodes (total — clears any DROPs from any prior partition).
   - `kill`/`start` ⇒ `docker kill` / `docker start` (each a no-op if the node is
     already in that state).
+  - **Delay (slow node).** `:slow [node delay-ms]` ⇒ egress `tc qdisc replace dev eth0
+    root netem delay <ms>` on the victim only (via the same `sudo nsenter --net` path;
+    host-side root, so no `NET_ADMIN` in the containers). Egress-only: the victim's
+    sends are late, peers' traffic to it is not (ingress needs an `ifb` qdisc — not
+    done; slowing the leader still breaks heartbeat cadence and forces elections).
+    The qdisc is verified present after apply (`tc qdisc show` must show `netem`) so
+    a silently-unapplied delay can't make the suite vacuous. `:heal-delay` deletes
+    the qdisc on all nodes; `setup!`/`teardown!` clear delays as well as partitions.
+    The `slow-node` suite gates on WGL plus a `slow-availability` checker: ≥ 10 data
+    ops invoked inside slow windows, ≥ half `:ok` (WGL alone would pass a stalled
+    cluster, whose ops only complete as `:info`); negctl proves both directions.
   - `Nemesis.invoke!` always returns `(assoc op :type :info)`; on error it throws
     and the worker converts that to `:info` — never `:fail`.
   - Rules live inside each container's netns and affect only inter-container
@@ -228,6 +239,8 @@ Maven module (added to the root `pom.xml` `<modules>`; independent groupId
 | `churn` | six rapid kill/start flaps with 1-2 s spacing, so leadership changes faster than Raft's election timeout and the client's retry/redirect path is the workload |
 | `partition-halves` | 2 v 3 partition (`[:node1 :node2]`) then heal, repeated twice — the stale-read gauntlet |
 | `partition-random` | one random node isolated (1 v 4) then heal, repeated — minority side fails reads (NOT_LEADER/no-quorum), never serves stale |
+| `slow-node` | egress netem delay (200–400 ms) on a random node, heal, twice — slow-leader shape at kernel level; WGL + in-window `:ok`-availability bar |
+| `slow-node-long` | 5 keys, conc 10, 100 ops/key (500 total) under twelve slow/heal cycles over a shuffled node rotation (~96 s of delay) — long analysis run for leadership turnover and catch-up under sustained slowness, same bars |
 | `mixed` | kills + partitions interleaved, 5 keys |
 | `snapshot-install` | the token-through-snapshot path: one node killed at t≈0 and held down 15 s while the other four commit 512+ ops, forcing the leader to compact past its index; on restart its volatile log is empty, so it MUST adopt a snapshot (state + idempotency-token set) before serving — 5 keys × 200 ops (1000 total) |
 | `soak` | long-duration soak: 5 keys × 20 ops (100 data ops, concurrency 10), 8 kill/start cycles + 2 partition/heal cycles (~82 s of fault injection) — consistency over a long fault tail; primary sustained throughput/latency sample |

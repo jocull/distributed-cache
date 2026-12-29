@@ -6,8 +6,12 @@
     :start            – docker start <container>
     :partition        – bidirectional iptables DROP isolating `:value` (collection of nodes)
     :heal-partition   – iptables -F OUTPUT on all 5 containers
+    :slow             – egress `tc netem` delay on `:value` ([node delay-ms], victim only)
+    :heal-delay       – delete the netem qdisc on all 5 containers
 
-  All effects are applied from the host via `docker` CLI and `sudo nsenter`.
+  All effects are applied from the host via `docker` CLI and `sudo nsenter`
+  (only the net namespace is entered, so the host's `tc`/`iptables` binaries
+  run inside each container's netns — no NET_ADMIN needed in the containers).
   `setup!` and `teardown!` heal the full cluster to leave a clean state."
     (:require [clojure.java.shell :as sh]
              [clojure.string  :as str]
@@ -78,6 +82,35 @@
 (defn- iptables-drop [src-node dst-ip]
   (iptables! src-node ["-A" "OUTPUT" "-d" dst-ip "-j" "DROP"]))
 
+;; tc helpers (via nsenter, same pattern as iptables!)
+
+(defn- tc! [node args]
+  (let [pid (container-pid node)
+        {:keys [out err exit]}
+        (apply sh/sh (concat ["sudo" "nsenter" "--net" "-t" pid "tc"]
+                             (vec args)))]
+    (when (not= exit 0)
+      (throw (RuntimeException. (str "tc on " node " failed: " err " " out))))))
+
+(defn- delay! [node delay-ms]
+  "Egress netem delay on `node`'s eth0 (`replace` = idempotent). Verified to
+  have landed — a silently-unapplied delay would make the slow suite vacuous
+  (the partition IP bug, JEPSEN.md §4)."
+  (tc! node ["qdisc" "replace" "dev" "eth0" "root" "netem"
+             "delay" (str delay-ms "ms")])
+  (let [pid (container-pid node)
+        {:keys [out exit]}
+        (sh/sh "sudo" "nsenter" "--net" "-t" pid "tc" "qdisc" "show" "dev" "eth0")]
+    (when (or (not= exit 0) (not (str/includes? out "netem")))
+      (throw (RuntimeException. (str "netem delay did not land on " node ": " out))))))
+
+(defn- clear-delay! [node]
+  (try (tc! node ["qdisc" "del" "dev" "eth0" "root"]) (catch Exception _)))
+
+(defn heal-delays! []
+  (doseq [n all-nodes]
+    (clear-delay! n)))
+
 ;; Public effect functions
 
 (defn kill [node]
@@ -104,12 +137,21 @@
   (doseq [n all-nodes]
     (try (iptables-flush n) (catch Exception _))))
 
+(defn slow! [[node delay-ms]]
+  "Egress-only delay: the victim's own sends (heartbeats, AppendEntries,
+  replies) are delayed; peers' traffic *to* it is not (ingress delay needs an
+  ifb qdisc). Slowing the leader still breaks heartbeat cadence and forces
+  elections — the shape S7 pins both-sides in-JVM; this is the honest
+  kernel-level version of it."
+  (delay! node delay-ms))
+
 ;; Nemesis record
 
 (deftype Nemesis [nodes]
   nem/Nemesis
   (setup! [this test]
     (heal-partition)
+    (heal-delays!)
     this)
   (invoke! [this test op]
     (case (:f op)
@@ -117,10 +159,13 @@
       :start          (start (:value op))
       :partition      (partition! (:value op))
       :heal-partition (heal-partition)
+      :slow           (slow! (:value op))
+      :heal-delay     (heal-delays!)
       (throw (RuntimeException. (str "Unknown nemesis f: " (:f op)))))
     (assoc op :type :info))
   (teardown! [this test]
     (heal-partition)
+    (heal-delays!)
     nil))
 
 (defn make [nodes]

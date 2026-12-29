@@ -1,5 +1,5 @@
 (ns raftcache.tests
-  "Eleven Jepsen test suites for RaftCache (design/JEPSEN.md §5).
+  "Thirteen Jepsen test suites for RaftCache (design/JEPSEN.md §5).
 
   Suites (in recommended run order):
     register           – 1 key, conc 1, no nemesis (baseline linearizability)
@@ -9,6 +9,11 @@
     churn              – 5 keys, conc 10, rapid kill/start flapping
     partition-halves   – 5 keys, conc 10, 2 v 3 partition then heal, repeat
     partition-random   – 5 keys, conc 10, single-node isolation then heal, repeat
+    slow-node          – 5 keys, conc 10, egress netem delay (200–400 ms) on a
+                          random node then heal, twice (slow-leader shape, kernel
+                          level; WGL + in-window :ok-availability bar)
+    slow-node-long     – 5 keys, conc 10, 100 ops/key under twelve slow/heal
+                          cycles (~96 s of delay) — the long analysis run
     mixed              – 5 keys, conc 10, interleaved kills + partitions
     snapshot-install   – 5 keys, conc 10, 200 ops/key: target held down until
                          the leader compacts past it, then restarted so it MUST
@@ -137,6 +142,56 @@
     {:linearizability (consistency-checker)
      :perf            (perf/info-perf)}))
 
+;; Slow-window availability (slow-node only): WGL proves safety under delay,
+;; but a stalled cluster only produces :info completions and is still
+;; linearizable — liveness under slowness needs its own bar (the Jepsen
+;; analogue of S7's resolved-delta bar). A data op counts as in-window when
+;; its :invoke lands between a :slow and the next :heal-delay invoke; the
+;; suite requires at least 10 in-window ops and at least half of them :ok.
+(defn- slow-window-ok-counts [history]
+  (loop [ops history
+         windows []          ;; [start end] pairs; end nil = still open
+         open-start nil
+         pending {}          ;; process -> invoke time
+         total 0 ok 0]
+    (if-let [op (first ops)]
+      (let [in-window? (fn [t]
+                         (boolean (or (and open-start (<= open-start t))
+                                      (some (fn [[s e]]
+                                              (and (<= s t) (or (nil? e) (<= t e))))
+                                            windows))))]
+        (cond
+          (and (= :nemesis (:process op)) (= :invoke (:type op)) (= :slow (:f op)))
+          (recur (rest ops) windows (:time op) pending total ok)
+
+          (and (= :nemesis (:process op)) (= :invoke (:type op)) (= :heal-delay (:f op)))
+          (recur (rest ops) (conj windows [open-start (:time op)]) nil pending total ok)
+
+          (= :invoke (:type op))
+          (recur (rest ops) windows open-start
+                 (assoc pending (:process op) (:time op)) total ok)
+
+          :else ;; completion (:ok / :info / :fail) of a pending invoke
+          (let [t (get pending (:process op))]
+            (recur (rest ops) windows open-start (dissoc pending (:process op))
+                   (if (and t (in-window? t)) (inc total) total)
+                   (if (and t (in-window? t) (= :ok (:type op))) (inc ok) ok)))))
+      [(if open-start (conj windows [open-start nil]) windows) total ok])))
+
+(def slow-availability-checker
+  (reify checker/Checker
+    (check [_ _test history _opts]
+      (let [[_ total ok] (slow-window-ok-counts history)]
+        (cond
+          (< total 10)
+          {:valid? false
+           :reason (str "only " total " data ops invoked inside slow windows (need >= 10)")}
+          (>= (/ ok total) 0.5)
+          {:valid? true :slow-ok-fraction (/ ok total)}
+          :else
+          {:valid? false
+           :reason (str "only " ok "/" total " data ops :ok inside slow windows")})))))
+
 ;; Per-key generators (emit RAW values, not tuples)
 
 (defn- fgen [_]
@@ -225,6 +280,23 @@
      (assoc {:f :partition :value [(nth nodes m)]} :type :invoke)
      (gen/sleep 5)
      (assoc {:f :heal-partition} :type :invoke)
+     (gen/sleep 3)]))
+
+(defn- nemesis-slow-node []
+  "Egress netem delay on a random node, then heal — twice, at different
+  delays. When the victim is the leader, heartbeats land late and the
+  healthy majority may elect among themselves; when it is a follower it
+  lags and must catch up on heal. The victim is random because the
+  harness has no leader discovery — the slow-leader shape is hit
+  statistically, as with kill-leader."
+  (let [pick (fn [] [(nth nodes (rand/long 5)) (nth [200 300 400] (rand/long 3))])]
+    [(assoc {:f :slow :value (pick)} :type :invoke)
+     (gen/sleep 5)
+     (assoc {:f :heal-delay} :type :invoke)
+     (gen/sleep 3)
+     (assoc {:f :slow :value (pick)} :type :invoke)
+     (gen/sleep 5)
+     (assoc {:f :heal-delay} :type :invoke)
      (gen/sleep 3)]))
 
 (defn- nemesis-mixed []
@@ -316,6 +388,59 @@
                (independent/concurrent-generator 2 [1 2 3 4 5] fgen)
                (gen/nemesis (nemesis-partition-random)))
              nemy/base))
+
+(defn- slow-checker []
+  "WGL + slow-window availability + perf, for the slow suites only."
+  (checker/compose
+    {:linearizability   (consistency-checker)
+     :slow-availability slow-availability-checker
+     :perf              (perf/info-perf)}))
+
+(def slow-node
+  "5 keys, conc 10, egress netem delay (200–400 ms) on a random node then
+   heal, twice. Safety: WGL. Liveness under delay: slow-availability
+   (>= 10 in-window data ops, >= half :ok) — WGL alone would pass a
+   stalled cluster, whose ops only complete as :info."
+  (assoc (base-test "slow-node" 10
+                    (gen/any
+                      (independent/concurrent-generator 2 [1 2 3 4 5] fgen)
+                      (gen/nemesis (nemesis-slow-node)))
+                    nemy/base)
+         :checker (slow-checker)))
+
+(defn- fgen-slow-long [_]
+  "100 random read/write ops per key — enough data ops for the slow
+   windows of `slow-node-long` to carry a meaningful :ok fraction."
+  (vec (for [_ (range 100)]
+         (gen/limit 1
+                    (gen/mix [(fn [] {:type :invoke :f :write :value (rand/long 1000)})
+                              (fn [] {:type :invoke :f :read})])))))
+
+(defn- nemesis-slow-node-long []
+  "Twelve slow/heal cycles over a shuffled node rotation (every node a
+   victim ~2-3 times, delay 200/300/400 ms), 5 s holds — ~96 s of fault
+   injection so the long run exercises leadership turnover and catch-up
+   under sustained slowness, not one window."
+  (let [rotation (take 12 (cycle (shuffle nodes)))]
+    (vec (apply concat
+               (for [n rotation]
+                 [(assoc {:f :slow :value [n (nth [200 300 400] (rand/long 3))]}
+                          :type :invoke)
+                  (gen/sleep 5)
+                  (assoc {:f :heal-delay} :type :invoke)
+                  (gen/sleep 3)])))))
+
+(def slow-node-long
+  "5 keys, conc 10, 100 ops/key (500 total) under twelve slow/heal
+   cycles — the long slow-node run for issue analysis: repeated
+   leadership turnover and follower catch-up under sustained delay,
+   gated by WGL + slow-availability like `slow-node`."
+  (assoc (base-test "slow-node-long" 10
+                    (gen/any
+                      (independent/concurrent-generator 2 [1 2 3 4 5] fgen-slow-long)
+                      (gen/nemesis (nemesis-slow-node-long)))
+                    nemy/base)
+         :checker (slow-checker)))
 
 (def mixed
   "5 keys, conc 10, interleaved kills + partitions."
@@ -840,6 +965,8 @@
    :churn              churn
    :partition-halves   partition-halves
    :partition-random   partition-random
+   :slow-node          slow-node
+   :slow-node-long     slow-node-long
    :mixed              mixed
    :snapshot-install   snapshot-install
    :soak               soak

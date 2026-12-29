@@ -65,7 +65,7 @@
   (let [name (or (first args)
                  (do (println "Usage: raftcache.runner <suite-name> [negctl] [recheck <suite> <time>]")
                      (println "Available: register | register-multi | kill-leader | double-kill |"
-                              "churn | partition-halves | partition-random | mixed | snapshot-install | soak | marathon |"
+                              "churn | partition-halves | partition-random | slow-node | slow-node-long | mixed | snapshot-install | soak | marathon |"
                                "endurance | endurance-smoke | endurance-hot | endurance-extreme | endurance-storm |"
                                " storm-smoke | two-kill-storm | all | negctl | recheck")
                      (flush)
