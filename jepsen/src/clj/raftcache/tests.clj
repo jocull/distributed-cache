@@ -1,5 +1,5 @@
 (ns raftcache.tests
-  "Nineteen Jepsen test suites for RaftCache (design/JEPSEN.md §5).
+  "Twenty-four Jepsen test suites for RaftCache (design/JEPSEN.md §5).
 
   Suites (in recommended run order):
     register           – 1 key, conc 1, no nemesis (baseline linearizability)
@@ -23,6 +23,8 @@
                           minority only)
     slow-pair-jitter   – egress delay+jitter on pairs at once
     slow-trio-bidir.   – both-direction jitter on trios at once (hardest)
+    slow-*-long        – 500 ops, twelve cycles of the multi-node shapes
+    slow-trio-bidir-h15 – four trio sets at 15 s holds (snapshot probe)
     mixed              – 5 keys, conc 10, interleaved kills + partitions
     snapshot-install   – 5 keys, conc 10, 200 ops/key: target held down until
                          the leader compacts past it, then restarted so it MUST
@@ -157,12 +159,22 @@
 ;; analogue of S7's resolved-delta bar). A data op counts as in-window when
 ;; its :invoke lands between a :slow and the next :heal-delay invoke; the
 ;; suite requires at least 10 in-window ops and at least half of them :ok.
+(defn- latency-ms-stats [xs]
+  "Quantiles (ms) of a completion-latency sample; history :time is ns."
+  (if (empty? xs)
+    {:count 0}
+    (let [sorted (sort xs)
+          n (count sorted)
+          pick (fn [p] (/ (nth sorted (min (dec n) (int (Math/floor (* p n))))) 1e6))]
+      {:count n :p50 (pick 0.5) :p95 (pick 0.95) :max (/ (last sorted) 1e6)})))
+
 (defn- slow-window-ok-counts [history]
   (loop [ops history
          windows []          ;; [start end] pairs; end nil = still open
          open-start nil
-         pending {}          ;; process -> invoke time
-         total 0 ok 0]
+         pending {}          ;; process -> [invoke time, in-window?]
+         total 0 ok 0
+         in-latencies [] out-latencies []]
     (if-let [op (first ops)]
       (let [in-window? (fn [t]
                          (boolean (or (and open-start (<= open-start t))
@@ -175,37 +187,46 @@
                   :slow-set :slow-jitter-set :slow-bidirectional-set} (:f op)))
           ;; Keep the earliest start when a set's second/third node is
           ;; slowed while a window is already open.
-          (recur (rest ops) windows (or open-start (:time op)) pending total ok)
+          (recur (rest ops) windows (or open-start (:time op)) pending total ok
+                 in-latencies out-latencies)
 
           (and (= :nemesis (:process op)) (= :invoke (:type op)) (= :heal-delay (:f op)))
           (recur (rest ops)
                  (if open-start (conj windows [open-start (:time op)]) windows)
-                 nil pending total ok)
+                 nil pending total ok in-latencies out-latencies)
 
           (= :invoke (:type op))
           (recur (rest ops) windows open-start
-                 (assoc pending (:process op) (:time op)) total ok)
+                 (assoc pending (:process op) [(:time op) (in-window? (:time op))])
+                 total ok in-latencies out-latencies)
 
           :else ;; completion (:ok / :info / :fail) of a pending invoke
-          (let [t (get pending (:process op))]
+          (let [[t in?] (get pending (:process op))]
             (recur (rest ops) windows open-start (dissoc pending (:process op))
-                   (if (and t (in-window? t)) (inc total) total)
-                   (if (and t (in-window? t) (= :ok (:type op))) (inc ok) ok)))))
-      [(if open-start (conj windows [open-start nil]) windows) total ok])))
+                   (if in? (inc total) total)
+                   (if (and in? (= :ok (:type op))) (inc ok) ok)
+                   (if (and t in?) (conj in-latencies (- (:time op) t)) in-latencies)
+                   (if (and t (not in?)) (conj out-latencies (- (:time op) t)) out-latencies)))))
+      [(if open-start (conj windows [open-start nil]) windows) total ok
+       in-latencies out-latencies])))
 
 (def slow-availability-checker
   (reify checker/Checker
     (check [_ _test history _opts]
-      (let [[_ total ok] (slow-window-ok-counts history)]
+      (let [[_ total ok in-lat out-lat] (slow-window-ok-counts history)
+            stats {:in-window-latency-ms  (latency-ms-stats in-lat)
+                   :out-of-window-latency-ms (latency-ms-stats out-lat)}]
         (cond
           (< total 10)
-          {:valid? false
-           :reason (str "only " total " data ops invoked inside slow windows (need >= 10)")}
+          (merge {:valid? false
+                  :reason (str "only " total " data ops invoked inside slow windows (need >= 10)")}
+                 stats)
           (>= (/ ok total) 0.5)
-          {:valid? true :slow-ok-fraction (/ ok total)}
+          (merge {:valid? true :slow-ok-fraction (/ ok total)} stats)
           :else
-          {:valid? false
-           :reason (str "only " ok "/" total " data ops :ok inside slow windows")})))))
+          (merge {:valid? false
+                  :reason (str "only " ok "/" total " data ops :ok inside slow windows")}
+                 stats))))))
 
 ;; Per-key generators (emit RAW values, not tuples)
 
@@ -344,53 +365,84 @@
 ;; 5 s, then :heal-delay clears all of them. Sets come from a shuffled
 ;; rotation stepped by 1, so every node appears in several sets.
 
-(defn- slow-set-cycle [f value]
+(defn- slow-set-cycle [f value hold-sec]
   [(assoc {:f f :value value} :type :invoke)
-   (gen/sleep 5)
+   (gen/sleep hold-sec)
    (assoc {:f :heal-delay} :type :invoke)
    (gen/sleep 3)])
+
+(defn- slow-sets [size count]
+  "Overlapping sets of `size` nodes, stepping by 1 over a shuffled
+   rotation, `count` of them."
+  (take count (partition size 1 (cycle (shuffle nodes)))))
+
+(defn- slow-set-generator [f value-fn size count hold-sec]
+  (vec (apply concat
+             (for [s (slow-sets size count)]
+               (slow-set-cycle f (value-fn (vec s)) hold-sec)))))
 
 (defn- nemesis-slow-pair []
   "Egress constant delay (200–400 ms) on PAIRS of nodes at once, four
    overlapping pairs from a shuffled rotation. A fast majority (3 of 5)
    always remains, so commits should never stall."
-  (let [sets (take 4 (partition 2 1 (cycle (shuffle nodes))))]
-    (vec (apply concat
-               (for [s sets]
-                 (slow-set-cycle :slow-set
-                                 {:nodes (vec s)
-                                  :delay-ms (nth [200 300 400] (rand/long 3))}))))))
+  (slow-set-generator :slow-set
+                      (fn [s] {:nodes s :delay-ms (nth [200 300 400] (rand/long 3))})
+                      2 4 5))
 
 (defn- nemesis-slow-trio []
   "Egress constant delay (200–400 ms) on TRIOS of nodes at once, four
    overlapping trios. Only a fast minority (2 of 5) remains — no fast
    quorum — so the slowed majority must carry commits at latency."
-  (let [sets (take 4 (partition 3 1 (cycle (shuffle nodes))))]
-    (vec (apply concat
-               (for [s sets]
-                 (slow-set-cycle :slow-set
-                                 {:nodes (vec s)
-                                  :delay-ms (nth [200 300 400] (rand/long 3))}))))))
+  (slow-set-generator :slow-set
+                      (fn [s] {:nodes s :delay-ms (nth [200 300 400] (rand/long 3))})
+                      3 4 5))
 
 (defn- nemesis-slow-pair-jitter []
   "Egress delay+jitter (900±500 ms, 5% loss) on PAIRS at once, four
    overlapping pairs. A fast majority remains, so elections among the
    fast nodes should carry the cluster."
-  (let [sets (take 4 (partition 2 1 (cycle (shuffle nodes))))]
-    (vec (apply concat
-               (for [s sets]
-                 (slow-set-cycle :slow-jitter-set
-                                 {:nodes (vec s) :base-ms 900 :jitter-ms 500}))))))
+  (slow-set-generator :slow-jitter-set
+                      (fn [s] {:nodes s :base-ms 900 :jitter-ms 500})
+                      2 4 5))
 
 (defn- nemesis-slow-trio-bidirectional []
   "Both-direction jitter (900±500 ms, 5% loss, egress + ifb ingress) on
    TRIOS at once, four overlapping trios. Only two fast nodes remain —
    the hardest shape: no fast quorum, ACK/vote receipt degraded on the
    majority, election timeouts firing everywhere."
-  (let [sets (take 4 (partition 3 1 (cycle (shuffle nodes))))]
-    (vec (apply concat
-               (for [s sets]
-                 (slow-set-cycle :slow-bidirectional-set {:nodes (vec s)}))))))
+  (slow-set-generator :slow-bidirectional-set
+                      (fn [s] {:nodes s})
+                      3 4 5))
+
+;; Long variants: 12 cycles (96 s of fault injection) on the 500-op
+;; fgen-slow-long profile, for real validation rather than smoke.
+(defn- nemesis-slow-pair-long []
+  (slow-set-generator :slow-set
+                      (fn [s] {:nodes s :delay-ms (nth [200 300 400] (rand/long 3))})
+                      2 12 5))
+
+(defn- nemesis-slow-trio-long []
+  (slow-set-generator :slow-set
+                      (fn [s] {:nodes s :delay-ms (nth [200 300 400] (rand/long 3))})
+                      3 12 5))
+
+(defn- nemesis-slow-pair-jitter-long []
+  (slow-set-generator :slow-jitter-set
+                      (fn [s] {:nodes s :base-ms 900 :jitter-ms 500})
+                      2 12 5))
+
+(defn- nemesis-slow-trio-bidirectional-long []
+  (slow-set-generator :slow-bidirectional-set
+                      (fn [s] {:nodes s})
+                      3 12 5))
+
+(defn- nemesis-slow-trio-bidirectional-hold15 []
+  "Four trios at 15 s holds (60 s of fault injection): does a slowed
+   follower fall behind far enough to need a snapshot on heal, or does
+   TCP delivery keep nextIndex current? Checked in node logs."
+  (slow-set-generator :slow-bidirectional-set
+                      (fn [s] {:nodes s})
+                      3 4 15))
 
 (defn- nemesis-mixed []
   (let [n (rand/long 5)
@@ -601,6 +653,45 @@
                       (gen/nemesis (nemesis-slow-trio-bidirectional)))
                     nemy/base)
          :checker (slow-checker)))
+
+(defn- slow-long-suite [name nemesis-gen]
+  "500-op (fgen-slow-long) version of a multi-node slow suite, gated by
+   the slow checker with windowed latency stats. `nemesis-gen` must be
+   CALLED here: Jepsen re-calls function generators when they exhaust,
+   so passing the function would loop the nemesis forever (found live —
+   slow-pair-long ran 2 hours)."
+  (assoc (base-test name 10
+                    (gen/any
+                      (independent/concurrent-generator 2 [1 2 3 4 5] fgen-slow-long)
+                      (gen/nemesis (nemesis-gen)))
+                    nemy/base)
+         :checker (slow-checker)))
+
+(def slow-pair-long
+  "500 ops under twelve pair sets (constant egress delay) — long
+   validation of `slow-pair`."
+  (slow-long-suite "slow-pair-long" nemesis-slow-pair-long))
+
+(def slow-trio-long
+  "500 ops under twelve trio sets (constant egress delay, fast minority
+   only) — long validation of `slow-trio`."
+  (slow-long-suite "slow-trio-long" nemesis-slow-trio-long))
+
+(def slow-pair-jitter-long
+  "500 ops under twelve pair sets (egress delay+jitter) — long
+   validation of `slow-pair-jitter`."
+  (slow-long-suite "slow-pair-jitter-long" nemesis-slow-pair-jitter-long))
+
+(def slow-trio-bidirectional-long
+  "500 ops under twelve trio sets (both-direction jitter) — long
+   validation of `slow-trio-bidirectional`."
+  (slow-long-suite "slow-trio-bidirectional-long" nemesis-slow-trio-bidirectional-long))
+
+(def slow-trio-bidirectional-hold15
+  "500 ops under four trio sets at 15 s holds (both-direction jitter) —
+   probes whether a slowed follower falls far enough behind to need a
+   snapshot on heal (checked in node logs)."
+  (slow-long-suite "slow-trio-bidirectional-hold15" nemesis-slow-trio-bidirectional-hold15))
 
 (def mixed
   "5 keys, conc 10, interleaved kills + partitions."
@@ -1133,6 +1224,11 @@
    :slow-trio             slow-trio
    :slow-pair-jitter      slow-pair-jitter
    :slow-trio-bidirectional slow-trio-bidirectional
+   :slow-pair-long         slow-pair-long
+   :slow-trio-long         slow-trio-long
+   :slow-pair-jitter-long  slow-pair-jitter-long
+   :slow-trio-bidirectional-long slow-trio-bidirectional-long
+   :slow-trio-bidirectional-hold15 slow-trio-bidirectional-hold15
    :mixed              mixed
    :snapshot-install   snapshot-install
    :soak               soak
