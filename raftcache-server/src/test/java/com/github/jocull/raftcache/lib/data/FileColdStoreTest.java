@@ -1,0 +1,223 @@
+package com.github.jocull.raftcache.lib.data;
+
+import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
+
+import java.io.IOException;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.util.List;
+import java.util.Map;
+import java.util.Optional;
+
+import static org.junit.jupiter.api.Assertions.assertArrayEquals;
+import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertThrows;
+import static org.junit.jupiter.api.Assertions.assertTrue;
+
+/**
+ * Pins the {@link FileColdStore} contract (design/HOT-COLD-TIERING-P1.md):
+ * forced puts, version/expiry-guarded reads, invalidate, per-partition
+ * rotation, and the discard-on-open rule. The directory is a JUnit
+ * {@code @TempDir}, so the tests never touch a shared location.
+ */
+class FileColdStoreTest {
+
+    private static DataVersion value(long version, String field, byte[] bytes) {
+        return new DataVersion(Map.of(field, bytes), version);
+    }
+
+    private static void assertDataEquals(DataVersion expected, DataVersion actual) {
+        assertEquals(expected.getVersion(), actual.getVersion());
+        assertEquals(expected.getExpiresAtEpochMillis(), actual.getExpiresAtEpochMillis());
+        assertEquals(expected.getData().keySet(), actual.getData().keySet());
+        for (final Map.Entry<String, byte[]> field : expected.getData().entrySet()) {
+            assertArrayEquals(field.getValue(), actual.getData().get(field.getKey()), field.getKey());
+        }
+    }
+
+    private static List<Path> segmentFiles(Path dir) {
+        try (var list = Files.list(dir)) {
+            return list.filter(Files::isRegularFile)
+                    .filter(p -> p.getFileName().toString().endsWith(".seg"))
+                    .sorted()
+                    .toList();
+        } catch (IOException e) {
+            throw new IllegalStateException("failed to list " + dir, e);
+        }
+    }
+
+    @Test
+    void putThenGet_roundTripsDataVersionAndExpiry(@TempDir Path dir) {
+        try (FileColdStore store = new FileColdStore(dir)) {
+            final DataVersion value = new DataVersion(
+                    Map.of("data", new byte[]{1, 2, 3}, "meta", new byte[]{9}), 7L, 1_800_000_000_000L);
+            store.put(2, "key-1", value);
+
+            final Optional<DataVersion> got = store.get(2, "key-1");
+            assertTrue(got.isPresent());
+            assertDataEquals(value, got.get());
+            assertEquals(1, store.entryCount());
+        }
+    }
+
+    @Test
+    void getOnMissingKeyPartitionOrFreshStore_isEmpty(@TempDir Path dir) {
+        try (FileColdStore store = new FileColdStore(dir)) {
+            assertTrue(store.get(0, "absent").isEmpty());
+            assertEquals(0, store.entryCount());
+            store.put(1, "key", value(1L, "data", new byte[]{1}));
+            assertTrue(store.get(0, "key").isEmpty(), "the key lives in partition 1, not 0");
+            assertTrue(store.get(1, "other").isEmpty());
+        }
+    }
+
+    @Test
+    void overwrite_latestPutWinsAndCountsOnce(@TempDir Path dir) {
+        try (FileColdStore store = new FileColdStore(dir)) {
+            store.put(0, "key", value(1L, "data", new byte[]{1}));
+            store.put(0, "key", value(2L, "data", new byte[]{2, 3}));
+
+            final Optional<DataVersion> got = store.get(0, "key");
+            assertTrue(got.isPresent());
+            assertDataEquals(value(2L, "data", new byte[]{2, 3}), got.get());
+            assertEquals(1, store.entryCount());
+        }
+    }
+
+    @Test
+    void expiredEntry_isAMissAndReaped(@TempDir Path dir) {
+        try (FileColdStore store = new FileColdStore(dir)) {
+            store.put(0, "key", new DataVersion(Map.of("data", new byte[]{1}), 1L,
+                    System.currentTimeMillis() - 1L));
+
+            assertTrue(store.get(0, "key").isEmpty(), "an expired cold entry is never served");
+            assertEquals(0, store.entryCount(), "the miss reaps the index entry");
+        }
+    }
+
+    @Test
+    void invalidate_dropsTheColdCopyUntilRePut(@TempDir Path dir) {
+        try (FileColdStore store = new FileColdStore(dir)) {
+            store.put(0, "key", value(1L, "data", new byte[]{1}));
+            store.invalidate(0, "key");
+            assertTrue(store.get(0, "key").isEmpty());
+            assertEquals(0, store.entryCount());
+
+            store.put(0, "key", value(2L, "data", new byte[]{2}));
+            assertDataEquals(value(2L, "data", new byte[]{2}), store.get(0, "key").orElseThrow());
+        }
+    }
+
+    @Test
+    void invalidateAll_dropsEveryPartition(@TempDir Path dir) {
+        try (FileColdStore store = new FileColdStore(dir)) {
+            store.put(0, "a", value(1L, "data", new byte[]{1}));
+            store.put(3, "b", value(1L, "data", new byte[]{2}));
+            store.invalidateAll();
+
+            assertTrue(store.get(0, "a").isEmpty());
+            assertTrue(store.get(3, "b").isEmpty());
+            assertEquals(0, store.entryCount());
+        }
+    }
+
+    @Test
+    void entries_returnsOnlyThePartitionsLiveEntries(@TempDir Path dir) {
+        try (FileColdStore store = new FileColdStore(dir)) {
+            store.put(0, "a", value(1L, "data", new byte[]{1}));
+            store.put(0, "expired", new DataVersion(Map.of("data", new byte[]{1}), 1L,
+                    System.currentTimeMillis() - 1L));
+            store.put(1, "b", value(1L, "data", new byte[]{2}));
+
+            assertEquals(Map.of("a", value(1L, "data", new byte[]{1})).keySet(),
+                    store.entries(0).keySet(), "expired entries are excluded");
+            assertDataEquals(value(1L, "data", new byte[]{1}), store.entries(0).get("a"));
+            assertEquals(1, store.entries(1).size());
+            assertTrue(store.entries(2).isEmpty());
+        }
+    }
+
+    @Test
+    void rotation_rewritesLiveRecordsAndDropsSupersededOnes(@TempDir Path dir) {
+        // A 120-byte cap fits header + two ~48-byte records; the third put rotates.
+        try (FileColdStore store = new FileColdStore(dir, 120L)) {
+            store.put(0, "k1", value(1L, "data", new byte[]{1}));
+            store.put(0, "k2", value(1L, "data", new byte[]{2}));
+            store.put(0, "k3", value(1L, "data", new byte[]{3}));
+
+            assertEquals(1, segmentFiles(dir).size(), "rotation leaves exactly one live segment");
+            assertTrue(segmentFiles(dir).get(0).getFileName().toString().endsWith("-1.seg"),
+                    "the live segment is generation 1");
+            assertDataEquals(value(1L, "data", new byte[]{1}), store.get(0, "k1").orElseThrow());
+            assertDataEquals(value(1L, "data", new byte[]{2}), store.get(0, "k2").orElseThrow());
+            assertDataEquals(value(1L, "data", new byte[]{3}), store.get(0, "k3").orElseThrow());
+
+            // Overwrite k1, then force another rotation: the old k1 record must not resurface.
+            store.put(0, "k1", value(2L, "data", new byte[]{9, 9}));
+            store.put(0, "k4", value(1L, "data", new byte[]{4}));
+            assertDataEquals(value(2L, "data", new byte[]{9, 9}), store.get(0, "k1").orElseThrow());
+            assertEquals(1, segmentFiles(dir).size());
+        }
+    }
+
+    @Test
+    void reopen_discardsTheColdTier(@TempDir Path dir) {
+        try (FileColdStore store = new FileColdStore(dir)) {
+            store.put(0, "key", value(1L, "data", new byte[]{1}));
+            assertTrue(store.get(0, "key").isPresent());
+        }
+        try (FileColdStore reopened = new FileColdStore(dir)) {
+            assertTrue(reopened.get(0, "key").isEmpty(),
+                    "the cold tier is discarded on open (HOT-COLD-TIERING.md §5)");
+            assertEquals(0, reopened.entryCount());
+            reopened.put(0, "fresh", value(1L, "data", new byte[]{5}));
+            assertTrue(reopened.get(0, "fresh").isPresent());
+        }
+    }
+
+    @Test
+    void corruptRecord_isAMissNotABadServe(@TempDir Path dir) throws IOException {
+        try (FileColdStore store = new FileColdStore(dir)) {
+            store.put(0, "key", value(1L, "data", new byte[]{1, 2, 3}));
+            final Path segment = segmentFiles(dir).get(0);
+            final byte[] raw = Files.readAllBytes(segment);
+            raw[12] ^= 0xFF; // inside the first record's payload: breaks its CRC
+            Files.write(segment, raw);
+
+            assertTrue(store.get(0, "key").isEmpty(), "a corrupt record is never served");
+            assertEquals(0, store.entryCount(), "the corrupt index entry is dropped");
+        }
+    }
+
+    @Test
+    void invalidArguments_areRejected(@TempDir Path dir) {
+        assertThrows(IllegalArgumentException.class, () -> new FileColdStore((Path) null));
+        assertThrows(IllegalArgumentException.class, () -> new FileColdStore(dir, 9L));
+        assertThrows(IllegalArgumentException.class, () -> new FileColdStore(dir, 0L));
+
+        try (FileColdStore store = new FileColdStore(dir)) {
+            assertThrows(IllegalArgumentException.class, () -> store.put(-1, "key", value(1L, "data", new byte[]{1})));
+            assertThrows(IllegalArgumentException.class, () -> store.put(0, null, value(1L, "data", new byte[]{1})));
+            assertThrows(IllegalArgumentException.class, () -> store.put(0, "key", null));
+            assertThrows(IllegalArgumentException.class, () -> store.put(0, "key", value(-1L, "data", new byte[]{1})));
+            assertThrows(IllegalArgumentException.class, () -> store.get(-1, "key"));
+            assertThrows(IllegalArgumentException.class, () -> store.get(0, null));
+            assertThrows(IllegalArgumentException.class, () -> store.invalidate(0, null));
+            assertThrows(IllegalArgumentException.class, () -> store.entries(-1));
+            assertEquals(0, store.entryCount(), "rejected puts store nothing");
+        }
+    }
+
+    @Test
+    void useAfterClose_throwsAndDoubleCloseIsANoOp(@TempDir Path dir) {
+        final FileColdStore store = new FileColdStore(dir);
+        store.put(0, "key", value(1L, "data", new byte[]{1}));
+        store.close();
+        store.close();
+
+        assertThrows(IllegalStateException.class, () -> store.get(0, "key"));
+        assertThrows(IllegalStateException.class, () -> store.put(0, "key", value(1L, "data", new byte[]{1})));
+        assertThrows(IllegalStateException.class, store::entryCount);
+    }
+}

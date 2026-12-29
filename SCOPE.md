@@ -594,7 +594,10 @@ which stay the detailed record.
    ever changes. **2026-12-29 (user):** the separate "spill" intent is a *tiered
    cache*, not an authoritative backing store — memory is current, disk may be
    stale, touch promotes, idle/capacity demotes (flush-on-evict); design intent
-   recorded in `design/HOT-COLD-TIERING.md`.
+   recorded in `design/HOT-COLD-TIERING.md`. **P1 landed (inert):** the cold
+   store alone — `design/HOT-COLD-TIERING-P1.md`, `ColdStore` +
+   `FileColdStore` (forced per-partition segments, ephemeral index,
+   rotation), 12 tests, no `PartitionMap` wiring yet.
 3. **EXPIRE / TTL (per-entry expiration)** *(done in this branch — Signed-off work plan item 2,
    commit `f8e901d`)* — TTL as its own capability: per-entry TTLs on values, an expiration
    mechanism (sweep, checked read, and a replicated `EXPIRE` command), consistent across the

@@ -1,0 +1,76 @@
+package com.github.jocull.raftcache.lib.data;
+
+import java.util.Map;
+import java.util.Optional;
+
+/**
+ * The cold (disk) tier of the hot/cold state machine
+ * (design/HOT-COLD-TIERING.md, P1: design/HOT-COLD-TIERING-P1.md).
+ *
+ * <p>An append-only, per-partition segment store for flushed copies of
+ * entries that have gone quiet. It is a <em>cache</em> tier, not a
+ * durability mechanism: the cold index is in-memory only and starts empty
+ * on every open, so a terminated node loses its cold tier exactly like its
+ * hot memory and rebuilds state from the Raft log/snapshot.
+ *
+ * <p>{@link #put} is the flush-on-evict seam: it returns only after the
+ * record is written and forced, so a caller may evict the hot copy the
+ * moment {@code put} returns. {@link #get} never serves a stale or corrupt
+ * record: a CRC, key, version, or expiry mismatch is a miss.
+ */
+public interface ColdStore extends AutoCloseable {
+
+    /**
+     * Appends {@code value} for {@code key} in {@code partition} and forces
+     * the segment before returning; only then is the entry indexed.
+     *
+     * @throws IllegalArgumentException if {@code key} or {@code value} is
+     *                                  null, {@code partition} is negative, or
+     *                                  the version is negative
+     * @throws IllegalStateException    if the store is closed, or the write
+     *                                  (including any needed rotation) fails
+     */
+    void put(int partition, String key, DataVersion value);
+
+    /**
+     * The cold copy of {@code key} in {@code partition}, when one is indexed
+     * and still valid (unexpired, version and CRC intact). An absent index
+     * entry, an expired entry, or a corrupt record is a miss, never an error.
+     *
+     * @throws IllegalArgumentException if {@code key} is null or
+     *                                  {@code partition} is negative
+     * @throws IllegalStateException    if the store is closed
+     */
+    Optional<DataVersion> get(int partition, String key);
+
+    /**
+     * Drops the index entry for {@code key} in {@code partition}: a write or
+     * delete has superseded the disk record, which is reclaimed by the next
+     * rotation. No-op when no cold copy is indexed.
+     *
+     * @throws IllegalArgumentException if {@code key} is null or
+     *                                  {@code partition} is negative
+     * @throws IllegalStateException    if the store is closed
+     */
+    void invalidate(int partition, String key);
+
+    /** Drops every index entry (FLUSHALL): all disk records are superseded. */
+    void invalidateAll();
+
+    /**
+     * Every live (unexpired, valid) cold entry of {@code partition}, as a
+     * detached copy — the cold half of a snapshot capture. Expired or
+     * corrupt records are reaped during the scan.
+     *
+     * @throws IllegalArgumentException if {@code partition} is negative
+     * @throws IllegalStateException    if the store is closed
+     */
+    Map<String, DataVersion> entries(int partition);
+
+    /** The number of indexed cold entries, across all partitions. */
+    int entryCount();
+
+    /** Forces and closes every segment file. Idempotent. */
+    @Override
+    void close();
+}

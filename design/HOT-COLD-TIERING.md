@@ -1,9 +1,13 @@
 # Hot/cold tiered storage — design intent
 
-Status: **DESIGN INTENT ONLY (2026-12-29) — no implementation, no spec
-freeze.** Records the clarified model so the tiered store is not mistaken
-for a durable backing database. Follow-up #2 (durable Raft log, F2) is a
-separate concern; see §4.
+Status: **DESIGN INTENT (2026-12-29) — P1 cold store landed, inert.**
+P1 (`design/HOT-COLD-TIERING-P1.md`: `ColdStore` + `FileColdStore`,
+per-partition forced segments, ephemeral index, rotation; 12 tests) is
+not wired into `PartitionMap` — no production behavior change yet.
+Wiring (promotion/demotion, byte budget, flush queue) is P2+, still
+undecided per §12. Records the clarified model so the tiered store is
+not mistaken for a durable backing database. Follow-up #2 (durable Raft
+log, F2) is a separate concern; see §4.
 
 ## 1. The model
 
