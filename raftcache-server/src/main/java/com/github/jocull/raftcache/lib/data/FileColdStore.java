@@ -17,6 +17,8 @@ import java.nio.file.Path;
 import java.nio.file.Paths;
 import java.nio.file.StandardCopyOption;
 import java.nio.file.StandardOpenOption;
+import java.time.Clock;
+import java.util.Objects;
 import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.LinkedHashMap;
@@ -51,13 +53,14 @@ public class FileColdStore implements ColdStore {
 
     private final Path directory;
     private final long maxSegmentBytes;
+    private final Clock clock;
 
     private final Map<Integer, SegmentState> segments = new HashMap<>();
     private final Map<Integer, Map<String, IndexEntry>> index = new HashMap<>();
     private boolean closed = false;
 
     public FileColdStore(Path directory) {
-        this(directory, DEFAULT_MAX_SEGMENT_BYTES);
+        this(directory, DEFAULT_MAX_SEGMENT_BYTES, Clock.systemUTC());
     }
 
     public FileColdStore(String directory) {
@@ -65,24 +68,39 @@ public class FileColdStore implements ColdStore {
     }
 
     public FileColdStore(Path directory, long maxSegmentBytes) {
+        this(directory, maxSegmentBytes, Clock.systemUTC());
+    }
+
+    public FileColdStore(String directory, long maxSegmentBytes) {
+        this(Paths.get(directory), maxSegmentBytes);
+    }
+
+    public FileColdStore(Path directory, Clock clock) {
+        this(directory, DEFAULT_MAX_SEGMENT_BYTES, clock);
+    }
+
+    /**
+     * Same as the two-argument constructor, but expiry is evaluated against
+     * {@code clock} instead of the system clock — a tiered {@link PartitionMap}
+     * and its cold store share one injectable clock in tests.
+     */
+    public FileColdStore(Path directory, long maxSegmentBytes, Clock clock) {
         if (directory == null) {
             throw new IllegalArgumentException("directory must not be null");
         }
         if (maxSegmentBytes <= HEADER_LENGTH) {
             throw new IllegalArgumentException("maxSegmentBytes must exceed the segment header length: " + maxSegmentBytes);
         }
+        Objects.requireNonNull(clock, "clock must not be null");
         this.directory = directory.toAbsolutePath().normalize();
         this.maxSegmentBytes = maxSegmentBytes;
+        this.clock = clock;
         try {
             Files.createDirectories(this.directory);
         } catch (IOException e) {
             throw new IllegalStateException("Failed to create cold-store directory " + this.directory, e);
         }
         discardExistingSegments();
-    }
-
-    public FileColdStore(String directory, long maxSegmentBytes) {
-        this(Paths.get(directory), maxSegmentBytes);
     }
 
     @Override
@@ -138,7 +156,7 @@ public class FileColdStore implements ColdStore {
             partitionIndex.remove(key);
             return Optional.empty();
         }
-        if (!decoded.get().isExpired(System.currentTimeMillis())) {
+        if (!decoded.get().isExpired(clock.millis())) {
             return decoded;
         }
         partitionIndex.remove(key);
@@ -239,7 +257,7 @@ public class FileColdStore implements ColdStore {
         final Map<String, DataVersion> liveValues = new LinkedHashMap<>();
         for (final Map.Entry<String, IndexEntry> entry : live) {
             readRecord(old.channel, entry.getKey(), entry.getValue())
-                    .filter(value -> !value.isExpired(System.currentTimeMillis()))
+                    .filter(value -> !value.isExpired(clock.millis()))
                     .ifPresent(value -> liveValues.put(entry.getKey(), value));
         }
         final Map<String, IndexEntry> rebuilt = new HashMap<>();

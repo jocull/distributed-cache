@@ -597,7 +597,10 @@ which stay the detailed record.
    recorded in `design/HOT-COLD-TIERING.md`. **P1 landed (inert):** the cold
    store alone — `design/HOT-COLD-TIERING-P1.md`, `ColdStore` +
    `FileColdStore` (forced per-partition segments, ephemeral index,
-   rotation), 12 tests, no `PartitionMap` wiring yet.
+   rotation), 12 tests. **P2 landed:** `PartitionMap` wiring —
+   `design/HOT-COLD-TIERING-P2.md` (promotion, write-promote/invalidate,
+   capture/install through both tiers, explicit `demote`), flag-gated
+   default OFF via `-Dnode.hotCold.*`; byte-budget demoter is P3.
 3. **EXPIRE / TTL (per-entry expiration)** *(done in this branch — Signed-off work plan item 2,
    commit `f8e901d`)* — TTL as its own capability: per-entry TTLs on values, an expiration
    mechanism (sweep, checked read, and a replicated `EXPIRE` command), consistent across the

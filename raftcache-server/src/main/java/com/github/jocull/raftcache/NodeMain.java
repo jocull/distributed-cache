@@ -1,6 +1,8 @@
 package com.github.jocull.raftcache;
 
 import com.github.jocull.raftcache.lib.cache.DistributedCache;
+import com.github.jocull.raftcache.lib.data.ColdStore;
+import com.github.jocull.raftcache.lib.data.FileColdStore;
 import com.github.jocull.raftcache.lib.data.PartitionMap;
 import com.github.jocull.raftcache.lib.raft.NodeStates;
 import com.github.jocull.raftcache.lib.raft.RaftManager;
@@ -84,6 +86,7 @@ public final class NodeMain {
     private RaftNode node;
     private PartitionMap map;
     private DistributedCache cache;
+    private ColdStore coldStore;
 
     private final Object stateLock = new Object();
     private boolean stopped = false;
@@ -293,7 +296,11 @@ public final class NodeMain {
 
         // Phase 3 (Main.java:151-156) — same partition-map size constant as Main; this
         // cache replays its own node's committed entries into its own map.
-        map = new PartitionMap(manager.getEventBus(), PARTITION_MAP_SIZE);
+        // Hot/cold tiering (design/HOT-COLD-TIERING.md, P2) is OFF by default:
+        // -Dnode.hotCold.enabled=true with -Dnode.hotCold.dataDir=<dir> builds
+        // a FileColdStore for the map; without a data dir (or when disabled)
+        // the map is the pre-P2 in-memory one. Read here, before start().
+        map = buildPartitionMap(manager.getEventBus());
         cache = new DistributedCache(manager.getEventBus(), List.of(node), map);
 
         // Phase 4 (Main.java:158-161) — strictly sequential: connect, then start (the two
@@ -333,6 +340,21 @@ public final class NodeMain {
             LOGGER.info("node up: {}@{} (state=FOLLOWER, term {})",
                     config.id(), wireAddress(), term);
         }
+    }
+
+    private PartitionMap buildPartitionMap(com.github.jocull.raftcache.lib.event.EventBus eventBus) {
+        final String dataDir = System.getProperty("node.hotCold.dataDir");
+        if (!Boolean.getBoolean("node.hotCold.enabled") || dataDir == null || dataDir.isBlank()) {
+            if (Boolean.getBoolean("node.hotCold.enabled") && (dataDir == null || dataDir.isBlank())) {
+                LOGGER.warn("hot/cold tiering requested (-Dnode.hotCold.enabled=true) but "
+                        + "-Dnode.hotCold.dataDir is unset — keeping the in-memory map");
+            }
+            return new PartitionMap(eventBus, PARTITION_MAP_SIZE);
+        }
+        coldStore = new FileColdStore(java.nio.file.Paths.get(dataDir.trim()));
+        LOGGER.info("hot/cold tiering ENABLED: cold store under {} (demotion stays explicit until P3)",
+                dataDir.trim());
+        return new PartitionMap(eventBus, PARTITION_MAP_SIZE, java.time.Clock.systemUTC(), coldStore);
     }
 
     /**
@@ -424,6 +446,8 @@ public final class NodeMain {
 
     private void teardown() {
         closeQuietly(cache, "cache");
+        closeQuietly(coldStore, "cold store");
+        coldStore = null;
         closeQuietly(manager, "raft manager"); // stops the node's executor
         closeQuietly(middleware, "middleware"); // server socket + channels; frees the port
         cache = null;

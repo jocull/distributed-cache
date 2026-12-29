@@ -85,6 +85,46 @@ class KeyMap {
         keyValue.setData(dataVersion);
     }
 
+    /**
+     * Installs {@code dataVersion} for {@code key} silently — the promotion
+     * path: a cold entry re-entering the hot tier is already-committed state,
+     * so no {@code SetDataEvent} is published (like {@link #restore}).
+     */
+    public void promoteEntry(String key, DataVersion dataVersion) {
+        if (key == null) {
+            throw new IllegalArgumentException("key must not be null");
+        }
+        if (dataVersion == null) {
+            throw new IllegalArgumentException("data must not be null");
+        }
+        final KeyValue keyValue;
+        synchronized (keyMap) {
+            keyValue = keyMap.compute(key, (k, v) -> {
+                if (v == null) {
+                    return new KeyValue(key, this);
+                }
+                return v;
+            });
+        }
+        keyValue.restore(dataVersion);
+    }
+
+    /**
+     * Removes {@code key} silently and returns what was stored, if anything —
+     * the demotion path: the entry moves to the cold tier, it is not deleted,
+     * so no {@code DeleteDataEvent} is published.
+     */
+    public Optional<DataVersion> removeEntry(String key) {
+        if (key == null) {
+            throw new IllegalArgumentException("key must not be null");
+        }
+        final KeyValue removed;
+        synchronized (keyMap) {
+            removed = keyMap.remove(key);
+        }
+        return removed == null ? Optional.empty() : removed.getData();
+    }
+
     public boolean deleteEntry(String key, long version) {
         if (key == null) {
             throw new IllegalArgumentException("key must not be null");

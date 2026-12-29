@@ -9,6 +9,11 @@ public class Partition {
         this.partition = partition;
     }
 
+    /** The partition's index — the key a {@link ColdStore} segment is filed under. */
+    public int getPartition() {
+        return partition;
+    }
+
     @Override
     public boolean equals(Object o) {
         if (this == o) return true;

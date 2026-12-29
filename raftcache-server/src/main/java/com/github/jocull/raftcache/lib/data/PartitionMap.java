@@ -26,6 +26,12 @@ public class PartitionMap {
     private final AtomicLong globalVersion = new AtomicLong(0L);
     private final Map<Partition, KeyMap> partitionMap = new HashMap<>();
     private final Clock clock;
+    // Hot/cold tiering (HOT-COLD-TIERING.md, P2): null = untiered, the
+    // pre-P2 behavior exactly. When set, a hot miss fetches from the cold
+    // store and promotes; writes invalidate the cold copy; capture reads
+    // through both tiers. Demotion is explicit ({@link #demote(String)});
+    // the byte-budget background policy is P3.
+    private final ColdStore coldStore;
 
     // APPLIED STATE (BUG-3, 2026-12-14): the applied position (term, index) and the
     // applied-write token set are STATE of this state machine -- they live HERE, with
@@ -74,6 +80,16 @@ public class PartitionMap {
      * expiring key's clock to exercise TTL expiry deterministically.
      */
     public PartitionMap(EventBus eventBus, int size, Clock clock) {
+        this(eventBus, size, clock, null);
+    }
+
+    /**
+     * Same as above, with a {@link ColdStore} as the cold tier
+     * (HOT-COLD-TIERING.md, P2). {@code null} disables tiering. The caller
+     * owns the store (construction and close); this map only reads/writes
+     * through it, and a failed cold write never drops a hot copy.
+     */
+    public PartitionMap(EventBus eventBus, int size, Clock clock, ColdStore coldStore) {
         Objects.requireNonNull(eventBus, "eventBus must not be null");
         if (size < 1) {
             throw new IllegalArgumentException("Size must be > 0. Provided: " + size);
@@ -82,6 +98,7 @@ public class PartitionMap {
 
         this.eventBus = eventBus;
         this.clock = clock;
+        this.coldStore = coldStore;
         for (int i = 0; i < size; i++) {
             final Partition partition = new Partition(i);
             partitionMap.put(partition, new KeyMap(this, partition));
@@ -122,16 +139,25 @@ public class PartitionMap {
             throw new IllegalArgumentException("pattern must not be null");
         }
         final Pattern compiled = GlobMatcher.compile(pattern);
-        final List<String> matches = new ArrayList<>();
-        for (final KeyMap keyMap : partitionMap.values()) {
-            for (final String key : keyMap.liveKeys()) {
+        final Set<String> matches = new HashSet<>();
+        for (final Map.Entry<Partition, KeyMap> partitionEntry : partitionMap.entrySet()) {
+            for (final String key : partitionEntry.getValue().liveKeys()) {
                 if (GlobMatcher.matches(compiled, key)) {
                     matches.add(key);
                 }
             }
+            if (coldStore != null) {
+                // Cold entries are live keys too; enumeration must not promote them.
+                for (final String key : coldStore.entries(partitionEntry.getKey().getPartition()).keySet()) {
+                    if (GlobMatcher.matches(compiled, key)) {
+                        matches.add(key);
+                    }
+                }
+            }
         }
-        matches.sort(String::compareTo);
-        return matches;
+        final List<String> sorted = new ArrayList<>(matches);
+        sorted.sort(String::compareTo);
+        return sorted;
     }
 
     /**
@@ -166,9 +192,74 @@ public class PartitionMap {
         if (key == null) {
             throw new IllegalArgumentException("key must not be null");
         }
-        return partitionMap.get(getPartitionForKey(key))
-                .getEntry(key)
-                .map(dataVersion -> new KeyDataOutput(key, dataVersion.getData(), dataVersion.getVersion()));
+        final Optional<DataVersion> hot = partitionMap.get(getPartitionForKey(key)).getEntry(key);
+        if (hot.isPresent() || coldStore == null) {
+            return hot.map(dataVersion -> new KeyDataOutput(key, dataVersion.getData(), dataVersion.getVersion()));
+        }
+        // Hot miss on a tiered map: fetch from cold and promote (synchronized
+        // so the fetch-and-install cannot race a demote of the same key).
+        synchronized (this) {
+            final Optional<DataVersion> rechecked = partitionMap.get(getPartitionForKey(key)).getEntry(key);
+            if (rechecked.isPresent()) {
+                return rechecked.map(dataVersion ->
+                        new KeyDataOutput(key, dataVersion.getData(), dataVersion.getVersion()));
+            }
+            return promoteCold(key).map(dataVersion ->
+                    new KeyDataOutput(key, dataVersion.getData(), dataVersion.getVersion()));
+        }
+    }
+
+    /**
+     * Fetches {@code key} from the cold tier and installs it hot, silently.
+     * Caller holds this map's monitor. The cold copy stays indexed as a
+     * flushable shadow (hot always wins on capture/keys); expiry is
+     * re-checked against this map's clock before anything is installed.
+     */
+    private Optional<DataVersion> promoteCold(String key) {
+        if (coldStore == null) {
+            return Optional.empty();
+        }
+        final Partition partition = getPartitionForKey(key);
+        final Optional<DataVersion> cold = coldStore.get(partition.getPartition(), key);
+        if (cold.isEmpty() || cold.get().isExpired(clock.millis())) {
+            if (cold.isPresent()) {
+                coldStore.invalidate(partition.getPartition(), key);
+            }
+            return Optional.empty();
+        }
+        partitionMap.get(partition).promoteEntry(key, cold.get());
+        return cold;
+    }
+
+    /**
+     * Demotes {@code key} to the cold tier: flushes the current hot version
+     * (forced, via {@link ColdStore#put}) and only then drops the hot copy.
+     * A failed flush leaves the hot copy untouched. No state-machine event
+     * is published — the entry is not deleted.
+     *
+     * @return whether a live hot entry was demoted ({@code false} when the
+     *         map is untiered, the key is absent, or it is already expired)
+     */
+    public synchronized boolean demote(String key) {
+        if (coldStore == null) {
+            return false;
+        }
+        if (key == null) {
+            throw new IllegalArgumentException("key must not be null");
+        }
+        final Partition partition = getPartitionForKey(key);
+        final Optional<DataVersion> hot = partitionMap.get(partition).getEntry(key);
+        if (hot.isEmpty()) {
+            return false;
+        }
+        coldStore.put(partition.getPartition(), key, hot.get());
+        partitionMap.get(partition).removeEntry(key);
+        return true;
+    }
+
+    /** Indexed cold entries, across all partitions (0 when untiered). */
+    public int coldEntryCount() {
+        return coldStore == null ? 0 : coldStore.entryCount();
     }
 
     /**
@@ -191,6 +282,9 @@ public class PartitionMap {
         }
         final long version = globalVersion.incrementAndGet();
         partitionMap.get(getPartitionForKey(input.getKey())).setEntry(input.getKey(), new DataVersion(input.getData(), version));
+        if (coldStore != null) {
+            coldStore.invalidate(getPartitionForKey(input.getKey()).getPartition(), input.getKey());
+        }
         keyMutationVersions.put(input.getKey(), version);
         final String token = input.getIdempotencyToken();
         if (token != null) {
@@ -206,8 +300,13 @@ public class PartitionMap {
         }
         final long version = globalVersion.incrementAndGet();
         final boolean deleted = partitionMap.get(getPartitionForKey(key)).deleteEntry(key, version);
+        boolean coldDeleted = false;
+        if (coldStore != null && coldStore.get(getPartitionForKey(key).getPartition(), key).isPresent()) {
+            coldStore.invalidate(getPartitionForKey(key).getPartition(), key);
+            coldDeleted = true;
+        }
         keyMutationVersions.put(key, version);
-        return deleted;
+        return deleted || coldDeleted;
     }
 
     /**
@@ -231,8 +330,12 @@ public class PartitionMap {
         }
         final long version = globalVersion.incrementAndGet();
         final long now = clock.millis();
+        promoteCold(input.getKey());
         final boolean updated = partitionMap.get(getPartitionForKey(input.getKey()))
                 .expireEntry(input.getKey(), version, now, input.getTtl().toMillis());
+        if (updated && coldStore != null) {
+            coldStore.invalidate(getPartitionForKey(input.getKey()).getPartition(), input.getKey());
+        }
         keyMutationVersions.put(input.getKey(), version);
         return updated;
     }
@@ -247,7 +350,15 @@ public class PartitionMap {
         if (key == null) {
             throw new IllegalArgumentException("key must not be null");
         }
-        final Optional<DataVersion> entry = partitionMap.get(getPartitionForKey(key)).getEntry(key);
+        Optional<DataVersion> entry = partitionMap.get(getPartitionForKey(key)).getEntry(key);
+        if (entry.isEmpty() && coldStore != null) {
+            synchronized (this) {
+                entry = partitionMap.get(getPartitionForKey(key)).getEntry(key);
+                if (entry.isEmpty()) {
+                    entry = promoteCold(key);
+                }
+            }
+        }
         if (entry.isEmpty()) {
             return -2L;
         }
@@ -275,8 +386,12 @@ public class PartitionMap {
         }
         final long version = globalVersion.incrementAndGet();
         final long now = clock.millis();
+        promoteCold(input.getKey());
         final boolean cleared = partitionMap.get(getPartitionForKey(input.getKey()))
                 .persistEntry(input.getKey(), version, now);
+        if (cleared && coldStore != null) {
+            coldStore.invalidate(getPartitionForKey(input.getKey()).getPartition(), input.getKey());
+        }
         keyMutationVersions.put(input.getKey(), version);
         return cleared;
     }
@@ -326,6 +441,9 @@ public class PartitionMap {
         for (final KeyMap keyMap : partitionMap.values()) {
             keyMap.restore(Map.of());
         }
+        if (coldStore != null) {
+            coldStore.invalidateAll();
+        }
     }
 
     /**
@@ -343,8 +461,17 @@ public class PartitionMap {
      */
     public Map<String, DataVersion> capture() {
         final Map<String, DataVersion> state = new HashMap<>();
-        for (final KeyMap keyMap : partitionMap.values()) {
-            state.putAll(keyMap.capture());
+        for (final Map.Entry<Partition, KeyMap> partitionEntry : partitionMap.entrySet()) {
+            state.putAll(partitionEntry.getValue().capture());
+            if (coldStore != null) {
+                // Through both tiers; hot wins when both hold the key.
+                for (final Map.Entry<String, DataVersion> coldEntry
+                        : coldStore.entries(partitionEntry.getKey().getPartition()).entrySet()) {
+                    if (!coldEntry.getValue().isExpired(clock.millis())) {
+                        state.putIfAbsent(coldEntry.getKey(), coldEntry.getValue());
+                    }
+                }
+            }
         }
         return state;
     }
@@ -555,10 +682,7 @@ public class PartitionMap {
      * disturb a captured state.
      */
     public synchronized Snapshot captureState() {
-        final Map<String, DataVersion> state = new HashMap<>();
-        for (final KeyMap keyMap : partitionMap.values()) {
-            state.putAll(keyMap.capture());
-        }
+        final Map<String, DataVersion> state = capture();
         // G8: the token's EFFECTS and the mutation ORDER ride the payload with the
         // token set -- the adopting side needs them to decide (I-SUPPRESS) for every
         // carried token and to materialize a missing, un-superseded effect.
@@ -607,6 +731,11 @@ public class PartitionMap {
         }
         for (final Map.Entry<Partition, KeyMap> partitionEntry : partitionMap.entrySet()) {
             partitionEntry.getValue().restore(byPartition.getOrDefault(partitionEntry.getKey(), Map.of()));
+        }
+        // A full replacement: any cold copy is either in the installed state
+        // (now hot) or superseded by its absence.
+        if (coldStore != null) {
+            coldStore.invalidateAll();
         }
         if (maxVersion > globalVersion.get()) {
             globalVersion.set(maxVersion);
