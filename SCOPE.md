@@ -591,7 +591,10 @@ which stay the detailed record.
    shipped in the default config is the durability envelope, and the holders-down
    residual is an accepted limitation, not a defect to fix. Hold stands as recorded
    above; the F2 spec stays on record as the structural option if the durability goal
-   ever changes.
+   ever changes. **2026-12-29 (user):** the separate "spill" intent is a *tiered
+   cache*, not an authoritative backing store — memory is current, disk may be
+   stale, touch promotes, idle/capacity demotes (flush-on-evict); design intent
+   recorded in `design/HOT-COLD-TIERING.md`.
 3. **EXPIRE / TTL (per-entry expiration)** *(done in this branch — Signed-off work plan item 2,
    commit `f8e901d`)* — TTL as its own capability: per-entry TTLs on values, an expiration
    mechanism (sweep, checked read, and a replicated `EXPIRE` command), consistent across the
