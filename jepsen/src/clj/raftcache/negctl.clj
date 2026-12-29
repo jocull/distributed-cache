@@ -108,6 +108,19 @@
                (into (vec (flatten body)) [(slow-op 25 :invoke :heal-delay :nemesis)]))
          h/history)))
 
+(defn- slow-multi-history []
+  "Two :slow invokes (a pair set) then one :heal-delay, with 12 :ok data
+   invokes in between — the multi-node window shape. The window must open
+   on the FIRST invoke and stay open to the heal."
+  (->> (into [(slow-op 0 :invoke :slow :nemesis)
+              (slow-op 1 :invoke :slow :nemesis)]
+             (into (vec (flatten
+                         (for [i (range 12)]
+                           [(slow-op (+ 2 (* i 2)) :invoke :write 0)
+                            (slow-op (+ 3 (* i 2)) :ok :write 0)])))
+                   [(slow-op 27 :invoke :heal-delay :nemesis)]))
+       h/history))
+
 (defn- check-availability [name history]
   (let [result (checker/check-safe tests/slow-availability-checker
                                    {:name name} history {})]
@@ -140,14 +153,16 @@
         valid-res     (check "negctl-valid" (valid-history))
         stalled-res   (check-availability "negctl-slow-stalled" (slow-window-history :info :slow-jitter))
         live-res      (check-availability "negctl-slow-live" (slow-window-history :ok :slow-bidirectional))
+        multi-res     (check-availability "negctl-slow-multi" (slow-multi-history))
         stale-hard?   (false? (:valid? stale-res))
         stale-wgl?    (false? (get-in stale-res [:linearizability :valid?]))
         stale-flagged? (seq (get-in stale-res [:linearizability :failures]))
         valid-passed? (true?  (:valid? valid-res))
         stalled-rejected? (false? (:valid? stalled-res))
         live-passed?      (true?  (:valid? live-res))
+        multi-passed? (true? (:valid? multi-res))
         pass?         (and stale-hard? stale-wgl? stale-flagged? valid-passed?
-                           stalled-rejected? live-passed?)]
+                           stalled-rejected? live-passed? multi-passed?)]
     (println (str "=== NEGATIVE CONTROL: " (if pass? "PASS" "FAIL") " ==="))
     (println (str "  stale read -> :valid? " (pr-str (:valid? stale-res))
                   " (expected false; :unknown would mean the bar degraded)"
@@ -157,6 +172,8 @@
     (println (str "  slow-stalled -> :valid? " (pr-str (:valid? stalled-res))
                   " (expected false)"))
     (println (str "  slow-live    -> :valid? " (pr-str (:valid? live-res))
+                  " (expected true)"))
+    (println (str "  slow-multi   -> :valid? " (pr-str (:valid? multi-res))
                   " (expected true)"))
     (flush)
     pass?))

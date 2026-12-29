@@ -1,5 +1,5 @@
 (ns raftcache.tests
-  "Fifteen Jepsen test suites for RaftCache (design/JEPSEN.md §5).
+  "Nineteen Jepsen test suites for RaftCache (design/JEPSEN.md §5).
 
   Suites (in recommended run order):
     register           – 1 key, conc 1, no nemesis (baseline linearizability)
@@ -18,6 +18,11 @@
                           on a random node, heal, twice — failover-forcing
     slow-node-bidir.   – 5 keys, conc 10, both-direction jitter via ifb,
                           heal, twice
+    slow-pair          – constant egress delay on pairs of nodes at once
+    slow-trio          – constant egress delay on trios at once (fast
+                          minority only)
+    slow-pair-jitter   – egress delay+jitter on pairs at once
+    slow-trio-bidir.   – both-direction jitter on trios at once (hardest)
     mixed              – 5 keys, conc 10, interleaved kills + partitions
     snapshot-install   – 5 keys, conc 10, 200 ops/key: target held down until
                          the leader compacts past it, then restarted so it MUST
@@ -166,8 +171,11 @@
                                             windows))))]
         (cond
           (and (= :nemesis (:process op)) (= :invoke (:type op))
-               (#{:slow :slow-jitter :slow-bidirectional} (:f op)))
-          (recur (rest ops) windows (:time op) pending total ok)
+               (#{:slow :slow-jitter :slow-bidirectional
+                  :slow-set :slow-jitter-set :slow-bidirectional-set} (:f op)))
+          ;; Keep the earliest start when a set's second/third node is
+          ;; slowed while a window is already open.
+          (recur (rest ops) windows (or open-start (:time op)) pending total ok)
 
           (and (= :nemesis (:process op)) (= :invoke (:type op)) (= :heal-delay (:f op)))
           (recur (rest ops)
@@ -331,6 +339,58 @@
                 (gen/sleep 5)
                 (assoc {:f :heal-delay} :type :invoke)
                 (gen/sleep 3)]))))
+
+;; Multi-node slow shapes: each cycle slows a whole SET at once, holds
+;; 5 s, then :heal-delay clears all of them. Sets come from a shuffled
+;; rotation stepped by 1, so every node appears in several sets.
+
+(defn- slow-set-cycle [f value]
+  [(assoc {:f f :value value} :type :invoke)
+   (gen/sleep 5)
+   (assoc {:f :heal-delay} :type :invoke)
+   (gen/sleep 3)])
+
+(defn- nemesis-slow-pair []
+  "Egress constant delay (200–400 ms) on PAIRS of nodes at once, four
+   overlapping pairs from a shuffled rotation. A fast majority (3 of 5)
+   always remains, so commits should never stall."
+  (let [sets (take 4 (partition 2 1 (cycle (shuffle nodes))))]
+    (vec (apply concat
+               (for [s sets]
+                 (slow-set-cycle :slow-set
+                                 {:nodes (vec s)
+                                  :delay-ms (nth [200 300 400] (rand/long 3))}))))))
+
+(defn- nemesis-slow-trio []
+  "Egress constant delay (200–400 ms) on TRIOS of nodes at once, four
+   overlapping trios. Only a fast minority (2 of 5) remains — no fast
+   quorum — so the slowed majority must carry commits at latency."
+  (let [sets (take 4 (partition 3 1 (cycle (shuffle nodes))))]
+    (vec (apply concat
+               (for [s sets]
+                 (slow-set-cycle :slow-set
+                                 {:nodes (vec s)
+                                  :delay-ms (nth [200 300 400] (rand/long 3))}))))))
+
+(defn- nemesis-slow-pair-jitter []
+  "Egress delay+jitter (900±500 ms, 5% loss) on PAIRS at once, four
+   overlapping pairs. A fast majority remains, so elections among the
+   fast nodes should carry the cluster."
+  (let [sets (take 4 (partition 2 1 (cycle (shuffle nodes))))]
+    (vec (apply concat
+               (for [s sets]
+                 (slow-set-cycle :slow-jitter-set
+                                 {:nodes (vec s) :base-ms 900 :jitter-ms 500}))))))
+
+(defn- nemesis-slow-trio-bidirectional []
+  "Both-direction jitter (900±500 ms, 5% loss, egress + ifb ingress) on
+   TRIOS at once, four overlapping trios. Only two fast nodes remain —
+   the hardest shape: no fast quorum, ACK/vote receipt degraded on the
+   majority, election timeouts firing everywhere."
+  (let [sets (take 4 (partition 3 1 (cycle (shuffle nodes))))]
+    (vec (apply concat
+               (for [s sets]
+                 (slow-set-cycle :slow-bidirectional-set {:nodes (vec s)}))))))
 
 (defn- nemesis-mixed []
   (let [n (rand/long 5)
@@ -496,6 +556,49 @@
                     (gen/any
                       (independent/concurrent-generator 2 [1 2 3 4 5] fgen)
                       (gen/nemesis (nemesis-slow-bidirectional)))
+                    nemy/base)
+         :checker (slow-checker)))
+
+(def slow-pair
+  "5 keys, conc 10, constant egress delay on pairs of nodes at once
+   (four overlapping pairs, 200–400 ms) — a fast majority always
+   remains. Same WGL + slow-availability bars."
+  (assoc (base-test "slow-pair" 10
+                    (gen/any
+                      (independent/concurrent-generator 2 [1 2 3 4 5] fgen)
+                      (gen/nemesis (nemesis-slow-pair)))
+                    nemy/base)
+         :checker (slow-checker)))
+
+(def slow-trio
+  "5 keys, conc 10, constant egress delay on trios of nodes at once
+   (four overlapping trios, 200–400 ms) — only a fast minority remains,
+   so the slowed majority must carry commits at latency."
+  (assoc (base-test "slow-trio" 10
+                    (gen/any
+                      (independent/concurrent-generator 2 [1 2 3 4 5] fgen)
+                      (gen/nemesis (nemesis-slow-trio)))
+                    nemy/base)
+         :checker (slow-checker)))
+
+(def slow-pair-jitter
+  "5 keys, conc 10, egress delay+jitter (900±500 ms, 5% loss) on pairs
+   at once (four overlapping pairs) — fast majority, failover-forcing."
+  (assoc (base-test "slow-pair-jitter" 10
+                    (gen/any
+                      (independent/concurrent-generator 2 [1 2 3 4 5] fgen)
+                      (gen/nemesis (nemesis-slow-pair-jitter)))
+                    nemy/base)
+         :checker (slow-checker)))
+
+(def slow-trio-bidirectional
+  "5 keys, conc 10, both-direction jitter (900±500 ms, 5% loss, egress
+   + ifb ingress) on trios at once (four overlapping trios) — only two
+   fast nodes, the hardest slow shape. Same bars."
+  (assoc (base-test "slow-trio-bidirectional" 10
+                    (gen/any
+                      (independent/concurrent-generator 2 [1 2 3 4 5] fgen)
+                      (gen/nemesis (nemesis-slow-trio-bidirectional)))
                     nemy/base)
          :checker (slow-checker)))
 
@@ -1026,6 +1129,10 @@
    :slow-node-long     slow-node-long
    :slow-node-jitter   slow-node-jitter
    :slow-node-bidirectional slow-node-bidirectional
+   :slow-pair             slow-pair
+   :slow-trio             slow-trio
+   :slow-pair-jitter      slow-pair-jitter
+   :slow-trio-bidirectional slow-trio-bidirectional
    :mixed              mixed
    :snapshot-install   snapshot-install
    :soak               soak

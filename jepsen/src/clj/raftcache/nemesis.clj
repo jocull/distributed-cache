@@ -10,6 +10,10 @@
     :slow-jitter      – egress `tc netem` delay + jitter + 5% loss on `:value`
                         ([node base-ms jitter-ms], victim only)
     :slow-bidirectional – egress + ingress (ifb) netem delay+jitter on `:value` (node)
+    :slow-set         – egress constant delay on a SET of nodes (`{:nodes … :delay-ms …}`)
+    :slow-jitter-set  – egress delay+jitter+loss on a SET of nodes
+                        (`{:nodes … :base-ms … :jitter-ms …}`)
+    :slow-bidirectional-set – egress + ingress jitter on a SET of nodes (`{:nodes …}`)
     :heal-delay       – delete netem qdiscs / tear down ifb on all 5 containers
 
   All effects are applied from the host via `docker` CLI and `sudo nsenter`
@@ -202,6 +206,20 @@
     (when (or (not= exit 0) (not (str/includes? out "netem")))
       (throw (RuntimeException. (str "ifb netem did not land on " node ": " out))))))
 
+;; Multi-node slow shapes: one invoke slows a whole set (applied
+;; back-to-back, one node at a time, until the next :heal-delay). With 5
+;; nodes, a set of 2 leaves a fast majority; a set of 3 leaves only a
+;; fast minority — the quorum-boundary shape single-node slow cannot reach.
+
+(defn slow-set! [{:keys [nodes delay-ms]}]
+  (doseq [n nodes] (delay! n delay-ms)))
+
+(defn slow-jitter-set! [{:keys [nodes base-ms jitter-ms]}]
+  (doseq [n nodes] (jitter! n base-ms jitter-ms)))
+
+(defn slow-bidirectional-set! [{:keys [nodes]}]
+  (doseq [n nodes] (slow-bidirectional! n)))
+
 ;; Nemesis record
 
 (deftype Nemesis [nodes]
@@ -219,6 +237,9 @@
       :slow           (slow! (:value op))
       :slow-jitter    (slow-jitter! (:value op))
       :slow-bidirectional (slow-bidirectional! (:value op))
+      :slow-set           (slow-set! (:value op))
+      :slow-jitter-set    (slow-jitter-set! (:value op))
+      :slow-bidirectional-set (slow-bidirectional-set! (:value op))
       :heal-delay     (heal-delays!)
       (throw (RuntimeException. (str "Unknown nemesis f: " (:f op)))))
     (assoc op :type :info))
