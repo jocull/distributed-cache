@@ -654,44 +654,81 @@
                     nemy/base)
          :checker (slow-checker)))
 
-(defn- slow-long-suite [name nemesis-gen]
-  "500-op (fgen-slow-long) version of a multi-node slow suite, gated by
-   the slow checker with windowed latency stats. `nemesis-gen` must be
-   CALLED here: Jepsen re-calls function generators when they exhaust,
-   so passing the function would loop the nemesis forever (found live —
-   slow-pair-long ran 2 hours)."
+;; Time-driven long slow suites: an INFINITE staggered client at a fixed
+;; rate (20 ops/s, the endurance-proven pacing) cut off by gen/time-limit,
+
+(defn- fgen-rate [_]
+  "One random read or write per call — the rate-driven client's per-op
+   generator (same shape as fgen-endurance, defined later in the file)."
+  (gen/limit 1
+             (gen/mix [(fn [] {:type :invoke :f :write :value (rand/long 1000)})
+                       (fn [] {:type :invoke :f :read})])))
+;; with a finite, self-pacing nemesis that ends fully healed well before
+;; the deadline (same termination contract as endurance-test). The
+;; op-count long suites drained their 500 ops in seconds when the
+;; cluster was fast, leaving most slow windows barely sampled — a
+;; rate-driven client keeps ops flowing through every window (~3,600
+;; ops over 180 s).
+(defn- slow-time-driven-test [name budget-sec cycles hold-sec rate nemesis-fn]
   (assoc (base-test name 10
-                    (gen/any
-                      (independent/concurrent-generator 2 [1 2 3 4 5] fgen-slow-long)
-                      (gen/nemesis (nemesis-gen)))
+                    (gen/time-limit budget-sec
+                                    (gen/any
+                                      (gen/stagger (/ 1.0 rate)
+                                                   (independent/concurrent-generator 2
+                                                                                     (cycle [1 2 3 4 5])
+                                                                                     fgen-rate))
+                                      (gen/nemesis (nemesis-fn cycles hold-sec))))
                     nemy/base)
          :checker (slow-checker)))
 
+(defn- nemesis-slow-pair-rate [cycles hold-sec]
+  (slow-set-generator :slow-set
+                      (fn [s] {:nodes s :delay-ms (nth [200 300 400] (rand/long 3))})
+                      2 cycles hold-sec))
+
+(defn- nemesis-slow-trio-rate [cycles hold-sec]
+  (slow-set-generator :slow-set
+                      (fn [s] {:nodes s :delay-ms (nth [200 300 400] (rand/long 3))})
+                      3 cycles hold-sec))
+
+(defn- nemesis-slow-pair-jitter-rate [cycles hold-sec]
+  (slow-set-generator :slow-jitter-set
+                      (fn [s] {:nodes s :base-ms 900 :jitter-ms 500})
+                      2 cycles hold-sec))
+
+(defn- nemesis-slow-trio-bidirectional-rate [cycles hold-sec]
+  (slow-set-generator :slow-bidirectional-set
+                      (fn [s] {:nodes s})
+                      3 cycles hold-sec))
+
 (def slow-pair-long
-  "500 ops under twelve pair sets (constant egress delay) — long
-   validation of `slow-pair`."
-  (slow-long-suite "slow-pair-long" nemesis-slow-pair-long))
+  "Time-driven: ~20 ops/s for 180 s (~3,600 ops) under twelve pair sets
+   (constant egress delay, 5 s holds) — long validation of `slow-pair`
+   with ops spread through every window."
+  (slow-time-driven-test "slow-pair-long" 180 12 5 20 nemesis-slow-pair-rate))
 
 (def slow-trio-long
-  "500 ops under twelve trio sets (constant egress delay, fast minority
-   only) — long validation of `slow-trio`."
-  (slow-long-suite "slow-trio-long" nemesis-slow-trio-long))
+  "Time-driven: ~20 ops/s for 180 s under twelve trio sets (constant
+   egress delay, fast minority only) — long validation of `slow-trio`."
+  (slow-time-driven-test "slow-trio-long" 180 12 5 20 nemesis-slow-trio-rate))
 
 (def slow-pair-jitter-long
-  "500 ops under twelve pair sets (egress delay+jitter) — long
-   validation of `slow-pair-jitter`."
-  (slow-long-suite "slow-pair-jitter-long" nemesis-slow-pair-jitter-long))
+  "Time-driven: ~20 ops/s for 180 s under twelve pair sets (egress
+   delay+jitter) — long validation of `slow-pair-jitter`."
+  (slow-time-driven-test "slow-pair-jitter-long" 180 12 5 20 nemesis-slow-pair-jitter-rate))
 
 (def slow-trio-bidirectional-long
-  "500 ops under twelve trio sets (both-direction jitter) — long
-   validation of `slow-trio-bidirectional`."
-  (slow-long-suite "slow-trio-bidirectional-long" nemesis-slow-trio-bidirectional-long))
+  "Time-driven: ~20 ops/s for 180 s under twelve trio sets
+   (both-direction jitter) — long validation of `slow-trio-bidirectional`."
+  (slow-time-driven-test "slow-trio-bidirectional-long" 180 12 5 20
+                         nemesis-slow-trio-bidirectional-rate))
 
 (def slow-trio-bidirectional-hold15
-  "500 ops under four trio sets at 15 s holds (both-direction jitter) —
-   probes whether a slowed follower falls far enough behind to need a
-   snapshot on heal (checked in node logs)."
-  (slow-long-suite "slow-trio-bidirectional-hold15" nemesis-slow-trio-bidirectional-hold15))
+  "Time-driven: ~20 ops/s for 180 s under four trio sets at 15 s holds
+   (both-direction jitter) — probes whether a slowed follower falls far
+   enough behind to need a snapshot on heal (checked in node logs)."
+  (slow-time-driven-test "slow-trio-bidirectional-hold15" 180 4 15 20
+                         nemesis-slow-trio-bidirectional-rate))
 
 (def mixed
   "5 keys, conc 10, interleaved kills + partitions."

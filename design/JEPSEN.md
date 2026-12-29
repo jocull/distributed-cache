@@ -265,8 +265,8 @@ Maven module (added to the root `pom.xml` `<modules>`; independent groupId
 | `slow-trio` | constant egress delay (200–400 ms) on trios at once, four overlapping trios — only a fast minority remains |
 | `slow-pair-jitter` | delay+jitter (900±500 ms, 5% loss, egress) on pairs at once, four overlapping pairs — failover-forcing |
 | `slow-trio-bidirectional` | delay+jitter (900±500 ms, 5% loss, egress + ifb ingress) on trios at once, four overlapping trios — hardest shape |
-| `slow-pair-long` / `slow-trio-long` / `slow-pair-jitter-long` / `slow-trio-bidirectional-long` | 500 ops, twelve cycles of the corresponding multi-node shape (~96 s fault injection) — long validation; the slow checker records in-window vs out-of-window latency quantiles |
-| `slow-trio-bidirectional-hold15` | 500 ops, four trio sets at 15 s holds — snapshot-catch-up probe (node logs checked for snapshot installs) |
+| `slow-pair-long` / `slow-trio-long` / `slow-pair-jitter-long` / `slow-trio-bidirectional-long` | Time-driven: ~20 ops/s for 180 s (~3,600 ops) under twelve cycles of the corresponding multi-node shape — long validation; the slow checker records in-window vs out-of-window latency quantiles |
+| `slow-trio-bidirectional-hold15` | Time-driven: ~20 ops/s for 180 s under four trio sets at 15 s holds — snapshot-catch-up probe (node logs checked for snapshot installs) |
 | `mixed` | kills + partitions interleaved, 5 keys |
 | `snapshot-install` | the token-through-snapshot path: one node killed at t≈0 and held down 15 s while the other four commit 512+ ops, forcing the leader to compact past its index; on restart its volatile log is empty, so it MUST adopt a snapshot (state + idempotency-token set) before serving — 5 keys × 200 ops (1000 total) |
 | `soak` | long-duration soak: 5 keys × 20 ops (100 data ops, concurrency 10), 8 kill/start cycles + 2 partition/heal cycles (~82 s of fault injection) — consistency over a long fault tail; primary sustained throughput/latency sample |
