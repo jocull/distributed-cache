@@ -48,8 +48,7 @@ boundary sticky beyond the payload position — `EventBus.publish` is synchronou
 the leader `applied == committed` whenever a bridge is subscribed, and the one path to
 a boundary beyond the payload was exactly the zero-bridge window the harness fix
 closes. Full suite **513 tests / 0 failed / 1 skip**, wall 06:56, scenario clocks
-4:00 on the soft harness budget). The parallel D-track is still at its first stage; S7
-stays deferred per §9 stage 5. **The consistency-hardening plan (`HARDENING-PLAN.md`)
+4:00 on the soft harness budget). **Stage 5 (S7) LANDED 2026-12-28** — the main-scope latency knob + `StressScenarioS7Test`. **The consistency-hardening plan (`HARDENING-PLAN.md`)
 LANDED 2026-12-03** — P1 `59f19b9` (cross-client read-your-write under bounded
 convergence; its OOP twin needed the peer-await / `awaitStopped` harness gate
 `28ccd28`), P2 `aa86d9e` (single-key hammer barrier staleness), P3 `da54906` (the
@@ -125,7 +124,9 @@ flag grammar (red before, green after).
 
 **S1–S6** (leader kill, non-leader kill under burst, seals incl. the split-brain headline,
 quorum-loss, churn soak) are specced in §6 and **landed in stages 2–4** — all seven scenario
-tests (S0–S6) run in the default suite. **S7** (slow leader) is deferred by the user.
+tests (S0–S6) run in the default suite. **S7** (slow leader) **LANDED 2026-12-28** (§9 stage 5):
+the main-scope `SocketChannelMiddleware#setNodeLatency` knob plus `StressScenarioS7Test`
+over real sockets.
 
 **How to run it today** (Java 17+, dependencies already in the local repo):
 
@@ -209,9 +210,9 @@ Everything below is **committed code**, cited by path; the harness is mostly com
 - **`PassThruMiddleware.setNodeLatency(addr, ms)` / packet-loss setter** (main scope) — the
   in-repo slow/flaky-node precedent and its pinned tests
   (`RaftNodeFlakySlowNodeTest`: slow follower catches up under a live quorum; slow leader
-  keeps the cluster live and safe). Note: these knobs live on the *in-memory* pass-thru
-  middleware; the socket middleware has seal/kill but **no latency knob** (§3, deferred
-  2026-11-29).
+  keeps the cluster live and safe). `SocketChannelMiddleware#setNodeLatency` (LANDED
+  2026-12-28) ports the latency half over real sockets — deadline-held writer + delivery
+  thread, handshake exempt (§3); packet loss was not ported.
 - **`RemoteCacheClient`** (main scope) — the production client the driver will use: verbs
   over real sockets, leader discovery via `StateRequest`, Redirect-hint recovery,
   refused-set anti-loop (B §3.5), `DEFAULT_REQUEST_TIMEOUT = 10 s` (acceptance tests run a
@@ -231,7 +232,7 @@ Everything below is **committed code**, cited by path; the harness is mostly com
 | `WorkloadDriver` + `DriverOptions` | **main** (shared) | Concurrency + load-shaping engine, §4. Main scope by necessity — a main-scope `ClientMain bench` cannot reference a test-scope class — owned by D-track (D4, `REMOTE-CLIENT-D-PROCESS-BOUNDARY.md` §2.5); this harness (test scope) imports it. One implementation, one shared flag parser, no second implementation |
 | `DurabilityLedger` + `Verifier` | test | The operation journal + the end-of-scenario and continuous checks, §5 |
 | `ChaosDirector` | test | A scenario = an explicit, seeded, wall-clock script of cluster events (§6). Deterministic by construction; no free-running random chaos in the suite |
-| *(deferred, 2026-11-29)* slow-node knob on `SocketChannelMiddleware` | **main** | The `PassThruMiddleware` latency/loss profiles ported as a per-node, swappable, thread-safe profile on the socket middleware — the only candidate **behavioral** `src/main` addition in this track, same pattern as the existing `interrupt` set (checked on every hop, read from unrelated executor threads). Was scenario S7's enabler; **deferred by the user — S7 moves to the horizon. The only `src/main` artifact touching this track is the D-owned shared `WorkloadDriver`/`DriverOptions` (row above), which stage 1 delivers alongside its test-scope pieces** |
+| slow-node latency knob on `SocketChannelMiddleware` ✅ LANDED 2026-12-28 | **main** | `PassThruMiddleware`'s latency profile ported as a per-node, swappable, thread-safe floor on the socket middleware (same pattern as the existing `interrupt` set — read on every hop from unrelated threads). Outbound frames are held by the connection's writer until their send-time deadline, inbound frames by its delivery thread until their read-time deadline, so neither node executors nor readers park and the frame cadence is preserved; handshake exempt. Packet loss was not ported (S7 needs latency only). Enabler for S7; pinned by `SocketChannelMiddlewareLatencyTest` |
 
 ## 4. Workload model (`WorkloadDriver`)
 
@@ -359,7 +360,7 @@ winner at scenario start. Pass = all applicable §5 assertions + SLO within budg
 | **S4** | steady | **seal the leader** | old leader loses quorum, its verbs fail or redirect and **never ACK a minority write**; new leader commits throughout; on `restore`: old leader steps down, cluster converges, **no torn value on any key** — this is the split-brain headline |
 | **S5** | steady | **seal two nodes** (quorum lost, 1 of 3) | zero new ACKs during the window (quorum discipline, graced); verbs fail and are counted; on restore: cluster re-live within budget, then an S1-style durability pass over the window boundary |
 | **S6** | soak | **churn loop** × R (default R = 3, `-Dstress.repeat`): kill a random node → wait → `restart` → hold steady → repeat, with an occasional burst overlaid | after *each* round: convergence + one-leader-per-term; across rounds: zero correctness violations; total wall ≤ budget. This is the "run it and watch it not break" scenario |
-| **S7 — deferred** (2026-11-29, user: "leave it out for now") *(would need the main-scope slow-node knob, §3)* | steady | **slow the leader** (socket latency knob, ~200–400 ms/hop floor) for a window, then reset | cluster stays live and safe while the leader is slow (the `RaftNodeFlakySlowNodeTest` claim, re-pinned over real sockets); convergence after reset. **Stays in the suite** by pinning at object level — no action needed |
+| **S7** ✅ LANDED 2026-12-28 | steady | **slow the leader** (socket latency knob, 200 ms/hop floor) at 0.60, reset at 0.85 (phase clock anchored on the first resolved write — `run()`'s preflight probe precedes the phase clock) | cluster stays live and safe while the leader is slow (the `RaftNodeFlakySlowNodeTest` claim, re-pinned over real sockets): writes resolve inside the window, zero abandoned / impossible values; convergence after reset |
 | **H1** ✅ **LANDED 2026-12-02** (`OutProcessH1Test`, OOP matrix stage A+B `3fa86dc`) | — | **unclean death of 1 of 3** (no `close()`, OS-level kill), restart of the victim | rejoin from the **live quorum**: the restarted node re-replicates (log, or snapshot after compaction) and the fold survives — the same Raft-level durability as S1/S2, but over the real OS-process boundary (orphaned sockets, port reuse), which S1/S2's in-process `hardStop` cannot see. **No disk involved** — with a survivor holding the committed log, no durable store is needed. Green in the default suite (42.6 s in the 2026-12-02 gate) |
 | **H2** *(horizon — not built)* | — | **total loss**: all 3 JVMs die, then the cluster is brought back up | **disk durability** — with the state machine *and* the log in-memory, no survivor means nothing to re-replicate from; only a durable sink of committed entries recovers it. **Blocked on Follow-up #2** (durable store, user-deferred); listed here so the stage is visibly queued, not dropped |
 
@@ -403,7 +404,7 @@ winner at scenario start. Pass = all applicable §5 assertions + SLO within budg
 | 2 ✅ LANDED | `ChaosDirector` wired to `hardStop`/`restart`; **S1 + S2** | leader-kill + non-leader-kill-under-burst pass all §5 assertions within SLOs; dump file produced on a deliberately-failing local run (forensics path exercised) |
 | 3 ✅ LANDED | seal family **S3 / S4 / S5** | all three green, incl. S4 no-torn-value and S5 zero-spurious-ACK; at-most-one-leader-per-term holds after every restore |
 | 4 ✅ LANDED | **S6** churn soak (`-Dstress.repeat`), SLO report printout, final suite hygiene | S6 green at R = 3 (R = 1 allowed under runner pressure); total harness ≤ 3–4 min; full suite green |
-| 5 | *(deferred, 2026-11-29)* S7 slow-leader over sockets (needs the deferred main-scope knob) | S7 green; existing flaky tests unchanged |
+| 5 ✅ LANDED 2026-12-28 | S7 slow-leader over sockets (main-scope `setNodeLatency` knob) | S7 green (2 runs: 18/20 writes in-window, live again ≤ 201 ms after reset); existing flaky tests unchanged |
 | H1 ✅ LANDED 2026-12-02 | unclean death of 1 of 3 + rejoin from the live quorum, over the OS-process boundary (landed with the OOP matrix, stage A+B `3fa86dc`) | re-replication (log/snapshot) rebuilds the victim; fold survives. D-track has landed → `OutProcessH1Test` over real `NodeMain` processes (42.6 s in the 2026-12-02 gate); **not** the durable store |
 | P7 ✅ LANDED 2026-12-04 `d2d3256` (hardening) | the §5 committed-value-safety bar in the driver + `CommittedValueLossChaosTest` (chaos-green under a leader kill, at the bar-enabled profile) | `committedValueLoss=0` ∧ `abandoned=0 rawViolations=0` over the two survivors, new leader ≤ 5 s; the injected-mutation test makes the bar fire (the counter is not a no-op); full suite green |
 | H2 | *(horizon)* total-loss recovery (all nodes dead → restart) | disk durability — blocked on Follow-up #2 |

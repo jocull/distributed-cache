@@ -32,6 +32,7 @@ import java.security.SecureRandom;
 import java.security.cert.X509Certificate;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
 import java.util.concurrent.BlockingQueue;
@@ -75,7 +76,12 @@ import java.util.function.Consumer;
  * node: its outbound sides drop {@code send()} at the door, and its inbound sides keep consuming
  * frames from the socket but discard the deserialized payload — the byte stream never
  * desynchronizes (reader discipline N3). {@link #restore(NodeAddress)} ends the sealing and
- * traffic resumes in order. Neither knob touches the wire framing itself.
+ * traffic resumes in order. {@link #setNodeLatency(NodeAddress, long)} slows every hop the
+ * logical node touches by a latency floor on both sides — outbound frames are held by the
+ * connection's writer until their deadline, inbound frames by its delivery thread — so
+ * neither the node's executor nor a connection's reader ever parks on the fault, and a
+ * slowed hop keeps its frame cadence instead of throttling to one frame per floor.
+ * Neither knob touches the wire framing itself.
  *
  * <p>Lifecycle: a dead socket marks the channel dead (later sends are dropped and logged, reads
  * end); re-establishment is the node's own {@code connectWithTopology}/{@code connectTo} paths
@@ -174,6 +180,8 @@ public class SocketChannelMiddleware implements ChannelMiddleware, AutoCloseable
     private final Set<Connection> connections = ConcurrentHashMap.newKeySet();
     /** Logical nodes currently sealed (partitioned). Checked on every send/deliver of every side. */
     private final Set<NodeAddress> interruptedNodes = ConcurrentHashMap.newKeySet();
+    /** Per-node latency floors (ms), read on every hop from unrelated threads. Absent == 0. */
+    private final Map<NodeAddress, Long> nodeLatencies = new ConcurrentHashMap<>();
     private volatile boolean closed = false;
 
     /**
@@ -393,6 +401,47 @@ public class SocketChannelMiddleware implements ChannelMiddleware, AutoCloseable
         return nodeAddress != null && interruptedNodes.contains(nodeAddress);
     }
 
+    /**
+     * Make every hop touching {@code nodeAddress} at least {@code extraLatencyMillis}
+     * slower, on both sides of the hop: outbound frames are held by the connection's
+     * writer until their send-time deadline, inbound frames by its delivery thread
+     * until their read-time deadline — so neither the node's executor nor a connection's
+     * reader ever parks, and the frame cadence is preserved. The handshake is exempt —
+     * only steady traffic is slowed.
+     * {@code 0} resets the floor for the node. Mirrors
+     * {@link PassThruMiddleware#setNodeLatency(NodeAddress, long)}.
+     */
+    public SocketChannelMiddleware setNodeLatency(NodeAddress nodeAddress, long extraLatencyMillis) {
+        Objects.requireNonNull(nodeAddress, "nodeAddress must not be null");
+        if (extraLatencyMillis < 0) {
+            throw new IllegalArgumentException("extraLatencyMillis must be >= 0, got " + extraLatencyMillis);
+        }
+        if (extraLatencyMillis == 0) {
+            nodeLatencies.remove(nodeAddress);
+        } else {
+            nodeLatencies.put(nodeAddress, extraLatencyMillis);
+        }
+        return this;
+    }
+
+    /** Remove the latency floor for {@code nodeAddress}; hops resume at baseline speed. */
+    public SocketChannelMiddleware clearNodeLatency(NodeAddress nodeAddress) {
+        Objects.requireNonNull(nodeAddress, "nodeAddress must not be null");
+        nodeLatencies.remove(nodeAddress);
+        return this;
+    }
+
+    /** Remove latency floors for every node. */
+    public SocketChannelMiddleware clearAllNodeLatencies() {
+        nodeLatencies.clear();
+        return this;
+    }
+
+    private long latencyFor(NodeAddress nodeAddress) {
+        final Long latency = nodeLatencies.get(nodeAddress);
+        return latency == null ? 0L : latency;
+    }
+
     // ChannelMiddleware
 
     /**
@@ -488,6 +537,7 @@ public class SocketChannelMiddleware implements ChannelMiddleware, AutoCloseable
         }
         connection.startReader();
         connection.startWriter(); // the handshake is done; from here on, sends are queued and written by the writer
+        connection.startDelivery();
         LOGGER.debug("Channel open {} <-> {} (client side)", clientAddress.getAddress(),
                 targetAddress.getAddress());
         return new SocketChannelSide(connection);
@@ -627,6 +677,7 @@ public class SocketChannelMiddleware implements ChannelMiddleware, AutoCloseable
             // The handshake (ACK) is written; from here on, sends are queued and written by
             // the dedicated writer thread — the same bounded discipline as the client side.
             connection.startWriter();
+            connection.startDelivery();
             // This handler thread is now the connection's reader.
             connection.runReaderLoop();
         } else {
@@ -664,6 +715,28 @@ public class SocketChannelMiddleware implements ChannelMiddleware, AutoCloseable
 
     // Connection + side
 
+    /** One outbound frame plus the instant (monotonic) it may leave for the peer. */
+    private static final class QueuedFrame {
+        final byte[] bytes;
+        final long dueNanos;
+
+        QueuedFrame(byte[] bytes, long dueNanos) {
+            this.bytes = bytes;
+            this.dueNanos = dueNanos;
+        }
+    }
+
+    /** One inbound frame plus the instant (monotonic) it may be delivered to the receiver. */
+    private static final class PendingDelivery {
+        final Object message;
+        final long dueNanos;
+
+        PendingDelivery(Object message, long dueNanos) {
+            this.message = message;
+            this.dueNanos = dueNanos;
+        }
+    }
+
     /**
      * One socket endpoint: the streams, the (single) reader, the (single) writer, and the
      * receiver-buffering state shared with the {@link SocketChannelSide} this middleware
@@ -684,7 +757,9 @@ public class SocketChannelMiddleware implements ChannelMiddleware, AutoCloseable
         private final DataOutputStream out;
         private final Object sendLock = new Object();
         /** Bounded outbound queue: {@code send()} offers here, the writer thread drains. */
-        private final BlockingQueue<byte[]> outbound = new LinkedBlockingQueue<>(MAX_PENDING_FRAMES);
+        private final BlockingQueue<QueuedFrame> outbound = new LinkedBlockingQueue<>(MAX_PENDING_FRAMES);
+        /** Inbound frames held for a latency floor: the reader enqueues, the delivery thread drains. */
+        private final BlockingQueue<PendingDelivery> pendingDeliveries = new LinkedBlockingQueue<>();
         /** The logical node whose side this is (sealing key — matches PassThru's per-node isolation). */
         private final NodeAddress ownAddress;
         /** The peer's address — what {@link ChannelSide#getAddress()} reports (the must-not-change contract). */
@@ -713,12 +788,27 @@ public class SocketChannelMiddleware implements ChannelMiddleware, AutoCloseable
         }
 
         /**
+         * Route a just-read frame: with a latency floor set, hold it for its read-time
+         * deadline on the delivery thread (the reader keeps reading, so the hop keeps its
+         * cadence); otherwise deliver now.
+         */
+        private void deliver(Object message) {
+            final long latency = latencyFor(ownAddress);
+            if (latency > 0) {
+                pendingDeliveries.add(new PendingDelivery(message,
+                        System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(latency)));
+                return;
+            }
+            deliverNow(message);
+        }
+
+        /**
          * Deliver to the receiver, buffered until {@code setReceiver} (belt-and-braces: the
          * handshake order already makes an uninstalled receiver impossible, the buffer keeps
          * the side self-containedly safe). Sealed nodes drop the message — the frame has
          * already been consumed, so the stream stays framed (N3).
          */
-        private void deliver(Object message) {
+        private void deliverNow(Object message) {
             if (isDown()) {
                 LOGGER.debug("Dropping inbound {} from {} (node {} is sealed)",
                         message.getClass().getSimpleName(), remoteAddress, ownAddress);
@@ -747,7 +837,8 @@ public class SocketChannelMiddleware implements ChannelMiddleware, AutoCloseable
                 buffered.clear();
             }
             for (Object message : backlog) {
-                deliver(message);
+                // Already read (and already latency-held, if slowed): deliver now.
+                deliverNow(message);
             }
         }
 
@@ -770,8 +861,14 @@ public class SocketChannelMiddleware implements ChannelMiddleware, AutoCloseable
                 closeQuietly();
                 return;
             }
+            // The deadline is stamped at send time (the latency snapshot PassThru takes when
+            // scheduling a hop): the writer holds the frame until it, so a slowed node keeps
+            // its frame cadence instead of throttling to one frame per latency interval.
+            final long dueNanos = System.nanoTime()
+                    + TimeUnit.MILLISECONDS.toNanos(latencyFor(ownAddress));
             try {
-                final boolean accepted = outbound.offer(frame, SEND_OFFER_TIMEOUT_MS, TimeUnit.MILLISECONDS);
+                final boolean accepted = outbound.offer(new QueuedFrame(frame, dueNanos),
+                        SEND_OFFER_TIMEOUT_MS, TimeUnit.MILLISECONDS);
                 if (!accepted) {
                     // The writer is parked behind a peer that cannot drain (or the channel is
                     // dying). Drop NEWEST — the oldest queued frames are the ones an ack-gated
@@ -800,6 +897,43 @@ public class SocketChannelMiddleware implements ChannelMiddleware, AutoCloseable
             final byte[] payload = new byte[length];
             in.readFully(payload);
             return deserialize(payload);
+        }
+
+        private void startDelivery() {
+            final Thread delivery = new Thread(this::runDeliveryLoop,
+                    "socket-mw-delivery-" + THREAD_COUNTER.getAndIncrement());
+            delivery.setDaemon(true);
+            delivery.start();
+        }
+
+        // The inbound half of the latency floor: releases pending frames in read order,
+        // each only at its deadline. Parking here throttles nothing else — the reader
+        // keeps consuming frames and the node executor is untouched.
+        private void runDeliveryLoop() {
+            try {
+                while (!dead) {
+                    final PendingDelivery pending = pendingDeliveries.poll(WRITER_POLL_TIMEOUT_MS,
+                            TimeUnit.MILLISECONDS);
+                    if (pending == null) {
+                        continue;
+                    }
+                    awaitDue(pending.dueNanos);
+                    if (dead) {
+                        return;
+                    }
+                    try {
+                        deliverNow(pending.message);
+                    } catch (Throwable t) {
+                        // Same fail-closed posture as the reader loop: a delivery that
+                        // cannot run leaves the channel unusable.
+                        LOGGER.debug("Delivery on channel to {} stopped", remoteAddress, t);
+                        closeQuietly();
+                        return;
+                    }
+                }
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+            }
         }
 
         private void startReader() {
@@ -847,10 +981,15 @@ public class SocketChannelMiddleware implements ChannelMiddleware, AutoCloseable
         private void runWriterLoop() {
             try {
                 while (!dead) {
-                    final byte[] frame = outbound.poll(WRITER_POLL_TIMEOUT_MS, TimeUnit.MILLISECONDS);
-                    if (frame == null) {
+                    final QueuedFrame queued = outbound.poll(WRITER_POLL_TIMEOUT_MS, TimeUnit.MILLISECONDS);
+                    if (queued == null) {
                         continue;
                     }
+                    awaitDue(queued.dueNanos);
+                    if (dead) {
+                        return;
+                    }
+                    final byte[] frame = queued.bytes;
                     try {
                         synchronized (sendLock) {
                             out.writeInt(frame.length);
@@ -866,6 +1005,18 @@ public class SocketChannelMiddleware implements ChannelMiddleware, AutoCloseable
                 }
             } catch (InterruptedException e) {
                 Thread.currentThread().interrupt();
+            }
+        }
+
+        // Holds only this connection's writer until the frame's deadline — the residual
+        // wait between consecutive deadlines is the send interval, not the full floor.
+        private void awaitDue(long dueNanos) throws InterruptedException {
+            long remaining;
+            while ((remaining = dueNanos - System.nanoTime()) > 0) {
+                Thread.sleep(remaining / 1_000_000L, (int) (remaining % 1_000_000L));
+                if (dead) {
+                    return;
+                }
             }
         }
 

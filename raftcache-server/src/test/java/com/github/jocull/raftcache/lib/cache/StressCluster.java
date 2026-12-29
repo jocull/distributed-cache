@@ -41,6 +41,8 @@ import java.util.stream.Collectors;
  * <p>Knobs: {@link #interrupt(int)} seals one node's middleware two-way (the N3 discipline —
  * the far side stays framed and never desynchronizes), {@link #restore(int)} lifts the
  * partition, and the node's own paths resume traffic over the already-established channels.
+ * {@link #setNodeLatency(int, long)} slows every hop one node's middleware touches (both
+ * sides), {@link #clearNodeLatency(int)} restores baseline speed.
  * {@link #hardStop(int)} kills a node for good (facade, then node, then sockets — terminal),
  * and {@link #restart(int)} brings the same slot back with process-restart semantics (fresh
  * wire address, empty log, same Raft id) while the survivors keep bus and state machine
@@ -261,6 +263,20 @@ public class StressCluster implements AutoCloseable {
     /** Ends a partition started by {@link #interrupt(int)}; traffic resumes in order. */
     public void restore(int i) {
         middlewares.get(i).restore(middlewares.get(i).getAddress());
+    }
+
+    /**
+     * Slows every hop node {@code i}'s middleware touches by at least {@code extraLatencyMillis}
+     * on both sides (outbound writer deadline, inbound reader hold) — the socket-level slow
+     * node of {@code STRESS-CHAOS.md} §6 S7. {@code 0} resets the floor.
+     */
+    public void setNodeLatency(int i, long extraLatencyMillis) {
+        middlewares.get(i).setNodeLatency(middlewares.get(i).getAddress(), extraLatencyMillis);
+    }
+
+    /** Ends a slowdown started by {@link #setNodeLatency(int, long)}; traffic resumes at baseline speed. */
+    public void clearNodeLatency(int i) {
+        middlewares.get(i).clearNodeLatency(middlewares.get(i).getAddress());
     }
 
     // Hard stop / restart (N6 — crash + process-restart semantics)
