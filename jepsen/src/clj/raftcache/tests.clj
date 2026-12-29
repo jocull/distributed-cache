@@ -231,11 +231,22 @@
 ;; Per-key generators (emit RAW values, not tuples)
 
 (defn- fgen [_]
-  "Returns a finite generator producing 10 random read/write ops for the key."
+  "Returns a finite generator producing 10 random read/write ops for the key.
+   Used only by `register` (the no-nemesis baseline). Every chaos suite is
+   time-driven (see `time-driven-test`): a finite op budget drains in
+   seconds when the cluster is fast, leaving most fault windows unobserved."
   (vec (for [_ (range 10)]
          (gen/limit 1
                     (gen/mix [(fn [] {:type :invoke :f :write :value (rand/long 1000)})
                               (fn [] {:type :invoke :f :read})])))))
+
+(defn- fgen-rate [_]
+  "One random read or write per call — the rate-driven client's per-op
+   generator. Paired with `gen/stagger` + an infinite key cycle, ops pump
+   continuously until `gen/time-limit` cuts the run off."
+  (gen/limit 1
+             (gen/mix [(fn [] {:type :invoke :f :write :value (rand/long 1000)})
+                       (fn [] {:type :invoke :f :read})])))
 
 ;; Nemesis branches (plain Clojure lists of op maps + gen/sleep)
 
@@ -475,6 +486,25 @@
    :generator   generator
    :checker     (checker)})
 
+(defn- time-driven-test [name budget-sec rate nemesis-gen & [checker-fn]]
+  "Time-driven suite: an infinite staggered client at `rate` ops/s over
+   5 keys, cut off by `gen/time-limit budget-sec`, combined with the
+   finite, self-pacing `nemesis-gen` (a zero-arity fn returning the op
+   vector). The nemesis must end fully healed well before the deadline
+   (same termination contract as endurance-test), so the budget is set
+   ~2.5x the nemesis's self-paced duration. `checker-fn` defaults to
+   the WGL+perf checker; slow suites pass `slow-checker`."
+  (assoc (base-test name 10
+                    (gen/time-limit budget-sec
+                                    (gen/any
+                                      (gen/stagger (/ 1.0 rate)
+                                                   (independent/concurrent-generator 2
+                                                                                     (cycle [1 2 3 4 5])
+                                                                                     fgen-rate))
+                                      (gen/nemesis (nemesis-gen))))
+                    nemy/base)
+         :checker ((or checker-fn checker))))
+
 (def register
   "Baseline: 1 key, concurrency 1, no nemesis.  Bar: WGL write-linearizability."
   (base-test "register" 1
@@ -482,57 +512,34 @@
              nem/noop))
 
 (def register-multi
-  "5 keys, conc 10, one occasional random-node kill."
-  (base-test "register-multi" 10
-             (gen/any
-               (independent/concurrent-generator 2 [1 2 3 4 5] fgen)
-               (gen/nemesis (nemesis-kill-occasional)))
-             nemy/base))
+  "Time-driven: ~20 ops/s for 30 s, one occasional random-node kill."
+  (time-driven-test "register-multi" 30 20 nemesis-kill-occasional))
 
 (def kill-leader
-  "5 keys, conc 10, repeated random-node kill/start — three cycles, each a
-   different random node (failover gauntlet; distinct from register-multi's
-   single occasional kill)."
-  (base-test "kill-leader" 10
-             (gen/any
-               (independent/concurrent-generator 2 [1 2 3 4 5] fgen)
-               (gen/nemesis (nemesis-kill-leader)))
-             nemy/base))
+  "Time-driven: ~20 ops/s for 45 s, repeated random-node kill/start —
+   three cycles, each a different random node (failover gauntlet;
+   distinct from register-multi's single occasional kill)."
+  (time-driven-test "kill-leader" 45 20 nemesis-kill-leader))
 
 (def double-kill
-  "5 keys, conc 10, two distinct nodes killed concurrently — the thinnest
-   possible quorum (3 of 5) must carry the run; two failovers can race."
-  (base-test "double-kill" 10
-             (gen/any
-               (independent/concurrent-generator 2 [1 2 3 4 5] fgen)
-               (gen/nemesis (nemesis-double-kill)))
-             nemy/base))
+  "Time-driven: ~20 ops/s for 40 s, two distinct nodes killed
+   concurrently — the thinnest possible quorum (3 of 5) must carry the
+   run; two failovers can race."
+  (time-driven-test "double-kill" 40 20 nemesis-double-kill))
 
 (def churn
-  "5 keys, conc 10, six rapid kill/start flaps with 1-2 s spacing —
-   leadership changes faster than Raft's election timeout; the client's
-   retry/redirect path is the workload."
-  (base-test "churn" 10
-             (gen/any
-               (independent/concurrent-generator 2 [1 2 3 4 5] fgen)
-               (gen/nemesis (nemesis-churn)))
-             nemy/base))
+  "Time-driven: ~20 ops/s for 45 s, six rapid kill/start flaps with
+   1-2 s spacing — leadership changes faster than Raft's election
+   timeout; the client's retry/redirect path is the workload."
+  (time-driven-test "churn" 45 20 nemesis-churn))
 
 (def partition-halves
-  "5 keys, conc 10, 2 v 3 partition then heal, twice."
-  (base-test "partition-halves" 10
-             (gen/any
-               (independent/concurrent-generator 2 [1 2 3 4 5] fgen)
-               (gen/nemesis (nemesis-partition-halves)))
-             nemy/base))
+  "Time-driven: ~20 ops/s for 40 s, 2 v 3 partition then heal, twice."
+  (time-driven-test "partition-halves" 40 20 nemesis-partition-halves))
 
 (def partition-random
-  "5 keys, conc 10, single-node isolation then heal, twice."
-  (base-test "partition-random" 10
-             (gen/any
-               (independent/concurrent-generator 2 [1 2 3 4 5] fgen)
-               (gen/nemesis (nemesis-partition-random)))
-             nemy/base))
+  "Time-driven: ~20 ops/s for 40 s, single-node isolation then heal, twice."
+  (time-driven-test "partition-random" 40 20 nemesis-partition-random))
 
 (defn- slow-checker []
   "WGL + slow-window availability + perf, for the slow suites only."
@@ -546,129 +553,69 @@
    heal, twice. Safety: WGL. Liveness under delay: slow-availability
    (>= 10 in-window data ops, >= half :ok) — WGL alone would pass a
    stalled cluster, whose ops only complete as :info."
-  (assoc (base-test "slow-node" 10
-                    (gen/any
-                      (independent/concurrent-generator 2 [1 2 3 4 5] fgen)
-                      (gen/nemesis (nemesis-slow-node)))
-                    nemy/base)
-         :checker (slow-checker)))
+  (time-driven-test "slow-node" 40 20 nemesis-slow-node slow-checker))
 
-(defn- fgen-slow-long [_]
-  "100 random read/write ops per key — enough data ops for the slow
-   windows of `slow-node-long` to carry a meaningful :ok fraction."
-  (vec (for [_ (range 100)]
-         (gen/limit 1
-                    (gen/mix [(fn [] {:type :invoke :f :write :value (rand/long 1000)})
-                              (fn [] {:type :invoke :f :read})])))))
-
-(defn- nemesis-slow-node-long []
-  "Twelve slow/heal cycles over a shuffled node rotation (every node a
-   victim ~2-3 times, delay 200/300/400 ms), 5 s holds — ~96 s of fault
-   injection so the long run exercises leadership turnover and catch-up
-   under sustained slowness, not one window."
-  (let [rotation (take 12 (cycle (shuffle nodes)))]
-    (vec (apply concat
-               (for [n rotation]
-                 [(assoc {:f :slow :value [n (nth [200 300 400] (rand/long 3))]}
-                          :type :invoke)
-                  (gen/sleep 5)
-                  (assoc {:f :heal-delay} :type :invoke)
-                  (gen/sleep 3)])))))
+(defn- nemesis-slow-node-rate [cycles hold-sec]
+  "Single-node slow cycles over a shuffled rotation, `cycles` of them."
+  (vec (apply concat
+             (for [n (take cycles (cycle (shuffle nodes)))]
+               [(assoc {:f :slow :value [n (nth [200 300 400] (rand/long 3))]}
+                        :type :invoke)
+                (gen/sleep hold-sec)
+                (assoc {:f :heal-delay} :type :invoke)
+                (gen/sleep 3)]))))
 
 (def slow-node-long
-  "5 keys, conc 10, 100 ops/key (500 total) under twelve slow/heal
-   cycles — the long slow-node run for issue analysis: repeated
+  "Time-driven: ~20 ops/s for 180 s (~3,600 ops) under twelve slow/heal
+   cycles over a shuffled rotation — the long slow-node run: repeated
    leadership turnover and follower catch-up under sustained delay,
    gated by WGL + slow-availability like `slow-node`."
-  (assoc (base-test "slow-node-long" 10
-                    (gen/any
-                      (independent/concurrent-generator 2 [1 2 3 4 5] fgen-slow-long)
-                      (gen/nemesis (nemesis-slow-node-long)))
-                    nemy/base)
-         :checker (slow-checker)))
+  (time-driven-test "slow-node-long" 180 20 (fn [] (nemesis-slow-node-rate 12 5)) slow-checker))
 
 (def slow-node-jitter
   "5 keys, conc 10, egress delay+jitter (900±500 ms, 5% loss) on each
    node once (shuffled rotation), heal between — the failover-forcing
    shape: jitter breaks heartbeat cadence so elections fire while the
    victim is slowed. Same WGL + slow-availability bars as `slow-node`."
-  (assoc (base-test "slow-node-jitter" 10
-                    (gen/any
-                      (independent/concurrent-generator 2 [1 2 3 4 5] fgen)
-                      (gen/nemesis (nemesis-slow-jitter)))
-                    nemy/base)
-         :checker (slow-checker)))
+  (time-driven-test "slow-node-jitter" 90 20 nemesis-slow-jitter slow-checker))
 
 (def slow-node-bidirectional
   "5 keys, conc 10, both-direction delay+jitter (900±500 ms, 5% loss,
    egress + ifb ingress) on each node once (shuffled rotation), heal
    between — the slowest shape: ACK/vote receipt is degraded too.
    Same bars."
-  (assoc (base-test "slow-node-bidirectional" 10
-                    (gen/any
-                      (independent/concurrent-generator 2 [1 2 3 4 5] fgen)
-                      (gen/nemesis (nemesis-slow-bidirectional)))
-                    nemy/base)
-         :checker (slow-checker)))
+  (time-driven-test "slow-node-bidirectional" 90 20 nemesis-slow-bidirectional
+                    slow-checker))
 
 (def slow-pair
   "5 keys, conc 10, constant egress delay on pairs of nodes at once
    (four overlapping pairs, 200–400 ms) — a fast majority always
    remains. Same WGL + slow-availability bars."
-  (assoc (base-test "slow-pair" 10
-                    (gen/any
-                      (independent/concurrent-generator 2 [1 2 3 4 5] fgen)
-                      (gen/nemesis (nemesis-slow-pair)))
-                    nemy/base)
-         :checker (slow-checker)))
+  (time-driven-test "slow-pair" 75 20 nemesis-slow-pair slow-checker))
 
 (def slow-trio
   "5 keys, conc 10, constant egress delay on trios of nodes at once
    (four overlapping trios, 200–400 ms) — only a fast minority remains,
    so the slowed majority must carry commits at latency."
-  (assoc (base-test "slow-trio" 10
-                    (gen/any
-                      (independent/concurrent-generator 2 [1 2 3 4 5] fgen)
-                      (gen/nemesis (nemesis-slow-trio)))
-                    nemy/base)
-         :checker (slow-checker)))
+  (time-driven-test "slow-trio" 75 20 nemesis-slow-trio slow-checker))
 
 (def slow-pair-jitter
   "5 keys, conc 10, egress delay+jitter (900±500 ms, 5% loss) on pairs
    at once (four overlapping pairs) — fast majority, failover-forcing."
-  (assoc (base-test "slow-pair-jitter" 10
-                    (gen/any
-                      (independent/concurrent-generator 2 [1 2 3 4 5] fgen)
-                      (gen/nemesis (nemesis-slow-pair-jitter)))
-                    nemy/base)
-         :checker (slow-checker)))
+  (time-driven-test "slow-pair-jitter" 75 20 nemesis-slow-pair-jitter
+                    slow-checker))
 
 (def slow-trio-bidirectional
   "5 keys, conc 10, both-direction jitter (900±500 ms, 5% loss, egress
    + ifb ingress) on trios at once (four overlapping trios) — only two
    fast nodes, the hardest slow shape. Same bars."
-  (assoc (base-test "slow-trio-bidirectional" 10
-                    (gen/any
-                      (independent/concurrent-generator 2 [1 2 3 4 5] fgen)
-                      (gen/nemesis (nemesis-slow-trio-bidirectional)))
-                    nemy/base)
-         :checker (slow-checker)))
+  (time-driven-test "slow-trio-bidirectional" 75 20 nemesis-slow-trio-bidirectional
+                    slow-checker))
 
 ;; Time-driven long slow suites: an INFINITE staggered client at a fixed
 ;; rate (20 ops/s, the endurance-proven pacing) cut off by gen/time-limit,
-
-(defn- fgen-rate [_]
-  "One random read or write per call — the rate-driven client's per-op
-   generator (same shape as fgen-endurance, defined later in the file)."
-  (gen/limit 1
-             (gen/mix [(fn [] {:type :invoke :f :write :value (rand/long 1000)})
-                       (fn [] {:type :invoke :f :read})])))
 ;; with a finite, self-pacing nemesis that ends fully healed well before
-;; the deadline (same termination contract as endurance-test). The
-;; op-count long suites drained their 500 ops in seconds when the
-;; cluster was fast, leaving most slow windows barely sampled — a
-;; rate-driven client keeps ops flowing through every window (~3,600
-;; ops over 180 s).
+;; the deadline (same termination contract as endurance-test).
 (defn- slow-time-driven-test [name budget-sec cycles hold-sec rate nemesis-fn]
   (assoc (base-test name 10
                     (gen/time-limit budget-sec
@@ -731,21 +678,8 @@
                          nemesis-slow-trio-bidirectional-rate))
 
 (def mixed
-  "5 keys, conc 10, interleaved kills + partitions."
-  (base-test "mixed" 10
-             (gen/any
-               (independent/concurrent-generator 2 [1 2 3 4 5] fgen)
-               (gen/nemesis (nemesis-mixed)))
-             nemy/base))
-
-(defn- fgen-soak [_]
-  "Soak per-key generator: 20 random read/write ops (double the standard fgen)
-   so the run sustains enough data ops over a longer window for the perf
-   stats to be meaningful."
-  (vec (for [_ (range 20)]
-         (gen/limit 1
-                    (gen/mix [(fn [] {:type :invoke :f :write :value (rand/long 1000)})
-                              (fn [] {:type :invoke :f :read})])))))
+  "Time-driven: ~20 ops/s for 40 s, interleaved kills + partitions."
+  (time-driven-test "mixed" 40 20 nemesis-mixed))
 
 (defn- nemesis-soak []
   "Long, repeating nemesis branch: 8 kill/start cycles (two different victims)
@@ -775,13 +709,9 @@
       (gen/sleep 3)])))
 
 (def soak
-  "5 keys, conc 10, 20 ops/key, long interleaved kills + partitions.
+  "Time-driven: ~20 ops/s for 150 s, long interleaved kills + partitions.
    Long-duration soak; perf stats are its primary product (no SLA)."
-  (base-test "soak" 10
-             (gen/any
-               (independent/concurrent-generator 2 [1 2 3 4 5] fgen-soak)
-               (gen/nemesis (nemesis-soak)))
-             nemy/base))
+  (time-driven-test "soak" 150 20 nemesis-soak))
 
 (defn- fgen-snapshot [_]
   "Snapshot-install per-key generator: 200 random read/write ops for the key
@@ -826,16 +756,6 @@
                (independent/concurrent-generator 2 [1 2 3 4 5] fgen-snapshot)
                (gen/nemesis (nemesis-snapshot-install)))
              nemy/base))
-
-(defn- fgen-marathon [_]
-  "Marathon per-key generator: 400 random read/write ops per key
-  (5 keys × 400 = 2000 data ops total — 4× the snapshot-install suite and
-  20× the standard fgen) so the run sustains real traffic across several
-  minutes of fault injection."
-  (vec (for [_ (range 400)]
-         (gen/limit 1
-                    (gen/mix [(fn [] {:type :invoke :f :write :value (rand/long 1000)})
-                              (fn [] {:type :invoke :f :read})])))))
 
 (defn- nemesis-marathon []
   "The long gauntlet: ~2½–3 minutes of fault injection in ten phases.
@@ -892,18 +812,14 @@
       {:type :invoke :f :start :value d} {:type :invoke :f :start :value e} (gen/sleep 5)])))
 
 (def marathon
-  "5 keys, conc 10, 400 ops/key (2000 total): the long consistency + stress
+  "Time-driven: ~20 ops/s for 200 s (~4,000 ops): the long consistency + stress
    gauntlet. Every node is a fault victim at least once; three distinct
    nodes are held down 15 s each — every such hold forces a compaction +
    snapshot install on that node on restart, so the token-through-snapshot
    path is exercised up to 3× in a single run — interleaved with double-kills
    at the thinnest quorum, 2v3 + single-node partitions, and churn bursts.
    ~2½–3 min of fault injection under sustained traffic."
-  (base-test "marathon" 10
-             (gen/any
-               (independent/concurrent-generator 2 [1 2 3 4 5] fgen-marathon)
-               (gen/nemesis (nemesis-marathon)))
-             nemy/base))
+  (time-driven-test "marathon" 200 20 nemesis-marathon))
 
 ;; Endurance (time-driven, 2+ hours)
 ;;
