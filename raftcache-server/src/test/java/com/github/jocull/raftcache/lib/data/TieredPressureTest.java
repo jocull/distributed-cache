@@ -232,6 +232,10 @@ class TieredPressureTest {
                         assertEquals(entry.getValue().hash(), fnv(got.get().getData().get("data")),
                                 "follower bytes for " + entry.getKey());
                     }
+                    // Release the decoded copies before the next capture:
+                    // a capture transiently materializes the whole state,
+                    // so holding every install would pin GBs of heap.
+                    follower.restore(Map.of());
                     Thread.sleep(200L);
                 }
                 return null;
