@@ -91,9 +91,45 @@ flush failures. The 3 GB fill rate was flush-I/O-bound on the eMMC
   no `:fail` data ops. Raw histories are gitignored
   (`jepsen/jepsen-data/large-values/`).
 
+## `large-endurance` under tiering (2026-12-30)
+
+384 keys × 128 KB payload (48 MB live state over the 40 MB hot budget),
+20 ops/s target, 30 chaos cycles with 75 s holds, 3606 s. **GREEN**:
+WGL `:valid? true` on all 192 keys, 4,573 data completions, 0 `:fail`
+(12 read `:info`, 91 write `:info` — chaos-window retries),
+throughput 1.27 ops/s (128 KB payloads through Raft replication are
+slow), read p999 26.2 s.
+
+Telemetry/GC from node logs: 17 compactions, 44 snapshot installs;
+final per-node hot/cold telemetry up to `cold=335 entries,
+demotions=600, maxPass=1123 ms, maxQueue=154, flushFailures=0,
+rotations=4, maxRotation=328 ms, maxCapture=851 ms`; 6,715 young
+pauses (p50 18.5 ms, max 1.81 s) and 1,942 full GCs (p50 109 ms,
+max 1.46 s) — heap pressure is the cost of 128 KB entries in log +
+state + snapshot transients at a 320 MB cap.
+
+Two sizing/defect findings from this run:
+
+- **256 KB variant OOM'd the nodes** (192 keys × 256 KB, attempted
+  first): the 512-entry compaction trigger retains 128 MB of log
+  payloads, followers lag seconds behind replication, so the
+  all-live-witnesses-at-committed compaction gate never fired
+  (0 compactions, 15 OOMs in 22 min). The 128 KB variant halves the
+  trigger envelope to 64 MB and compactions fire.
+- **Snapshot serialization OOMs degrade to appends.** 162
+  `OutOfMemoryError` lines: `serializeSnapshotPayload` allocates a
+  whole-state `byte[]` while the leader already holds log + state,
+  and `try`-with-resources masked the OOM with
+  `IllegalArgumentException` (self-suppression). Fixed: manual close,
+  `Throwable` wrapped in `IllegalStateException` so the appends
+  fallback is intentional and the cause stays visible
+  (`RaftNodeBehaviorSerializeSnapshotTest`). The whole-state `byte[]`
+  itself is a SNAPSHOTS.md design item, not fixed here.
+
 ## Next
 
-- A full 1–2 h endurance run under tiering (e.g. `endurance-hot` on the
-  tiering overlay) remains unattempted — hours-long exclusive window.
 - The 106 s stall sample needs a second data point on an uncontended
   host before it can be attributed.
+- Streaming snapshot serialization (no whole-state `byte[]`) would
+  remove the memory cliff behind the OOMs above; design change, not
+  yet attempted.

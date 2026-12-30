@@ -207,12 +207,30 @@ class RaftNodeBehaviorLeader extends RaftNodeBehavior {
         }
     }
 
-    private static byte[] serializeSnapshotPayload(Object payload) {
+    // Package-visible for tests. No try-with-resources: when writeObject
+    // fails with an Error (an OOM under snapshot pressure), close() can
+    // rethrow the same instance and try-with-resources masks the failure
+    // with IllegalArgumentException (self-suppression) — the caller only
+    // catches RuntimeException, so the OOM would never be visible. Wrap
+    // every failure instead: the caller degrades to the append path on
+    // IllegalStateException and the cause chain keeps the real failure.
+    static byte[] serializeSnapshotPayload(Object payload) {
         final ByteArrayOutputStream out = new ByteArrayOutputStream();
-        try (ObjectOutputStream oos = new ObjectOutputStream(out)) {
+        ObjectOutputStream oos = null;
+        try {
+            oos = new ObjectOutputStream(out);
             oos.writeObject(payload);
-        } catch (IOException e) {
-            throw new IllegalStateException("Failed to serialize snapshot payload " + payload, e);
+        } catch (Throwable failure) {
+            throw new IllegalStateException("Failed to serialize snapshot payload " + payload, failure);
+        } finally {
+            if (oos != null) {
+                try {
+                    oos.close();
+                } catch (Throwable ignore) {
+                    // The bytes are already in `out` (or the failure above
+                    // is already propagating); a close failure adds nothing.
+                }
+            }
         }
         return out.toByteArray();
     }

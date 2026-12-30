@@ -456,12 +456,26 @@ abstract class RaftNodeBehavior implements NodeCommunicationReceiver {
         return response;
     }
 
-    private static byte[] serializeSnapshotPayload(Snapshot snapshot) {
+    // Same masking rule as the leader's copy: manual close, Throwable
+    // wrapped, so an OOM during serialization reaches the caller as an
+    // IllegalStateException with the real cause, never as a
+    // self-suppression IllegalArgumentException from try-with-resources.
+    static byte[] serializeSnapshotPayload(Snapshot snapshot) {
         final ByteArrayOutputStream out = new ByteArrayOutputStream();
-        try (ObjectOutputStream oos = new ObjectOutputStream(out)) {
+        ObjectOutputStream oos = null;
+        try {
+            oos = new ObjectOutputStream(out);
             oos.writeObject(snapshot);
-        } catch (IOException e) {
-            throw new IllegalStateException("Failed to serialize snapshot payload " + snapshot, e);
+        } catch (Throwable failure) {
+            throw new IllegalStateException("Failed to serialize snapshot payload " + snapshot, failure);
+        } finally {
+            if (oos != null) {
+                try {
+                    oos.close();
+                } catch (Throwable ignore) {
+                    // See the leader's copy.
+                }
+            }
         }
         return out.toByteArray();
     }
