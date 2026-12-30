@@ -39,6 +39,11 @@ public class PartitionMap {
     private final AtomicLong promotions = new AtomicLong();
     private final AtomicLong lastCaptureMillis = new AtomicLong();
     private final AtomicLong maxCaptureMillis = new AtomicLong();
+    // Time spent inside coldStore.entries() during capture() (cold decode
+    // + disk reads, under the monitor) — the split that attributes a slow
+    // capture to the cold tier vs. the hot tier.
+    private final AtomicLong lastColdCaptureMillis = new AtomicLong();
+    private final AtomicLong maxColdCaptureMillis = new AtomicLong();
 
     // APPLIED STATE (BUG-3, 2026-12-14): the applied position (term, index) and the
     // applied-write token set are STATE of this state machine -- they live HERE, with
@@ -635,18 +640,24 @@ public class PartitionMap {
      */
     public Map<String, DataVersion> capture() {
         final Map<String, DataVersion> state = new HashMap<>();
+        long coldMillis = 0L;
         for (final Map.Entry<Partition, KeyMap> partitionEntry : partitionMap.entrySet()) {
             state.putAll(partitionEntry.getValue().capture());
             if (coldStore != null) {
                 // Through both tiers; hot wins when both hold the key.
-                for (final Map.Entry<String, DataVersion> coldEntry
-                        : coldStore.entries(partitionEntry.getKey().getPartition()).entrySet()) {
+                final long coldStarted = System.nanoTime();
+                final Map<String, DataVersion> coldEntries =
+                        coldStore.entries(partitionEntry.getKey().getPartition());
+                coldMillis += (System.nanoTime() - coldStarted) / 1_000_000L;
+                for (final Map.Entry<String, DataVersion> coldEntry : coldEntries.entrySet()) {
                     if (!coldEntry.getValue().isExpired(clock.millis())) {
                         state.putIfAbsent(coldEntry.getKey(), coldEntry.getValue());
                     }
                 }
             }
         }
+        lastColdCaptureMillis.set(coldMillis);
+        maxColdCaptureMillis.accumulateAndGet(coldMillis, Math::max);
         return state;
     }
 
@@ -877,6 +888,16 @@ public class PartitionMap {
     /** Longest {@link #captureState()} observed, in milliseconds. */
     public long maxCaptureMillis() {
         return maxCaptureMillis.get();
+    }
+
+    /** Cold-tier share of the most recent capture, in milliseconds (0 if untiered). */
+    public long lastColdCaptureMillis() {
+        return lastColdCaptureMillis.get();
+    }
+
+    /** Longest cold-tier share of any capture, in milliseconds. */
+    public long maxColdCaptureMillis() {
+        return maxColdCaptureMillis.get();
     }
 
     /**
