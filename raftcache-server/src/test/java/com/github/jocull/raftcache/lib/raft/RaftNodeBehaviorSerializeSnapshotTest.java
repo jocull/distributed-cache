@@ -4,6 +4,7 @@ import com.github.jocull.raftcache.lib.data.Snapshot;
 import org.junit.jupiter.api.Test;
 
 import java.io.ByteArrayInputStream;
+import java.io.FileInputStream;
 import java.io.IOException;
 import java.io.ObjectInputStream;
 import java.io.ObjectOutputStream;
@@ -28,11 +29,17 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 class RaftNodeBehaviorSerializeSnapshotTest {
 
     @Test
-    void leader_serializesAndRoundTrips() throws Exception {
+    void leader_serializesToSpoolAndRoundTrips() throws Exception {
         final List<String> payload = List.of("a", "b", "c");
-        final byte[] bytes = RaftNodeBehaviorLeader.serializeSnapshotPayload(payload);
-        try (ObjectInputStream in = new ObjectInputStream(new ByteArrayInputStream(bytes))) {
-            assertEquals(payload, in.readObject());
+        final RaftNodeBehaviorLeader.SerializedSnapshot serialized =
+                RaftNodeBehaviorLeader.serializeSnapshotPayload(payload);
+        try {
+            assertTrue(serialized.length > 0);
+            try (ObjectInputStream in = new ObjectInputStream(new FileInputStream(serialized.file.toFile()))) {
+                assertEquals(payload, in.readObject());
+            }
+        } finally {
+            java.nio.file.Files.deleteIfExists(serialized.file);
         }
     }
 

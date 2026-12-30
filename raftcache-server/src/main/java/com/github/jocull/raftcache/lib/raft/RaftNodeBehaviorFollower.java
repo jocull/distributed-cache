@@ -14,9 +14,12 @@ import com.github.jocull.raftcache.lib.raft.messages.PreVoteResponse;
 import com.github.jocull.raftcache.lib.raft.messages.VoteRequest;
 import com.github.jocull.raftcache.lib.raft.messages.VoteResponse;
 
-import java.io.ByteArrayInputStream;
-import java.io.ByteArrayOutputStream;
+import java.io.FileInputStream;
+import java.io.FileOutputStream;
+import java.io.IOException;
 import java.io.ObjectInputStream;
+import java.nio.file.Files;
+import java.nio.file.Path;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Optional;
@@ -64,14 +67,40 @@ class RaftNodeBehaviorFollower extends RaftNodeBehavior {
     // is installed (and abandoned if a conflicting transfer starts).
     private InProgressSnapshot transferInProgress;
 
+    // Chunks spool to a temp file instead of a ByteArrayOutputStream: no
+    // whole-state byte[] is ever held while assembling (the leader's
+    // in-memory serialization OOM'd nodes under snapshot pressure).
     private static final class InProgressSnapshot {
         final TermIndex boundary;
-        final ByteArrayOutputStream buffer;
+        final Path spool;
+        final FileOutputStream out;
         long expectedOffset;
 
-        InProgressSnapshot(TermIndex boundary) {
+        InProgressSnapshot(TermIndex boundary) throws IOException {
             this.boundary = boundary;
-            this.buffer = new ByteArrayOutputStream();
+            this.spool = Files.createTempFile("raftcache-incoming-snapshot-", ".snap");
+            this.out = new FileOutputStream(spool.toFile());
+        }
+
+        void discard() {
+            try {
+                out.close();
+            } catch (IOException ignore) {
+                // The transfer is over either way.
+            }
+            try {
+                Files.deleteIfExists(spool);
+            } catch (IOException ignore) {
+                // A leaked temp file is reaped by the OS.
+            }
+        }
+    }
+
+    /** Drops the in-progress transfer (if any), closing and deleting its spool. */
+    private void discardTransfer() {
+        if (transferInProgress != null) {
+            transferInProgress.discard();
+            transferInProgress = null;
         }
     }
 
@@ -82,6 +111,7 @@ class RaftNodeBehaviorFollower extends RaftNodeBehavior {
 
     @Override
     void closeInternal() {
+        discardTransfer();
         if (electionTimeout != null) {
             electionTimeout.cancel(false);
             electionTimeout = null;
@@ -732,7 +762,7 @@ class RaftNodeBehaviorFollower extends RaftNodeBehavior {
             // reason, SNAPSHOTS.md stage 6d). Without this check a negative offset under an
             // in-progress transfer would fall into the "duplicate" branch below and re-report
             // a stale cursor; tear the transfer down instead so the refusal re-baselines it.
-            transferInProgress = null;
+            discardTransfer();
             LOGGER.warn("{} Refusing install-snapshot from {}: negative offset {} (offsets are byte positions >= 0; the transfer restarts from byte 0)",
                     self.getId(), sender.getRemoteNodeId(), offset);
             sender.sendInstallSnapshotResponse(new InstallSnapshotResponse(term, tail.getIndex(), 0L));
@@ -743,7 +773,16 @@ class RaftNodeBehaviorFollower extends RaftNodeBehavior {
         if (offset == 0L) {
             // Fresh start (or a legitimate re-send of byte 0): replace any in-progress
             // transfer. Re-sending chunk 0 is the follower's idempotency escape valve.
-            pending = new InProgressSnapshot(boundary);
+            discardTransfer();
+            try {
+                pending = new InProgressSnapshot(boundary);
+            } catch (IOException e) {
+                LOGGER.warn("{} Could not spool snapshot transfer from {} - refusing", self.getId(),
+                        sender.getRemoteNodeId(), e);
+                sender.sendInstallSnapshotResponse(new InstallSnapshotResponse(term, tail.getIndex(), 0L));
+                scheduleNextElectionTimeout();
+                return;
+            }
             transferInProgress = pending;
         } else {
             pending = this.transferInProgress;
@@ -784,7 +823,7 @@ class RaftNodeBehaviorFollower extends RaftNodeBehavior {
             // handled on the leader side; the wire always carries a byte[] slice). Left
             // unchecked it NPEs below (chunk.length) and escapes out of the handler with no
             // reply at all; refuse exactly like a malformed payload instead.
-            transferInProgress = null;
+            discardTransfer();
             LOGGER.error("{} Refusing snapshot from {}: payload is null (expected a byte[] chunk)",
                     self.getId(), sender.getRemoteNodeId());
             sender.sendInstallSnapshotResponse(new InstallSnapshotResponse(term, tail.getIndex(), 0L));
@@ -797,14 +836,23 @@ class RaftNodeBehaviorFollower extends RaftNodeBehavior {
         } catch (ClassCastException e) {
             // Not a chunk payload (a non-byte[] payload is not part of the chunk
             // protocol): the transfer is unusable -- tear it down and refuse.
-            transferInProgress = null;
+            discardTransfer();
             LOGGER.error("{} Refusing snapshot from {}: payload is {} (expected a byte[] chunk)",
                     self.getId(), sender.getRemoteNodeId(), String.valueOf(installSnapshot.getPayload()).getClass().getName());
             sender.sendInstallSnapshotResponse(new InstallSnapshotResponse(term, tail.getIndex(), 0L));
             scheduleNextElectionTimeout();
             return;
         }
-        pending.buffer.write(chunk, 0, chunk.length);
+        try {
+            pending.out.write(chunk, 0, chunk.length);
+        } catch (IOException e) {
+            LOGGER.error("{} Failed spooling snapshot chunk at offset {} from {} - refusing the transfer",
+                    self.getId(), offset, sender.getRemoteNodeId(), e);
+            discardTransfer();
+            sender.sendInstallSnapshotResponse(new InstallSnapshotResponse(term, tail.getIndex(), 0L));
+            scheduleNextElectionTimeout();
+            return;
+        }
         pending.expectedOffset += chunk.length;
 
         if (!installSnapshot.isDone()) {
@@ -818,14 +866,18 @@ class RaftNodeBehaviorFollower extends RaftNodeBehavior {
             return;
         }
 
-        // Final chunk: the concatenated buffer is now the complete JDK-serialized
-        // capture. Deserialize, then install with the S4 order (adopt state first,
-        // compact the log to the boundary second).
+        // Final chunk: the spool now holds the complete JDK-serialized
+        // capture. Deserialize straight from the spool stream (no whole-state
+        // byte[]), then install with the S4 order (adopt state first, compact
+        // the log to the boundary second).
         final Object payload;
-        try (ObjectInputStream ois = new ObjectInputStream(new ByteArrayInputStream(pending.buffer.toByteArray()))) {
-            payload = ois.readObject();
+        try {
+            pending.out.close();
+            try (ObjectInputStream ois = new ObjectInputStream(new FileInputStream(pending.spool.toFile()))) {
+                payload = ois.readObject();
+            }
         } catch (Exception e) {
-            transferInProgress = null;
+            discardTransfer();
             final TermIndex tailNow = self.logs.getCurrentTermIndex();
             LOGGER.error("{} Failed to deserialize the snapshot assembled from {} (last chunk {} from {}) - refusing the transfer",
                     self.getId(), sender.getRemoteNodeId(), offset, sender.getRemoteNodeId(), e);
@@ -834,19 +886,31 @@ class RaftNodeBehaviorFollower extends RaftNodeBehavior {
             return;
         }
         final long totalBytes = pending.expectedOffset;
+        final Path spool = pending.spool;
         transferInProgress = null;
 
         // SNAPSHOT STORE (stage 6b): persist the EXACT wire bytes we just assembled (the
         // leader's one serialization, not a re-serialize) before we adopt or compact.
-        // Byte-stable and save-before-trim, exactly as the leader path.
+        // Byte-stable and save-before-trim, exactly as the leader path. The store
+        // interface takes bytes, so this one copy exists only when a store is
+        // wired (tests; NodeMain wires none).
         if (self.snapshotStore() != null) {
-            self.snapshotStore().save(boundary, pending.buffer.toByteArray());
+            try {
+                self.snapshotStore().save(boundary, Files.readAllBytes(spool));
+            } catch (IOException e) {
+                throw new IllegalStateException("Failed to read assembled snapshot spool for store save", e);
+            }
         }
 
         // Advance the state machine FIRST (adopt), then compact the log to the boundary
         // (S4 order: state reflects the boundary before the log is trimmed to it).
         self.eventBus.publish(new SnapshotInstalled(lastIncludedTerm, lastIncludedIndex, payload));
         self.logs.compact(boundary, payload);
+        try {
+            Files.deleteIfExists(spool);
+        } catch (IOException ignore) {
+            // A leaked temp file is reaped by the OS.
+        }
 
         final TermIndex newTail = self.logs.getCurrentTermIndex();
         LOGGER.info("{} Installed snapshot from {} (boundary {}, {}) over {} bytes - tail now {}",

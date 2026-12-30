@@ -34,9 +34,14 @@ import com.github.jocull.raftcache.lib.raft.messages.PreVoteResponse;
 import com.github.jocull.raftcache.lib.raft.messages.VoteRequest;
 import com.github.jocull.raftcache.lib.raft.messages.VoteResponse;
 
-import java.io.ByteArrayOutputStream;
+import java.io.FileOutputStream;
 import java.io.IOException;
 import java.io.ObjectOutputStream;
+import java.nio.ByteBuffer;
+import java.nio.channels.FileChannel;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.nio.file.StandardOpenOption;
 import java.time.Duration;
 import java.time.Instant;
 import java.time.temporal.ChronoUnit;
@@ -106,11 +111,12 @@ class RaftNodeBehaviorLeader extends RaftNodeBehavior {
 
     /**
      * Bytes per {@link InstallSnapshot} chunk (SNAPSHOTS.md stage 6a). The snapshot
-     * payload is JDK-serialized ONCE — pinned to a single capture — and then streamed
-     * to the laggard in slices of this size, with the byte cursor exchanged through
-     * the request's {@code offset} and the response's {@code offset}. Large enough
-     * that a snapshot normally needs a handful of round-trips, small enough to stay
-     * well inside a friendly per-frame size on the wire.
+     * payload is JDK-serialized ONCE to a spool file — pinned to a single capture —
+     * and then streamed to the laggard in slices of this size, with the byte cursor
+     * exchanged through the request's {@code offset} and the response's {@code offset}.
+     * No whole-state {@code byte[]} is ever held: the spool bounds memory to one
+     * chunk. Large enough that a snapshot normally needs a handful of round-trips,
+     * small enough to stay well inside a friendly per-frame size on the wire.
      * <p>Package-visible (and volatile) so same-package unit tests can shrink it to
      * a few bytes to exercise multi-chunk progress, and restore it in a
      * try/finally.
@@ -179,7 +185,9 @@ class RaftNodeBehaviorLeader extends RaftNodeBehavior {
     /**
      * One pinned snapshot transfer (leader side, SNAPSHOTS.md stage 6a).
      * <ul>
-     *   <li>{@link #data} — the supplier payload, JDK-serialized exactly once;</li>
+     *   <li>{@link #spool} / {@link #length} — the supplier payload, JDK-serialized
+     *       exactly once to a temp file; chunks are read from it on demand, so the
+     *       transfer never holds the whole state in memory;</li>
      *   <li>{@link #boundaryIndex} / {@link #boundaryTerm} — the snapshot's
      *       last-included log coordinate, constant for every chunk of the transfer;</li>
      *   <li>{@link #sentOffset} — the next byte offset to send; it is only ever
@@ -190,7 +198,8 @@ class RaftNodeBehaviorLeader extends RaftNodeBehavior {
      * </ul>
      */
     private static final class SnapshotTransfer {
-        final byte[] data;
+        final Path spool;
+        final long length;
         final long boundaryIndex;
         final int boundaryTerm;
         long sentOffset;
@@ -200,39 +209,85 @@ class RaftNodeBehaviorLeader extends RaftNodeBehavior {
         /** When that chunk was handed to the wire (null before the first send). */
         Instant lastChunkSentAt;
 
-        SnapshotTransfer(byte[] data, long boundaryIndex, int boundaryTerm) {
-            this.data = data;
+        SnapshotTransfer(Path spool, long length, long boundaryIndex, int boundaryTerm) {
+            this.spool = spool;
+            this.length = length;
             this.boundaryIndex = boundaryIndex;
             this.boundaryTerm = boundaryTerm;
         }
+
+        byte[] readChunk(long start, long end) throws IOException {
+            final ByteBuffer buffer = ByteBuffer.allocate((int) (end - start));
+            try (FileChannel channel = FileChannel.open(spool, StandardOpenOption.READ)) {
+                while (buffer.hasRemaining()) {
+                    final int read = channel.read(buffer, start + buffer.position());
+                    if (read < 0) {
+                        throw new IOException("Snapshot spool " + spool + " ended at "
+                                + (start + buffer.position()) + " before offset " + end);
+                    }
+                }
+            }
+            return buffer.array();
+        }
+
+        void discard() {
+            try {
+                Files.deleteIfExists(spool);
+            } catch (IOException ignore) {
+                // A leaked temp file is reaped by the OS; the transfer is over either way.
+            }
+        }
     }
 
-    // Package-visible for tests. No try-with-resources: when writeObject
-    // fails with an Error (an OOM under snapshot pressure), close() can
-    // rethrow the same instance and try-with-resources masks the failure
-    // with IllegalArgumentException (self-suppression) — the caller only
+    /** A JDK-serialized snapshot spooled to disk: the file and its byte length. */
+    static final class SerializedSnapshot {
+        final Path file;
+        final long length;
+
+        SerializedSnapshot(Path file, long length) {
+            this.file = file;
+            this.length = length;
+        }
+    }
+
+    // Package-visible for tests. Serializes to a temp spool file so no
+    // whole-state byte[] is ever held (the large-endurance run OOM'd the
+    // 320 MB nodes on the in-memory serialization). No try-with-resources
+    // on the stream either: when writeObject fails with an Error (an OOM
+    // under snapshot pressure), close() can rethrow the same instance
+    // and try-with-resources masks the failure with
+    // IllegalArgumentException (self-suppression) — the caller only
     // catches RuntimeException, so the OOM would never be visible. Wrap
-    // every failure instead: the caller degrades to the append path on
-    // IllegalStateException and the cause chain keeps the real failure.
-    static byte[] serializeSnapshotPayload(Object payload) {
-        final ByteArrayOutputStream out = new ByteArrayOutputStream();
+    // every failure instead and delete the partial spool.
+    static SerializedSnapshot serializeSnapshotPayload(Object payload) {
+        Path spool = null;
         ObjectOutputStream oos = null;
         try {
-            oos = new ObjectOutputStream(out);
+            spool = Files.createTempFile("raftcache-snapshot-", ".snap");
+            oos = new ObjectOutputStream(new FileOutputStream(spool.toFile()));
             oos.writeObject(payload);
+            oos.close();
+            oos = null;
+            return new SerializedSnapshot(spool, Files.size(spool));
         } catch (Throwable failure) {
+            if (spool != null) {
+                try {
+                    Files.deleteIfExists(spool);
+                } catch (Throwable ignore) {
+                    // The failure above is the one that matters.
+                }
+            }
             throw new IllegalStateException("Failed to serialize snapshot payload " + payload, failure);
         } finally {
             if (oos != null) {
                 try {
                     oos.close();
                 } catch (Throwable ignore) {
-                    // The bytes are already in `out` (or the failure above
-                    // is already propagating); a close failure adds nothing.
+                    // The failure above is already propagating; a close
+                    // failure adds nothing.
                 }
             }
         }
-        return out.toByteArray();
     }
 
     // Written from the node executor (the onHeartbeatTimeout null-erase, the reschedule below)
@@ -283,6 +338,12 @@ class RaftNodeBehaviorLeader extends RaftNodeBehavior {
 
     @Override
     void closeInternal() {
+        // Stepping down abandons in-flight transfers; their spool files
+        // must not leak for the life of the JVM.
+        for (final SnapshotTransfer transfer : snapshotsInFlight.values()) {
+            transfer.discard();
+        }
+        snapshotsInFlight.clear();
         self.eventBus.unsubscribe(entriesSubscriber);
         // Snapshot the reference once: onHeartbeatTimeout's null-erase can race this close, and
         // a second field read after a passing null check would NPE on null.cancel (the user's
@@ -451,8 +512,9 @@ class RaftNodeBehaviorLeader extends RaftNodeBehavior {
                             // tail, and the leader resumes appends from there.
                             final long boundaryIndex = coordinated.index();
                             final int boundaryTerm = (int) coordinated.term();
+                            final SerializedSnapshot serialized = serializeSnapshotPayload(payload);
                             transfer = new SnapshotTransfer(
-                                    serializeSnapshotPayload(payload),
+                                    serialized.file, serialized.length,
                                     boundaryIndex,
                                     boundaryTerm);
                             snapshotsInFlight.put(nodeId, transfer);
@@ -465,7 +527,7 @@ class RaftNodeBehaviorLeader extends RaftNodeBehavior {
                             LOGGER.info("{} Follower {} is {} below committed {} (start point {}) - transferring {} bytes of snapshot in {}-byte chunks (boundary ({}, {}))",
                                     self.id, nodeId,
                                     committedTermIndex.getIndex() - followerIndex, committedTermIndex, startPoint,
-                                    transfer.data.length, SNAPSHOT_CHUNK_BYTES, boundaryTerm, boundaryIndex);
+                                    transfer.length, SNAPSHOT_CHUNK_BYTES, boundaryTerm, boundaryIndex);
                         } else {
                             // The state machine refused to capture (null), offered an empty
                             // capture (index 0 -- nothing applied yet), or handed out a payload
@@ -512,13 +574,20 @@ class RaftNodeBehaviorLeader extends RaftNodeBehavior {
                                 self.id, chunkStart, transfer.inFlightEnd, nodeId, SNAPSHOT_RESEND_PACE_MS);
                         return; // inside the forEach lambda: same "continue" as the chunk send below
                     }
-                    final long end = Math.min(chunkStart + SNAPSHOT_CHUNK_BYTES, transfer.data.length);
-                    final boolean done = end >= transfer.data.length;
-                    final byte[] chunk = transfer.data.length == 0
-                            ? transfer.data
-                            : Arrays.copyOfRange(transfer.data, (int) chunkStart, (int) end);
+                    final long end = Math.min(chunkStart + SNAPSHOT_CHUNK_BYTES, transfer.length);
+                    final boolean done = end >= transfer.length;
+                    final byte[] chunk;
+                    try {
+                        chunk = end == chunkStart ? new byte[0] : transfer.readChunk(chunkStart, end);
+                    } catch (IOException failure) {
+                        LOGGER.warn("{} Snapshot spool read failed for {} (chunk [{}..{}) - dropping the transfer; the next pass re-pins it",
+                                self.id, nodeId, chunkStart, end, failure);
+                        snapshotsInFlight.remove(nodeId);
+                        transfer.discard();
+                        return;
+                    }
                     LOGGER.debug("{} Sending snapshot chunk [{}..{}) of {} bytes to {} (done={})",
-                            self.id, chunkStart, end, transfer.data.length, nodeId, done);
+                            self.id, chunkStart, end, transfer.length, nodeId, done);
                     c.sendInstallSnapshot(new InstallSnapshot(
                             term,
                             self.getId(),
@@ -866,7 +935,20 @@ class RaftNodeBehaviorLeader extends RaftNodeBehavior {
                 // entries (the log still holds them), so a failed save aborts before the
                 // trim -- it propagates out of this call and the log stays intact.
                 if (self.snapshotStore() != null) {
-                    self.snapshotStore().save(boundary, serializeSnapshotPayload(snapshotPayload));
+                    // The store interface takes bytes; materialize them from
+                    // the spool only here (store wiring is test-only).
+                    final SerializedSnapshot serialized = serializeSnapshotPayload(snapshotPayload);
+                    try {
+                        self.snapshotStore().save(boundary, Files.readAllBytes(serialized.file));
+                    } catch (IOException e) {
+                        throw new IllegalStateException("Failed to read spooled snapshot for store save", e);
+                    } finally {
+                        try {
+                            Files.deleteIfExists(serialized.file);
+                        } catch (IOException ignore) {
+                            // A leaked temp file is reaped by the OS.
+                        }
+                    }
                 }
                 LOGGER.info("{} All live followers at committed {} - compacting log to the snapshot boundary",
                         self.getId(), boundary);
@@ -1188,10 +1270,13 @@ class RaftNodeBehaviorLeader extends RaftNodeBehavior {
 
         if (transfer == null
                 || responseIndex >= transfer.boundaryIndex
-                || responseOffset >= transfer.data.length) {
+                || responseOffset >= transfer.length) {
             // Transfer complete (or a stale/legacy reply with no transfer to track):
             // the follower reports a log tail at or past our capture boundary. Adopt it.
             snapshotsInFlight.remove(nodeId);
+            if (transfer != null) {
+                transfer.discard();
+            }
 
             final TermIndex previous = sender.getTermIndex();
             // TAIL-TERM GROUND TRUTH (endurance-hot WGL, 2026-12-13): the stored view on
