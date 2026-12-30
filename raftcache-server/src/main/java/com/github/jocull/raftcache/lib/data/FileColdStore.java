@@ -377,17 +377,22 @@ public class FileColdStore implements ColdStore {
         if (existing != null) {
             return existing;
         }
-        final Path file = segmentFile(partition, 0);
+        final SegmentState state = createSegment(partition, 0);
+        active.put(partition, state);
+        nextGeneration.put(partition, 1);
+        return state;
+    }
+
+    private SegmentState createSegment(int partition, int generation) {
+        final Path file = segmentFile(partition, generation);
         try {
             final FileChannel channel = FileChannel.open(file, StandardOpenOption.CREATE,
                     StandardOpenOption.READ, StandardOpenOption.WRITE);
             channel.truncate(0L);
             writeFully(channel, ByteBuffer.wrap(headerBytes()), 0L);
             channel.force(false);
-            final SegmentState state = new SegmentState(file, 0, channel, HEADER_LENGTH);
-            generations.computeIfAbsent(partition, p -> new HashMap<>()).put(0, state);
-            active.put(partition, state);
-            nextGeneration.put(partition, 1);
+            final SegmentState state = new SegmentState(file, generation, channel, HEADER_LENGTH);
+            generations.computeIfAbsent(partition, p -> new HashMap<>()).put(generation, state);
             return state;
         } catch (IOException e) {
             throw new IllegalStateException("Failed to open cold segment " + file, e);
@@ -402,7 +407,8 @@ public class FileColdStore implements ColdStore {
      * {@code maxSegmentBytes} each (one oversized record alone), so a
      * partition whose live set exceeds the cap still only rotates the
      * segment that filled — rewriting the whole live set on every append
-     * was the rotation storm the 256 MB stress run exposed.
+     * was the rotation storm the 256 MB stress run exposed. A segment
+     * whose bytes are all still live just rolls to a fresh generation.
      */
     private SegmentState rotate(int partition, SegmentState old) {
         final long started = System.nanoTime();
@@ -418,6 +424,23 @@ public class FileColdStore implements ColdStore {
 
     private SegmentState rotateInternal(int partition, SegmentState old) {
         final Map<String, IndexEntry> partitionIndex = index.get(partition);
+        // All-live fast path: when every byte past the header is still
+        // indexed, there is nothing to reclaim — rewriting the segment
+        // would double the I/O for no benefit and hold the partition lock
+        // for seconds. Just roll to a fresh generation.
+        long liveBytes = 0L;
+        if (partitionIndex != null) {
+            for (final IndexEntry entry : partitionIndex.values()) {
+                if (entry.generation() == old.generation) {
+                    liveBytes += entry.size();
+                }
+            }
+        }
+        if (liveBytes + HEADER_LENGTH >= old.size) {
+            final SegmentState fresh = createSegment(partition, allocateGeneration(partition));
+            active.put(partition, fresh);
+            return fresh;
+        }
         final List<Encoded> live = new ArrayList<>();
         if (partitionIndex != null) {
             for (final Map.Entry<String, IndexEntry> entry : new ArrayList<>(partitionIndex.entrySet())) {

@@ -69,6 +69,14 @@ class TieredPressureTest {
         return Long.parseLong(System.getProperty("tiering.pressure.hotBudgetMB", "8")) * 1024L * 1024L;
     }
 
+    // 0 = unpaced. The demoter can only demote batchFraction x budget per
+    // interval (40 MB/s at the defaults), so an unpaced fill of GBs grows
+    // the hot tier until the heap dies — the P4 pause-not-block tradeoff,
+    // not a flush defect. Pace the fill when the volume needs it.
+    private static long fillRateMBps() {
+        return Long.parseLong(System.getProperty("tiering.pressure.fillRateMBps", "0"));
+    }
+
     private static byte[] valueFor(long generation, long index, int size) {
         final byte[] bytes = new byte[size];
         new Random(1_000_003L * index + 7L + 7919L * generation).nextBytes(bytes);
@@ -151,6 +159,19 @@ class TieredPressureTest {
             for (int w = 0; w < writers(); w++) {
                 writeFutures.add(writePool.submit(() -> {
                     while (writtenBytes.get() < targetBytes) {
+                        if (fillRateMBps() > 0L) {
+                            // Recompute inside the loop: an overshoot by one
+                            // entry must not sleep on a stale allowance.
+                            while (writtenBytes.get() > (long) ((System.nanoTime() - fillStart) / 1_000_000_000.0
+                                    * fillRateMBps() * 1024L * 1024L)) {
+                                try {
+                                    Thread.sleep(10L);
+                                } catch (InterruptedException e) {
+                                    Thread.currentThread().interrupt();
+                                    return;
+                                }
+                            }
+                        }
                         final long index = nextIndex.getAndIncrement();
                         final int size = VALUE_SIZES[(int) (index % VALUE_SIZES.length)];
                         final byte[] bytes = valueFor(0L, index, size);
