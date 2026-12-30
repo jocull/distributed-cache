@@ -154,7 +154,9 @@ public class FileColdStore implements ColdStore {
             // No force() per record: the cold tier is not a durability
             // mechanism (HOT-COLD-TIERING.md §5 — discarded on open, rebuilt
             // from the Raft log), so syncing every append only throttled the
-            // flush path. Segment creation and rotation still force.
+            // flush path. The write lands in the OS page cache; a process
+            // kill keeps it, and a torn tail after an OS crash reads back
+            // as a CRC/length miss, never as data.
             writeFully(state.channel, ByteBuffer.wrap(record), offset);
         } catch (IOException e) {
             throw new IllegalStateException("Failed to flush cold entry '" + key + "' (partition " + partition + ")", e);
@@ -356,7 +358,8 @@ public class FileColdStore implements ColdStore {
                 if (partitionGenerations != null) {
                     for (final SegmentState state : partitionGenerations.values()) {
                         try {
-                            state.channel.force(false);
+                            // No force(): the tier is not durable; close
+                            // just releases the file handle.
                             state.channel.close();
                         } catch (IOException e) {
                             LOGGER.warn("Failed to close cold segment {}", state.file, e);
@@ -389,8 +392,9 @@ public class FileColdStore implements ColdStore {
             final FileChannel channel = FileChannel.open(file, StandardOpenOption.CREATE,
                     StandardOpenOption.READ, StandardOpenOption.WRITE);
             channel.truncate(0L);
+            // No force(): OS defaults suffice — the index is in-memory and
+            // the constructor discards pre-existing segments on open.
             writeFully(channel, ByteBuffer.wrap(headerBytes()), 0L);
-            channel.force(false);
             final SegmentState state = new SegmentState(file, generation, channel, HEADER_LENGTH);
             generations.computeIfAbsent(partition, p -> new HashMap<>()).put(generation, state);
             return state;

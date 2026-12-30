@@ -22,8 +22,10 @@ import java.util.Optional;
 public interface ColdStore extends AutoCloseable {
 
     /**
-     * Appends {@code value} for {@code key} in {@code partition} and forces
-     * the segment before returning; only then is the entry indexed.
+     * Appends {@code value} for {@code key} in {@code partition} and
+     * returns once the write has landed in the OS page cache (no
+     * {@code force()}: the tier is not durable); only then is the entry
+     * indexed.
      *
      * @throws IllegalArgumentException if {@code key} or {@code value} is
      *                                  null, {@code partition} is negative, or

@@ -137,9 +137,15 @@ touches another partition's files:
   rewrite only live records (not superseded by a newer hot version,
   not expired) into a new segment and delete the old one. Without
   rotation, overwrites grow the cold tier without bound.
-- **Flush durability**: a record is only considered flushed after the
-  write lands (fsync, grouped per flush batch where possible). An
-  entry is never evicted before its flush is confirmed (§3).
+- **Flush durability**: a record is considered flushed once its
+  `write()` has landed in the OS page cache — **no `force()`/fsync at
+  all** (decided during pressure validation, 2026-12-30). The cold
+  tier is not a durability mechanism: the index is in-memory and the
+  constructor discards pre-existing segments on open, so an OS crash
+  can only lose cold records that are re-derived from the Raft log,
+  and a torn tail reads back as a CRC/length miss. A process kill
+  keeps the page cache. An entry is never evicted before its flush
+  is confirmed (§3).
 
 ## 10. Eviction tuning: stay under the memory ceiling
 
