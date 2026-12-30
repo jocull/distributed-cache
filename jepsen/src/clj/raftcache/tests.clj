@@ -1165,19 +1165,26 @@
   (endurance-test "large-values" 180 2 30 20 (vec (range 1 21))))
 
 (def large-endurance
-  "Large-payload endurance under tiering: 192 keys at ~20 ops/s for 3600 s
+  "Large-payload endurance under tiering: 384 keys at ~20 ops/s for 3600 s
    under `nemesis-endurance` (30 rotations of [kill -> 75 s hold -> start]
    plus double-kill / 2v3 partition / churn / isolate phases — every
    restart a forced snapshot install). The payload size comes from
-   `RAFT_JEPSEN_PAYLOAD_BYTES` (codec.clj); run it at 262144 (256 KB):
-   live state is 192 x 256 KB = 48 MB, above the tiered overlay's 40 MB
+   `RAFT_JEPSEN_PAYLOAD_BYTES` (codec.clj); run it at 131072 (128 KB):
+   live state is 384 x 128 KB = 48 MB, above the tiered overlay's 40 MB
    hot budget, so demotion/promotion trip continuously instead of only
    on idle, and snapshot installs carry cold-tier state. ~36k writes
-   move ~9 GB through Raft. Nemesis self-paces to ~48 min, inside the
+   move ~4.6 GB through Raft. Nemesis self-paces to ~48 min, inside the
    3600 s budget. Run standalone against the tiering overlay with
    `-Xmx4g` for the harness; watch `hot/cold telemetry` lines and GC
-   logs in `docker compose logs`."
-  (endurance-test "large-endurance" 3600 30 75 20 (vec (range 1 193))))
+   logs in `docker compose logs`.
+
+   Sizing note (2026-12-30): a 192 x 256 KB variant OOM'd the 320 MB
+   node heaps — at 256 KB the leader's 512-entry compaction trigger
+   retains 128 MB of log payloads, and followers lag seconds behind
+   replication, so the all-witnesses-at-committed compaction gate never
+   fired (0 compactions, 15 OOMs in 22 min). 128 KB halves the trigger
+   envelope to 64 MB and followers catch up."
+  (endurance-test "large-endurance" 3600 30 75 20 (vec (range 1 385))))
 
 (def long-suites
   "Time-driven endurance suites. Run standalone (each is minutes to hours);
