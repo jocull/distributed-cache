@@ -1150,6 +1150,20 @@
    Nemesis self-paces to ~16 min, leaving ~14 min of margin. Run standalone."
   (endurance-test "two-kill-storm" 1800 12 60 120 (vec (range 1 51)) nemesis-two-kill))
 
+(def large-values
+  "Large-payload pressure: 20 keys at ~20 ops/s for 180 s under
+   `nemesis-endurance` (2 rotations of [kill -> 30 s hold -> start] plus
+   double-kill / 2v3 partition phases — every restart a forced snapshot
+   install). The payload size comes from `RAFT_JEPSEN_PAYLOAD_BYTES`
+   (codec.clj): set it to 131072–1048576 for the 128 KB–1 MB runs.
+   Live state stays bounded by keys x payload (20 MB at 1 MB), so the
+   snapshot's one-`byte[]` serialization fits the 320 MB node heap —
+   the volume axis here is bytes MOVED (up to ~1.8 GB of writes), not
+   live state. Run against the tiered overlay to trip hot/cold
+   demotion + promotion under chaos. Nemesis self-paces to ~108 s,
+   inside the 180 s budget."
+  (endurance-test "large-values" 180 2 30 20 (vec (range 1 21))))
+
 (def long-suites
   "Time-driven endurance suites. Run standalone (each is minutes to hours);
    deliberately EXCLUDED from the `all` battery (adding ~7 h 34 m per pass)."
@@ -1159,7 +1173,8 @@
    :endurance-extreme endurance-extreme
    :endurance-storm   endurance-storm
    :storm-smoke       storm-smoke
-   :two-kill-storm    two-kill-storm})
+   :two-kill-storm    two-kill-storm
+   :large-values      large-values})
 
 (def all
   {:register           register
