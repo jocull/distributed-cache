@@ -16,6 +16,7 @@ import com.github.jocull.raftcache.lib.topology.NodeIdentifier;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
+import java.time.Duration;
 import java.util.List;
 import java.util.Objects;
 import java.util.Set;
@@ -308,6 +309,21 @@ public final class NodeMain {
         // the map is the pre-P2 in-memory one. Read here, before start().
         map = buildPartitionMap(manager.getEventBus());
         cache = new DistributedCache(manager.getEventBus(), List.of(node), map);
+        // Background snapshot capture (SNAPSHOT-CAPTURE-REDESIGN.md P3):
+        // the leader polls sealed (Snapshot, spool) pairs instead of
+        // capturing on the raft executor. -Dnode.snapshotCapture.intervalSeconds,
+        // default 10; <= 0 disables.
+        try {
+            final long intervalSeconds = Long.parseLong(
+                    System.getProperty("node.snapshotCapture.intervalSeconds", "10").trim());
+            if (intervalSeconds > 0) {
+                cache.enableBackgroundSnapshotCapture(Duration.ofSeconds(intervalSeconds));
+                LOGGER.info("Background snapshot capture ENABLED: sealed pairs every {} s",
+                        intervalSeconds);
+            }
+        } catch (NumberFormatException e) {
+            LOGGER.warn("Invalid -Dnode.snapshotCapture.intervalSeconds; background capture disabled", e);
+        }
 
         // Phase 4 (Main.java:158-161) — strictly sequential: connect, then start (the two
         // ends must never dial from their executors simultaneously). Each peer is dialed

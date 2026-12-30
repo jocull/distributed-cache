@@ -124,6 +124,25 @@ public interface RaftNode {
     }
 
     /**
+     * Installs the background capture thread (SNAPSHOT-CAPTURE-REDESIGN.md
+     * P3) that seals captures as spooled pairs for the leader to poll, or
+     * {@code null} to disable it. When installed, the leader's compaction
+     * gate consumes a sealed pair instead of capturing synchronously, and
+     * the laggard pin prefers one; the synchronous {@link #snapshotSupplier()
+     * supplier} remains the fallback.
+     *
+     * <p>Default is a no-op.
+     */
+    default void setBackgroundSnapshotCapture(BackgroundSnapshotCapture capture) {
+        // Intentionally empty: see above.
+    }
+
+    /** The background capture installed via {@link #setBackgroundSnapshotCapture}, or {@code null}. */
+    default BackgroundSnapshotCapture backgroundSnapshotCapture() {
+        return null;
+    }
+
+    /**
      * Installs the durable store this node persists snapshots to (SNAPSHOTS.md stage 6b):
      * a leader saves its capture on compaction, a follower saves the exact wire bytes it
      * installs, and both reload any saved snapshot on startup to re-anchor state machine

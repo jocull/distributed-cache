@@ -79,6 +79,11 @@ class RaftNodeImpl implements RaftNode {
     // caller's thread); the node executor only reads it afterwards.
     private volatile Supplier<Object> snapshotSupplier = null;
 
+    // Background snapshot capture (SNAPSHOT-CAPTURE-REDESIGN.md P3): seals
+    // captures as spooled pairs off the raft executor for the leader to
+    // poll. null = synchronous captures only (the pre-P3 behavior).
+    private volatile BackgroundSnapshotCapture backgroundSnapshotCapture = null;
+
     // Snapshot store (SNAPSHOTS.md stage 6b): durable backing for snapshots. The leader
     // persists its own capture on compaction, the follower persists the exact wire bytes it
     // installs, and both reload the latest on startup to re-anchor before log replay.
@@ -236,6 +241,12 @@ class RaftNodeImpl implements RaftNode {
     }
 
     private void stopInternal() {
+        // Stop background snapshot capture first, so no capture seals while
+        // the node winds down.
+        final BackgroundSnapshotCapture capture = backgroundSnapshotCapture;
+        if (capture != null) {
+            capture.close();
+        }
         // Stopping the node stops any timers and resets the term back to a beginning state
         behavior.close();
         behavior = new RaftNodeBehaviorFollowerInitial(this);
@@ -1204,6 +1215,16 @@ class RaftNodeImpl implements RaftNode {
     @Override
     public void setSnapshotSupplier(Supplier<Object> snapshotSupplier) {
         this.snapshotSupplier = snapshotSupplier;
+    }
+
+    @Override
+    public void setBackgroundSnapshotCapture(BackgroundSnapshotCapture capture) {
+        this.backgroundSnapshotCapture = capture;
+    }
+
+    @Override
+    public BackgroundSnapshotCapture backgroundSnapshotCapture() {
+        return backgroundSnapshotCapture;
     }
 
     @Override

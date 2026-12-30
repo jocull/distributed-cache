@@ -490,7 +490,7 @@ class RaftNodeBehaviorLeader extends RaftNodeBehavior {
                 // transfer already in flight.
                 final String nodeId = c.getRemoteNodeId();
                 SnapshotTransfer transfer = snapshotsInFlight.get(nodeId);
-                if (transfer == null) {
+                if (transfer == null && !tryPinSealedSnapshot(c, nodeId, followerIndex, committedTermIndex, startPoint)) {
                     try {
                         final Object payload = snapshotSupplier.get();
                         if (payload instanceof CoordinatedSnapshot coordinated && coordinated.index() > 0) {
@@ -556,6 +556,8 @@ class RaftNodeBehaviorLeader extends RaftNodeBehavior {
                                 e.getClass().getSimpleName(), e.getMessage(), e);
                     }
                 }
+                // tryPinSealedSnapshot registers the transfer directly; re-read it.
+                transfer = snapshotsInFlight.get(nodeId);
                 if (transfer != null) {
                     final long chunkStart = transfer.sentOffset;
                     // PACE CAP on re-sends of the SAME in-flight chunk (SNAPSHOT_RESEND_PACE_MS):
@@ -748,6 +750,53 @@ class RaftNodeBehaviorLeader extends RaftNodeBehavior {
         LOGGER.trace("{} Scheduled next heartbeat ({} ms)", this.self.getId(), targetTimeoutMillis);
     }
 
+    // P3 laggard pin from a sealed background pair: take the latest pair
+    // (once) and stream its spool as the transfer, without capturing on
+    // the raft executor. On a miss, ask the capture thread for a fresh
+    // pair and let the caller fall back to a synchronous capture.
+    private boolean tryPinSealedSnapshot(NodeConnectionOutbound c, String nodeId, long followerIndex,
+                                         TermIndex committedTermIndex, TermIndex startPoint) {
+        final BackgroundSnapshotCapture capture = self.backgroundSnapshotCapture();
+        if (capture == null) {
+            return false;
+        }
+        final var sealed = capture.takeLatest();
+        if (sealed.isEmpty() || !(sealed.get().payload instanceof CoordinatedSnapshot coordinated)
+                || coordinated.index() <= 0) {
+            capture.triggerCapture();
+            return false;
+        }
+        final BackgroundSnapshotCapture.SealedSnapshotPair pair = sealed.get();
+        final SnapshotTransfer transfer = new SnapshotTransfer(pair.spool, pair.length,
+                coordinated.index(), (int) coordinated.term());
+        snapshotsInFlight.put(nodeId, transfer);
+        c.noteSnapshotInstallActivity(Instant.now());
+        LOGGER.info("{} Follower {} is {} below committed {} (start point {}) - transferring {} bytes of sealed background snapshot in {}-byte chunks (boundary ({}, {}))",
+                self.id, nodeId, committedTermIndex.getIndex() - followerIndex, committedTermIndex, startPoint,
+                transfer.length, SNAPSHOT_CHUNK_BYTES, transfer.boundaryTerm, transfer.boundaryIndex);
+        return true;
+    }
+
+    // P3 compaction from a sealed background pair: the store is saved from
+    // the spool (no second serialization), the log compacts to the
+    // committed boundary the pair covers, and the spool is discarded.
+    private void compactFromSealedPair(BackgroundSnapshotCapture.SealedSnapshotPair pair, TermIndex boundary) {
+        try {
+            if (self.snapshotStore() != null) {
+                try {
+                    self.snapshotStore().save(boundary, Files.readAllBytes(pair.spool));
+                } catch (IOException e) {
+                    throw new IllegalStateException("Failed to read spooled snapshot for store save", e);
+                }
+            }
+            LOGGER.info("{} All live followers at committed {} - compacting log to the snapshot boundary",
+                    self.getId(), boundary);
+            self.logs.compact(boundary, pair.payload);
+        } finally {
+            pair.discard();
+        }
+    }
+
     private void updateCommittedIndex() {
         final Instant witnessNow = Instant.now();
         final List<TermIndex> currentIndices;
@@ -911,6 +960,27 @@ class RaftNodeBehaviorLeader extends RaftNodeBehavior {
                         >= COMPACTION_TRIGGER_ENTRIES
                 && replicas.stream().allMatch(
                         c -> c.getTermIndex().getIndex() >= self.logs.getCommittedTermIndex().getIndex())) {
+            final BackgroundSnapshotCapture backgroundCapture = self.backgroundSnapshotCapture();
+            if (backgroundCapture != null) {
+                // P3: poll the sealed pair instead of capturing on the raft
+                // executor. A pair covering the committed point compacts
+                // exactly like a synchronous capture; a behind-committed
+                // (or absent) pair keeps the log intact and asks the capture
+                // thread for a fresher one — the pair itself stays for a
+                // laggard pin, which accepts any capture coordinate.
+                final var peeked = backgroundCapture.peekLatest();
+                if (peeked.isPresent() && peeked.get().boundaryIndex >= self.logs.getCommittedTermIndex().getIndex()) {
+                    final var pair = backgroundCapture.takeLatest();
+                    if (pair.isPresent()) {
+                        compactFromSealedPair(pair.get(), self.logs.getCommittedTermIndex());
+                        return;
+                    }
+                }
+                backgroundCapture.triggerCapture();
+                LOGGER.warn("{} All live followers at committed {} but no sealed background capture covers it yet - skipping compaction, log intact",
+                        self.getId(), self.logs.getCommittedTermIndex());
+                return;
+            }
             final Object snapshotPayload = self.snapshotSupplier().get();
             if (snapshotPayload instanceof CoordinatedSnapshot coordinated
                     && coordinated.index() > 0

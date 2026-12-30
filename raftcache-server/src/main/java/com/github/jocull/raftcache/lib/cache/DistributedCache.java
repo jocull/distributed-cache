@@ -11,6 +11,7 @@ import com.github.jocull.raftcache.lib.data.KeyScanQuery;
 import com.github.jocull.raftcache.lib.data.PartitionMap;
 import com.github.jocull.raftcache.lib.data.StateMachineBridge;
 import com.github.jocull.raftcache.lib.event.EventBus;
+import com.github.jocull.raftcache.lib.raft.BackgroundSnapshotCapture;
 import com.github.jocull.raftcache.lib.raft.NodeStates;
 import com.github.jocull.raftcache.lib.raft.RaftLog;
 import com.github.jocull.raftcache.lib.raft.RaftNode;
@@ -74,10 +75,12 @@ public class DistributedCache implements AutoCloseable {
     /** Cold-index expiry reap cadence: index hygiene only, so far slower than the hot sweep. */
     private static final Duration DEFAULT_COLD_SWEEP_INTERVAL = Duration.ofSeconds(600);
 
+    private final EventBus clusterEventBus;
     private final List<RaftNode> nodes;
     private final PartitionMap partitionMap;
     private final StateMachineBridge stateMachineBridge;
     private final ScheduledExecutorService sweepExecutor;
+    private BackgroundSnapshotCapture backgroundSnapshotCapture;
 
     public DistributedCache(EventBus clusterEventBus, List<RaftNode> nodes, PartitionMap partitionMap) {
         this(clusterEventBus, nodes, partitionMap, sweepIntervalFromProperty());
@@ -91,6 +94,7 @@ public class DistributedCache implements AutoCloseable {
         if (nodes.isEmpty()) {
             throw new IllegalArgumentException("nodes must not be empty");
         }
+        this.clusterEventBus = clusterEventBus;
         this.nodes = List.copyOf(nodes);
         this.partitionMap = partitionMap;
         this.stateMachineBridge = new StateMachineBridge(clusterEventBus, partitionMap);
@@ -332,8 +336,27 @@ public class DistributedCache implements AutoCloseable {
         }
     }
 
+    /**
+     * Starts background snapshot capture (SNAPSHOT-CAPTURE-REDESIGN.md P3)
+     * on the nodes this facade owns: a daemon thread seals captures from
+     * this cache's state machine as spooled pairs for the leader to poll.
+     * No-op when already enabled.
+     */
+    public void enableBackgroundSnapshotCapture(Duration interval) {
+        if (backgroundSnapshotCapture != null) {
+            return;
+        }
+        backgroundSnapshotCapture = new BackgroundSnapshotCapture(stateMachineBridge::getSnapshot, interval);
+        nodes.stream()
+                .filter(node -> clusterEventBus.equals(node.getEventBus()))
+                .forEach(node -> node.setBackgroundSnapshotCapture(backgroundSnapshotCapture));
+    }
+
     @Override
     public void close() {
+        if (backgroundSnapshotCapture != null) {
+            backgroundSnapshotCapture.close();
+        }
         stateMachineBridge.close();
         if (sweepExecutor != null) {
             sweepExecutor.shutdownNow();

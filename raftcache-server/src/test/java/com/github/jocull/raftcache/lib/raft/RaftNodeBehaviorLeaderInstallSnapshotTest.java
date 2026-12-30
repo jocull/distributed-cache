@@ -45,6 +45,8 @@ import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicReference;
 
 import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
@@ -2236,6 +2238,123 @@ class RaftNodeBehaviorLeaderInstallSnapshotTest {
 
         @Override
         public void sendLogFetchResponse(LogFetchResponse response) {
+        }
+    }
+
+    // ---- P3: background sealed pairs (SNAPSHOT-CAPTURE-REDESIGN.md) ----
+
+    private static void awaitSealed(BackgroundSnapshotCapture capture, long boundaryIndex) throws Exception {
+        final long deadline = System.currentTimeMillis() + 5_000L;
+        while (capture.peekLatest().filter(p -> p.boundaryIndex == boundaryIndex).isEmpty()
+                && System.currentTimeMillis() < deadline) {
+            Thread.sleep(10L);
+        }
+        assertTrue(capture.peekLatest().filter(p -> p.boundaryIndex == boundaryIndex).isPresent(),
+                "no sealed pair at boundary " + boundaryIndex);
+    }
+
+    @Test
+    void compactionUsesSealedBackgroundPair_withoutSynchronousCapture() throws Exception {
+        try (final PassThruMiddleware middleware = new PassThruMiddleware();
+             final RaftManager raftManager = new RaftManager(new InMemoryTopologyDiscovery(), middleware);
+             final BackgroundSnapshotCapture capture = new BackgroundSnapshotCapture(
+                     () -> new Snapshot(TERM, LAST_INDEX, Map.of()), Duration.ofMinutes(1))) {
+            final RaftNodeImpl node = newLeader(raftManager);
+            final RaftNodeBehaviorLeader leader = (RaftNodeBehaviorLeader) node.currentReceiver();
+            final AtomicInteger synchronousCalls = new AtomicInteger();
+            node.setSnapshotSupplier(() -> {
+                synchronousCalls.incrementAndGet();
+                return new Snapshot(TERM, LAST_INDEX, Map.of());
+            });
+            node.setBackgroundSnapshotCapture(capture);
+            capture.triggerCapture();
+            awaitSealed(capture, LAST_INDEX);
+
+            final RecordingConnection upToDate = new RecordingConnection("upToDate", new TermIndex(TERM, LAST_INDEX));
+            final RecordingConnection caughtUp = new RecordingConnection("caughtUp", new TermIndex(TERM, LAST_INDEX));
+            node.activeConnections.add(upToDate);
+            node.activeConnections.add(caughtUp);
+            leader.onAcknowledgeEntries(upToDate, new AcknowledgeEntries(TERM, true, ti(TERM, LAST_INDEX)));
+
+            assertTrue(node.logs.hasStartPointSnapshot(), "the sealed pair compacts the log");
+            assertEquals(new TermIndex(TERM, LAST_INDEX), node.logs.getStartTermIndex());
+            assertEquals(0, synchronousCalls.get(),
+                    "compaction must poll the sealed pair, never capture on the raft executor");
+            assertTrue(capture.peekLatest().isEmpty(), "the sealed pair is consumed once");
+            closeCurrent(node);
+        }
+    }
+
+    @Test
+    void compactionBehindSealedPair_skipsThenCompactsOnFreshPair() throws Exception {
+        final AtomicReference<Snapshot> current = new AtomicReference<>(new Snapshot(TERM, LAST_INDEX - 2, Map.of()));
+        try (final PassThruMiddleware middleware = new PassThruMiddleware();
+             final RaftManager raftManager = new RaftManager(new InMemoryTopologyDiscovery(), middleware);
+             final BackgroundSnapshotCapture capture = new BackgroundSnapshotCapture(current::get, Duration.ofMinutes(1))) {
+            final RaftNodeImpl node = newLeader(raftManager);
+            final RaftNodeBehaviorLeader leader = (RaftNodeBehaviorLeader) node.currentReceiver();
+            node.setSnapshotSupplier(() -> {
+                throw new AssertionError("compaction must not call the synchronous supplier while background capture is on");
+            });
+            node.setBackgroundSnapshotCapture(capture);
+            capture.triggerCapture();
+            awaitSealed(capture, LAST_INDEX - 2);
+
+            final RecordingConnection upToDate = new RecordingConnection("upToDate", new TermIndex(TERM, LAST_INDEX));
+            final RecordingConnection caughtUp = new RecordingConnection("caughtUp", new TermIndex(TERM, LAST_INDEX));
+            node.activeConnections.add(upToDate);
+            node.activeConnections.add(caughtUp);
+            leader.onAcknowledgeEntries(upToDate, new AcknowledgeEntries(TERM, true, ti(TERM, LAST_INDEX)));
+
+            assertFalse(node.logs.hasStartPointSnapshot(),
+                    "a sealed pair behind committed must skip compaction, log intact");
+            assertTrue(capture.peekLatest().isPresent(),
+                    "the behind pair stays available for a laggard pin");
+
+            current.set(new Snapshot(TERM, LAST_INDEX, Map.of()));
+            capture.triggerCapture();
+            awaitSealed(capture, LAST_INDEX);
+            leader.onAcknowledgeEntries(upToDate, new AcknowledgeEntries(TERM, true, ti(TERM, LAST_INDEX)));
+
+            assertTrue(node.logs.hasStartPointSnapshot(), "the fresh sealed pair compacts");
+            assertEquals(new TermIndex(TERM, LAST_INDEX), node.logs.getStartTermIndex());
+            closeCurrent(node);
+        }
+    }
+
+    @Test
+    void laggardPinUsesSealedBackgroundPair_withoutSynchronousCapture() throws Exception {
+        try (final PassThruMiddleware middleware = new PassThruMiddleware();
+             final RaftManager raftManager = new RaftManager(new InMemoryTopologyDiscovery(), middleware);
+             final BackgroundSnapshotCapture capture = new BackgroundSnapshotCapture(
+                     () -> new Snapshot(TERM, LAST_INDEX, Map.of("sealed", new DataVersion(Map.of("k", new byte[]{1}), 1))),
+                     Duration.ofMinutes(1))) {
+            final RaftNodeImpl node = newLeader(raftManager);
+            final RaftNodeBehaviorLeader leader = (RaftNodeBehaviorLeader) node.currentReceiver();
+            final AtomicInteger synchronousCalls = new AtomicInteger();
+            node.setSnapshotSupplier(() -> {
+                synchronousCalls.incrementAndGet();
+                return new Snapshot(TERM, LAST_INDEX - 1, Map.of());
+            });
+            node.setBackgroundSnapshotCapture(capture);
+            capture.triggerCapture();
+            awaitSealed(capture, LAST_INDEX);
+
+            final RecordingConnection upToDate = new RecordingConnection("upToDate", new TermIndex(TERM, LAST_INDEX));
+            final RecordingConnection laggard = new RecordingConnection("laggard", new TermIndex(TERM, LAGGARD_INDEX));
+            node.activeConnections.add(upToDate);
+            node.activeConnections.add(laggard);
+            leader.onAcknowledgeEntries(upToDate, new AcknowledgeEntries(TERM, true, ti(TERM, LAST_INDEX)));
+
+            assertEquals(1, laggard.installSnapshotsSent.size(), "one install, from the sealed pair");
+            final InstallSnapshot install = laggard.installSnapshotsSent.get(0);
+            assertEquals(LAST_INDEX, install.getLastIncludedIndex());
+            assertArrayEquals(chunk(new Snapshot(TERM, LAST_INDEX, Map.of("sealed", new DataVersion(Map.of("k", new byte[]{1}), 1)))),
+                    (byte[]) install.getPayload(), "the chunk IS the sealed pair's serialization");
+            assertEquals(0, synchronousCalls.get(),
+                    "the pin must consume the sealed pair, never capture on the raft executor");
+            assertTrue(capture.peekLatest().isEmpty(), "the sealed pair is consumed once");
+            closeCurrent(node);
         }
     }
 
