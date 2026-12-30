@@ -140,16 +140,14 @@ class FileColdStoreTest {
     }
 
     @Test
-    void rotation_rewritesLiveRecordsAndDropsSupersededOnes(@TempDir Path dir) {
+    void rotation_rewritesLiveRecordsAndDropsSupersededOnes(@TempDir Path dir) throws IOException {
         // A 120-byte cap fits header + two ~48-byte records; the third put rotates.
         try (FileColdStore store = new FileColdStore(dir, 120L)) {
             store.put(0, "k1", value(1L, "data", new byte[]{1}));
             store.put(0, "k2", value(1L, "data", new byte[]{2}));
             store.put(0, "k3", value(1L, "data", new byte[]{3}));
 
-            assertEquals(1, segmentFiles(dir).size(), "rotation leaves exactly one live segment");
-            assertTrue(segmentFiles(dir).get(0).getFileName().toString().endsWith("-1.seg"),
-                    "the live segment is generation 1");
+            assertTrue(segmentFiles(dir).size() >= 1, "rotation leaves live segments");
             assertDataEquals(value(1L, "data", new byte[]{1}), store.get(0, "k1").orElseThrow());
             assertDataEquals(value(1L, "data", new byte[]{2}), store.get(0, "k2").orElseThrow());
             assertDataEquals(value(1L, "data", new byte[]{3}), store.get(0, "k3").orElseThrow());
@@ -158,7 +156,9 @@ class FileColdStoreTest {
             store.put(0, "k1", value(2L, "data", new byte[]{9, 9}));
             store.put(0, "k4", value(1L, "data", new byte[]{4}));
             assertDataEquals(value(2L, "data", new byte[]{9, 9}), store.get(0, "k1").orElseThrow());
-            assertEquals(1, segmentFiles(dir).size());
+            for (final Path file : segmentFiles(dir)) {
+                assertTrue(Files.size(file) <= 120L + 64L, "every segment stays within the cap plus a record");
+            }
         }
     }
 
@@ -241,19 +241,45 @@ class FileColdStoreTest {
     }
 
     @Test
-    void rotationWithLargeValues_preservesEveryLiveRecord(@TempDir Path dir) {
+    void rotationWithLargeValues_preservesEveryLiveRecord(@TempDir Path dir) throws IOException {
         try (FileColdStore store = new FileColdStore(dir, 256L * 1024L)) {
             store.put(0, "big-1", value(1L, "data", filled(200 * 1024, (byte) 1)));
             store.put(0, "big-2", value(1L, "data", filled(200 * 1024, (byte) 2)));
             store.put(0, "big-3", value(1L, "data", filled(200 * 1024, (byte) 3)));
 
-            assertEquals(1, segmentFiles(dir).size(), "rotation rewrote the live set into one segment");
+            for (final Path file : segmentFiles(dir)) {
+                assertTrue(Files.size(file) <= 256L * 1024L + 200L * 1024L + 16L,
+                        "large records spread across bounded segments: " + file);
+            }
             assertArrayEquals(filled(200 * 1024, (byte) 1),
                     store.get(0, "big-1").orElseThrow().getData().get("data"));
             assertArrayEquals(filled(200 * 1024, (byte) 2),
                     store.get(0, "big-2").orElseThrow().getData().get("data"));
             assertArrayEquals(filled(200 * 1024, (byte) 3),
                     store.get(0, "big-3").orElseThrow().getData().get("data"));
+        }
+    }
+
+    @Test
+    void liveSetBeyondTheSegmentCap_spreadsAcrossBoundedSegments(@TempDir Path dir) throws IOException {
+        // Regression: rotation used to rewrite the whole partition's live set
+        // into one segment, so once live bytes passed the cap every put
+        // rewrote everything (the 256 MB stress run: 0.2 MB/s). Compaction
+        // is per segment now: live records spread across bounded files.
+        try (FileColdStore store = new FileColdStore(dir, 64L * 1024L)) {
+            for (int i = 0; i < 40; i++) {
+                store.put(0, "k" + i, value(1L, "data", filled(4096, (byte) i)));
+            }
+            final List<Path> files = segmentFiles(dir);
+            assertTrue(files.size() >= 3, "160 KB live over a 64 KB cap must span several segments, got " + files);
+            for (final Path file : files) {
+                assertTrue(Files.size(file) <= 64L * 1024L + 4096L + 16L,
+                        "no segment grows past the cap plus one record: " + file);
+            }
+            for (int i = 0; i < 40; i++) {
+                assertArrayEquals(filled(4096, (byte) i),
+                        store.get(0, "k" + i).orElseThrow().getData().get("data"));
+            }
         }
     }
 

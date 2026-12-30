@@ -56,7 +56,12 @@ public class FileColdStore implements ColdStore {
     private final long maxSegmentBytes;
     private final Clock clock;
 
-    private final Map<Integer, SegmentState> segments = new HashMap<>();
+    // partition -> generation -> segment. A partition can hold several live
+    // generations at once (rotation compacts one segment, not the partition);
+    // `active` names the generation appends go to.
+    private final Map<Integer, Map<Integer, SegmentState>> generations = new HashMap<>();
+    private final Map<Integer, SegmentState> active = new HashMap<>();
+    private final Map<Integer, Integer> nextGeneration = new HashMap<>();
     private final Map<Integer, Map<String, IndexEntry>> index = new HashMap<>();
     private boolean closed = false;
 
@@ -147,8 +152,9 @@ public class FileColdStore implements ColdStore {
         if (entry == null) {
             return Optional.empty();
         }
-        final SegmentState state = segments.get(partition);
-        if (state == null || state.generation != entry.generation()) {
+        final Map<Integer, SegmentState> partitionGenerations = generations.get(partition);
+        final SegmentState state = partitionGenerations == null ? null : partitionGenerations.get(entry.generation());
+        if (state == null) {
             partitionIndex.remove(key);
             return Optional.empty();
         }
@@ -230,22 +236,26 @@ public class FileColdStore implements ColdStore {
             return;
         }
         closed = true;
-        for (final SegmentState state : segments.values()) {
-            try {
-                state.channel.force(false);
-                state.channel.close();
-            } catch (IOException e) {
-                LOGGER.warn("Failed to close cold segment {}", state.file, e);
+        for (final Map<Integer, SegmentState> partitionGenerations : generations.values()) {
+            for (final SegmentState state : partitionGenerations.values()) {
+                try {
+                    state.channel.force(false);
+                    state.channel.close();
+                } catch (IOException e) {
+                    LOGGER.warn("Failed to close cold segment {}", state.file, e);
+                }
             }
         }
-        segments.clear();
+        generations.clear();
+        active.clear();
+        nextGeneration.clear();
         index.clear();
     }
 
     // Segments and rotation
 
     private SegmentState segmentFor(int partition) {
-        final SegmentState existing = segments.get(partition);
+        final SegmentState existing = active.get(partition);
         if (existing != null) {
             return existing;
         }
@@ -257,50 +267,73 @@ public class FileColdStore implements ColdStore {
             writeFully(channel, ByteBuffer.wrap(headerBytes()), 0L);
             channel.force(false);
             final SegmentState state = new SegmentState(file, 0, channel, HEADER_LENGTH);
-            segments.put(partition, state);
+            generations.computeIfAbsent(partition, p -> new HashMap<>()).put(0, state);
+            active.put(partition, state);
+            nextGeneration.put(partition, 1);
             return state;
         } catch (IOException e) {
             throw new IllegalStateException("Failed to open cold segment " + file, e);
         }
     }
 
+    /**
+     * Compacts only the segment being rotated: live records indexed to
+     * {@code old}'s generation are rewritten into fresh generations and
+     * {@code old} is deleted; other generations are untouched. The live
+     * set is packed across as many generations as needed to stay under
+     * {@code maxSegmentBytes} each (one oversized record alone), so a
+     * partition whose live set exceeds the cap still only rotates the
+     * segment that filled — rewriting the whole live set on every append
+     * was the rotation storm the 256 MB stress run exposed.
+     */
     private SegmentState rotate(int partition, SegmentState old) {
-        final int nextGeneration = old.generation + 1;
-        final Path temp = directory.resolve(segmentFile(partition, nextGeneration) + ".tmp");
-        final Path target = segmentFile(partition, nextGeneration);
         final Map<String, IndexEntry> partitionIndex = index.get(partition);
-        final List<Map.Entry<String, IndexEntry>> live = partitionIndex == null
-                ? List.of() : new ArrayList<>(partitionIndex.entrySet());
-        final Map<String, DataVersion> liveValues = new LinkedHashMap<>();
-        for (final Map.Entry<String, IndexEntry> entry : live) {
-            readRecord(old.channel, entry.getKey(), entry.getValue())
-                    .filter(value -> !value.isExpired(clock.millis()))
-                    .ifPresent(value -> liveValues.put(entry.getKey(), value));
-        }
-        final Map<String, IndexEntry> rebuilt = new HashMap<>();
-        long writeOffset = HEADER_LENGTH;
-        try (FileChannel out = FileChannel.open(temp, StandardOpenOption.CREATE,
-                StandardOpenOption.WRITE, StandardOpenOption.TRUNCATE_EXISTING)) {
-            writeFully(out, ByteBuffer.wrap(headerBytes()), 0L);
-            for (final Map.Entry<String, DataVersion> entry : liveValues.entrySet()) {
-                final byte[] record = encodeRecord(entry.getKey(), entry.getValue());
-                writeFully(out, ByteBuffer.wrap(record), writeOffset);
-                rebuilt.put(entry.getKey(), new IndexEntry(nextGeneration, writeOffset,
-                        entry.getValue().getVersion(), record.length, entry.getValue().getExpiresAtEpochMillis()));
-                writeOffset += record.length;
+        final List<Encoded> live = new ArrayList<>();
+        if (partitionIndex != null) {
+            for (final Map.Entry<String, IndexEntry> entry : new ArrayList<>(partitionIndex.entrySet())) {
+                if (entry.getValue().generation() != old.generation) {
+                    continue;
+                }
+                readRecord(old.channel, entry.getKey(), entry.getValue())
+                        .filter(value -> !value.isExpired(clock.millis()))
+                        .ifPresent(value -> live.add(new Encoded(entry.getKey(), value, encodeRecord(entry.getKey(), value))));
             }
-            out.force(false);
-        } catch (IOException e) {
-            deleteQuietly(temp);
-            throw new IllegalStateException("Cold segment rotation for partition " + partition + " failed; old segment kept", e);
         }
-        FileChannel replacement = null;
+        final List<List<Encoded>> packs = new ArrayList<>();
+        List<Encoded> current = new ArrayList<>();
+        long currentSize = HEADER_LENGTH;
+        for (final Encoded encoded : live) {
+            if (!current.isEmpty() && currentSize + encoded.record().length > maxSegmentBytes) {
+                packs.add(current);
+                current = new ArrayList<>();
+                currentSize = HEADER_LENGTH;
+            }
+            current.add(encoded);
+            currentSize += encoded.record().length;
+        }
+        if (!current.isEmpty() || packs.isEmpty()) {
+            packs.add(current);
+        }
+        final List<SegmentState> written = new ArrayList<>();
+        final Map<String, IndexEntry> rebuilt = new HashMap<>();
         try {
-            moveOver(target, temp);
-            replacement = FileChannel.open(target, StandardOpenOption.READ, StandardOpenOption.WRITE);
-        } catch (IOException e) {
-            deleteQuietly(temp);
-            throw new IllegalStateException("Cold segment rotation for partition " + partition + " failed; old segment kept", e);
+            for (final List<Encoded> pack : packs) {
+                final int generation = allocateGeneration(partition);
+                final Map<String, IndexEntry> packIndex = new HashMap<>();
+                final SegmentState state = writeGeneration(partition, generation, pack, packIndex);
+                written.add(state);
+                rebuilt.putAll(packIndex);
+            }
+        } catch (RuntimeException failure) {
+            for (final SegmentState state : written) {
+                try {
+                    state.channel.close();
+                } catch (IOException ignore) {
+                    // Best-effort cleanup of a half-rotated set; old segment stays live.
+                }
+                deleteQuietly(state.file);
+            }
+            throw failure;
         }
         try {
             old.channel.close();
@@ -309,10 +342,59 @@ public class FileColdStore implements ColdStore {
         }
         deleteQuietly(old.file);
         fsyncDirectory();
-        final SegmentState next = new SegmentState(target, nextGeneration, replacement, writeOffset);
-        segments.put(partition, next);
-        index.put(partition, rebuilt);
+        final Map<Integer, SegmentState> partitionGenerations =
+                generations.computeIfAbsent(partition, p -> new HashMap<>());
+        partitionGenerations.remove(old.generation);
+        for (final SegmentState state : written) {
+            partitionGenerations.put(state.generation, state);
+        }
+        final SegmentState next = written.get(written.size() - 1);
+        active.put(partition, next);
+        if (partitionIndex != null) {
+            for (final Map.Entry<String, IndexEntry> entry : rebuilt.entrySet()) {
+                partitionIndex.put(entry.getKey(), entry.getValue());
+            }
+            // Live records of `old` that failed to decode or expired drop out.
+            partitionIndex.values().removeIf(entry -> entry.generation() == old.generation);
+        }
         return next;
+    }
+
+    private int allocateGeneration(int partition) {
+        return nextGeneration.merge(partition, 1, Integer::sum) - 1;
+    }
+
+    private record Encoded(String key, DataVersion value, byte[] record) {
+    }
+
+    private SegmentState writeGeneration(int partition, int generation, List<Encoded> records,
+                                         Map<String, IndexEntry> packIndex) {
+        final Path temp = directory.resolve(segmentFile(partition, generation) + ".tmp");
+        final Path target = segmentFile(partition, generation);
+        long writeOffset = HEADER_LENGTH;
+        try (FileChannel out = FileChannel.open(temp, StandardOpenOption.CREATE,
+                StandardOpenOption.WRITE, StandardOpenOption.TRUNCATE_EXISTING)) {
+            writeFully(out, ByteBuffer.wrap(headerBytes()), 0L);
+            for (final Encoded encoded : records) {
+                writeFully(out, ByteBuffer.wrap(encoded.record()), writeOffset);
+                packIndex.put(encoded.key(), new IndexEntry(generation, writeOffset,
+                        encoded.value().getVersion(), encoded.record().length,
+                        encoded.value().getExpiresAtEpochMillis()));
+                writeOffset += encoded.record().length;
+            }
+            out.force(false);
+        } catch (IOException e) {
+            deleteQuietly(temp);
+            throw new IllegalStateException("Cold segment rotation for partition " + partition + " failed; old segment kept", e);
+        }
+        try {
+            moveOver(target, temp);
+            final FileChannel channel = FileChannel.open(target, StandardOpenOption.READ, StandardOpenOption.WRITE);
+            return new SegmentState(target, generation, channel, writeOffset);
+        } catch (IOException e) {
+            deleteQuietly(temp);
+            throw new IllegalStateException("Cold segment rotation for partition " + partition + " failed; old segment kept", e);
+        }
     }
 
     // Encoding / decoding
