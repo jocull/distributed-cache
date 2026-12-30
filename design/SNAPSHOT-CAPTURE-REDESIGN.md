@@ -49,12 +49,16 @@ monitor:** data and position move together only through
 token records under a brief monitor hold, then scans partitions,
 then re-checks under a brief monitor hold that `appliedPosition`
 *and* `globalVersion` are unchanged, is either a consistent snapshot
-or must be discarded and retried. `globalVersion` is the witness:
-every mutator consumes one, so an unchanged counter proves no
-mutation interleaved. Bounded retries with a fall-back to the
-current locked capture keep heavy-write loads from livelocking.
-No hot-tier structure change is needed — only a watermark-aware
-capture API and the retry loop.
+or must be discarded and retried. Both checks are needed:
+`globalVersion` witnesses every mutator *except* `flush()`, which
+sets `lastFlushVersion` without consuming a version — the position
+re-check catches that. The token-record copies (token set, effects,
+key mutation order) happen inside the *first* brief hold, before
+the data scan, so the unchanged watermark covers them too; their
+copy cost is bounded by token count, not data size. Bounded retries
+with a fall-back to the current locked capture keep heavy-write
+loads from livelocking. No hot-tier structure change is needed —
+only a watermark-aware capture API and the retry loop.
 
 ### Cold tier — `entries()` couples decode to the lock
 
@@ -97,6 +101,12 @@ swap partitions under brief locks and advance the boundary last.
 install; this phase shortens lock time, not heap. Delta/incremental
 snapshots are out of scope (§5).
 
+The follower's `SnapshotStore.save(byte[])` after install (stage 6b)
+currently materializes the spool back into a `byte[]`. Add a
+`SnapshotStore.saveFrom(Path spool, TermIndex boundary)` default
+method so `FileSnapshotStore` copies file→file; `InMemorySnapshotStore`
+keeps its `byte[]` slot (test-only wiring, unchanged).
+
 ### Leader — background capture fits the existing gates
 
 Both consumers already tolerate a capture taken earlier than
@@ -122,9 +132,29 @@ raft executor                capture thread (daemon, 1)
 ```
 
 `PartitionMap` gains a `captureStateAsync`-style entry point that
-returns a sealed `Snapshot` + spool or `Optional.empty()` on retry
-exhaustion (caller falls back to the synchronous locked capture
-for correctness, accepting the stall in that rare path).
+returns a sealed capture — a **`(Snapshot, spool file)` pair** — or
+`Optional.empty()` on retry exhaustion (caller falls back to the
+synchronous locked capture for correctness, accepting the stall in
+that rare path). The pair is inseparable: compaction consumes the
+`Snapshot` object (it is retained in `RaftLogs` for leader catch-up),
+the laggard pin consumes the spool file. A sealed pair is used once
+and discarded when compacted or when its transfer completes.
+
+**Freshness policy.** The capture thread runs on a fixed cadence
+(default: every 10 s, and immediately when the compaction gate's
+preconditions are first met). The leader uses only the newest sealed
+pair; a sealed pair behind committed is skipped (the current skip
+path) and a fresh capture is triggered. The thread never runs on
+the raft executor.
+
+## 3b. Coverage: the three install/compaction cases
+
+| Case | Path today | Under this redesign |
+|---|---|---|
+| Leader self-compaction | `updateCommittedIndex` gate → `snapshotSupplier.get()` → `compact(committed, payload)` | Gate unchanged; consumes the newest sealed pair (object). Behind-committed sealed pair → skip + trigger capture. |
+| Lagging follower | `appendEntries` branch (a)/(b) → pin capture → chunked `InstallSnapshot` | Same, pinning the sealed pair's spool. Capture coordinate is still the boundary. |
+| New follower, empty log | Branch (a) if leader has compacted (tail = epoch, S2 passes for any boundary > 0); append replay from the epoch if leader has never compacted | Unchanged: branch (a) pins the sealed spool; replay path untouched. |
+| Startup seeding from `SnapshotStore` | `seedFromSnapshotStore` → deserialize `Stored` bytes → `SnapshotInstalled` → `compact` | **Out of scope.** Store stays `byte[]`-based; seeding goes through the same `SnapshotInstalled` → `installSnapshot` path P4 stages, so it inherits the lock-light install for free. |
 
 ## 4. Phases (each independently shippable, tests green)
 
@@ -139,11 +169,13 @@ for correctness, accepting the stall in that rare path).
   green; fuzz test: concurrent writers during repeated captures,
   every capture's boundary matches its data (verified by installing
   into a fresh map and re-applying the log tail).
-- **P3 — Background capture thread.** Leader polls sealed captures;
-  compaction and laggard gates unchanged. Acceptance: during a
-  `large-endurance` run, `hot/cold telemetry` maxPass stays flat
-  while captures run; no capture runs on the raft executor (assert
-  via thread name in a test).
+- **P3 — Background capture thread.** Leader polls sealed pairs;
+  compaction and laggard gates unchanged; a sealed pair is consumed
+  once (compact or pin) and discarded, and a behind-committed pair
+  triggers a fresh capture instead of a compaction attempt.
+  Acceptance: during a `large-endurance` run, `hot/cold telemetry`
+  maxPass stays flat while captures run; no capture runs on the raft
+  executor (assert via thread name in a test).
 - **P4 — Follower staged install.** Off-monitor staging +
   reconciliation pre-compute; brief swap; boundary last.
   Acceptance: install suites green; install lock time (measured)
