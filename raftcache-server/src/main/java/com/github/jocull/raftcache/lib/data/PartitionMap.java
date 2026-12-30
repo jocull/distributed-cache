@@ -37,6 +37,8 @@ public class PartitionMap {
     // hot copy moved on and must not drop it. Guarded by this monitor.
     private final Map<String, Long> pendingFlushes = new HashMap<>();
     private final AtomicLong promotions = new AtomicLong();
+    private final AtomicLong lastCaptureMillis = new AtomicLong();
+    private final AtomicLong maxCaptureMillis = new AtomicLong();
 
     // APPLIED STATE (BUG-3, 2026-12-14): the applied position (term, index) and the
     // applied-write token set are STATE of this state machine -- they live HERE, with
@@ -840,12 +842,27 @@ public class PartitionMap {
      * disturb a captured state.
      */
     public synchronized Snapshot captureState() {
+        final long started = System.nanoTime();
         final Map<String, DataVersion> state = capture();
         // G8: the token's EFFECTS and the mutation ORDER ride the payload with the
         // token set -- the adopting side needs them to decide (I-SUPPRESS) for every
         // carried token and to materialize a missing, un-superseded effect.
-        return new Snapshot(appliedPosition.getTerm(), appliedPosition.getIndex(), state,
+        final Snapshot snapshot = new Snapshot(appliedPosition.getTerm(), appliedPosition.getIndex(), state,
                 appliedWriteTokens, tokenEffects, keyMutationVersions, lastFlushVersion);
+        final long durationMillis = (System.nanoTime() - started) / 1_000_000L;
+        lastCaptureMillis.set(durationMillis);
+        maxCaptureMillis.accumulateAndGet(durationMillis, Math::max);
+        return snapshot;
+    }
+
+    /** Duration of the most recent {@link #captureState()}, in milliseconds (0 if none). */
+    public long lastCaptureMillis() {
+        return lastCaptureMillis.get();
+    }
+
+    /** Longest {@link #captureState()} observed, in milliseconds. */
+    public long maxCaptureMillis() {
+        return maxCaptureMillis.get();
     }
 
     /**

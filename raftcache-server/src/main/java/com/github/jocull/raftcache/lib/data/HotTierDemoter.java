@@ -81,6 +81,9 @@ public class HotTierDemoter implements AutoCloseable {
     private final AtomicLong highWatermarkTrips = new AtomicLong();
     private final AtomicLong flushFailures = new AtomicLong();
     private final AtomicLong lastFlushAgeMillis = new AtomicLong();
+    private final AtomicLong lastPassDurationMillis = new AtomicLong();
+    private final AtomicLong maxPassDurationMillis = new AtomicLong();
+    private final AtomicLong maxQueueDepth = new AtomicLong();
 
     private ScheduledExecutorService executor;
     private Thread flushThread;
@@ -105,6 +108,17 @@ public class HotTierDemoter implements AutoCloseable {
      * synchronously (returns the demoted count).
      */
     public int demotePass() {
+        final long started = System.nanoTime();
+        try {
+            return demotePassInternal();
+        } finally {
+            final long durationMillis = (System.nanoTime() - started) / 1_000_000L;
+            lastPassDurationMillis.set(durationMillis);
+            maxPassDurationMillis.accumulateAndGet(durationMillis, Math::max);
+        }
+    }
+
+    private int demotePassInternal() {
         passes.incrementAndGet();
         final List<PartitionMap.HotCandidate> candidates = map.hotCandidates();
         final long now = map.getClock().millis();
@@ -179,6 +193,7 @@ public class HotTierDemoter implements AutoCloseable {
             map.failDemote(candidate.key(), snapshot.get());
             return -1;
         }
+        maxQueueDepth.accumulateAndGet(flushQueue.size(), Math::max);
         return 1;
     }
 
@@ -203,8 +218,8 @@ public class HotTierDemoter implements AutoCloseable {
             } catch (RuntimeException failure) {
                 flushFailures.incrementAndGet();
                 map.failDemote(request.key(), request.value());
-                LOGGER.warn("Flush of '{}' failed ({}); entry stays hot for the next pass",
-                        request.key(), failure.toString());
+                LOGGER.warn("Flush of '{}' failed; entry stays hot for the next pass",
+                        request.key(), failure);
             }
         }
     }
@@ -283,5 +298,20 @@ public class HotTierDemoter implements AutoCloseable {
     /** Age of the most recently completed flush, in milliseconds (0 if none). */
     public long lastFlushAgeMillis() {
         return lastFlushAgeMillis.get();
+    }
+
+    /** Duration of the most recent demotion pass, in milliseconds (0 if none). */
+    public long lastPassDurationMillis() {
+        return lastPassDurationMillis.get();
+    }
+
+    /** Longest demotion pass observed, in milliseconds. */
+    public long maxPassDurationMillis() {
+        return maxPassDurationMillis.get();
+    }
+
+    /** Deepest the flush queue has ever grown (capacity is the hard cap). */
+    public long maxQueueDepth() {
+        return maxQueueDepth.get();
     }
 }

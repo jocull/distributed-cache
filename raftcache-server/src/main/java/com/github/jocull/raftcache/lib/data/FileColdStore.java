@@ -26,6 +26,7 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
+import java.util.concurrent.atomic.AtomicLong;
 import java.util.zip.CRC32;
 
 /**
@@ -72,6 +73,9 @@ public class FileColdStore implements ColdStore {
     private final Map<Integer, Map<String, IndexEntry>> index = new java.util.concurrent.ConcurrentHashMap<>();
     private final Map<Integer, Object> partitionLocks = new java.util.concurrent.ConcurrentHashMap<>();
     private volatile boolean closed = false;
+    private final AtomicLong rotations = new AtomicLong();
+    private final AtomicLong lastRotationMillis = new AtomicLong();
+    private final AtomicLong maxRotationMillis = new AtomicLong();
 
     private Object lockFor(int partition) {
         return partitionLocks.computeIfAbsent(partition, k -> new Object());
@@ -297,6 +301,21 @@ public class FileColdStore implements ColdStore {
         return total;
     }
 
+    /** Number of segment rotations performed. */
+    public long rotations() {
+        return rotations.get();
+    }
+
+    /** Duration of the most recent rotation, in milliseconds (0 if none). */
+    public long lastRotationMillis() {
+        return lastRotationMillis.get();
+    }
+
+    /** Longest rotation observed, in milliseconds. */
+    public long maxRotationMillis() {
+        return maxRotationMillis.get();
+    }
+
     @Override
     public synchronized void close() {
         if (closed) {
@@ -362,6 +381,18 @@ public class FileColdStore implements ColdStore {
      * was the rotation storm the 256 MB stress run exposed.
      */
     private SegmentState rotate(int partition, SegmentState old) {
+        final long started = System.nanoTime();
+        try {
+            return rotateInternal(partition, old);
+        } finally {
+            final long durationMillis = (System.nanoTime() - started) / 1_000_000L;
+            rotations.incrementAndGet();
+            lastRotationMillis.set(durationMillis);
+            maxRotationMillis.accumulateAndGet(durationMillis, Math::max);
+        }
+    }
+
+    private SegmentState rotateInternal(int partition, SegmentState old) {
         final Map<String, IndexEntry> partitionIndex = index.get(partition);
         final List<Encoded> live = new ArrayList<>();
         if (partitionIndex != null) {
