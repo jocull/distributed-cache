@@ -219,7 +219,7 @@ class PartitionMapTieringTest {
     }
 
     @Test
-    void sweepExpired_reapsColdEntriesAsWellAsHot(@TempDir Path dir) {
+    void sweepExpired_reapsHotOnlyAndReapExpiredCold_handlesTheColdTier(@TempDir Path dir) {
         final MutableClock clock = new MutableClock(Instant.EPOCH);
         try (Tiered t = tiered(dir, clock)) {
             t.map().setData(input("cold-dead", "v"));
@@ -231,8 +231,10 @@ class PartitionMapTieringTest {
             assertEquals(1, t.map().coldEntryCount());
 
             clock.advanceMillis(1000L);
-            assertEquals(2, t.map().sweepExpired(), "one hot and one cold entry removed");
-            assertEquals(0, t.map().coldEntryCount(), "the cold index is reaped by the sweep");
+            assertEquals(1, t.map().sweepExpired(), "the hot sweep removes only the hot entry");
+            assertEquals(1, t.map().coldEntryCount(), "cold reap is a separate, slower cadence");
+            assertEquals(1, t.map().reapExpiredCold());
+            assertEquals(0, t.map().coldEntryCount());
             assertTrue(t.map().getData("cold-dead").isEmpty());
             assertTrue(t.map().getData("live").isPresent());
         }

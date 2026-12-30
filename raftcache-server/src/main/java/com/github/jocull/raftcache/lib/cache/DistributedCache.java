@@ -71,6 +71,9 @@ public class DistributedCache implements AutoCloseable {
     /** How often the sweeper drops physically-expired entries; expiry itself stays lazy. */
     private static final Duration DEFAULT_SWEEP_INTERVAL = Duration.ofSeconds(60);
 
+    /** Cold-index expiry reap cadence: index hygiene only, so far slower than the hot sweep. */
+    private static final Duration DEFAULT_COLD_SWEEP_INTERVAL = Duration.ofSeconds(600);
+
     private final List<RaftNode> nodes;
     private final PartitionMap partitionMap;
     private final StateMachineBridge stateMachineBridge;
@@ -288,6 +291,22 @@ public class DistributedCache implements AutoCloseable {
                 LOGGER.warn("Scheduled sweep failed ({}); next sweep still runs", failure.toString());
             }
         }, interval.toMillis(), interval.toMillis(), TimeUnit.MILLISECONDS);
+        // Cold expiry reap on its own, much slower cadence: cold reads
+        // already re-check expiry, so this only bounds the cold index.
+        // Same daemon executor, so shutdownNow in close() stops both.
+        final Duration coldInterval = coldSweepIntervalFromProperty();
+        if (coldInterval != null && !coldInterval.isZero() && !coldInterval.isNegative()) {
+            executor.scheduleAtFixedRate(() -> {
+                try {
+                    final int removed = partitionMap.reapExpiredCold();
+                    if (removed > 0) {
+                        LOGGER.debug("Cold sweep dropped {} expired index entries", removed);
+                    }
+                } catch (Throwable failure) {
+                    LOGGER.warn("Scheduled cold sweep failed ({}); next cold sweep still runs", failure.toString());
+                }
+            }, coldInterval.toMillis(), coldInterval.toMillis(), TimeUnit.MILLISECONDS);
+        }
         return executor;
     }
 
@@ -299,6 +318,17 @@ public class DistributedCache implements AutoCloseable {
             LOGGER.warn("Ignoring unparseable cache.sweepIntervalSeconds='{}'; using {}s",
                     raw, DEFAULT_SWEEP_INTERVAL.toSeconds());
             return DEFAULT_SWEEP_INTERVAL;
+        }
+    }
+
+    private static Duration coldSweepIntervalFromProperty() {
+        final String raw = System.getProperty("cache.coldSweepIntervalSeconds", "600");
+        try {
+            return Duration.ofSeconds(Long.parseLong(raw.trim()));
+        } catch (NumberFormatException e) {
+            LOGGER.warn("Ignoring unparseable cache.coldSweepIntervalSeconds='{}'; using {}s",
+                    raw, DEFAULT_COLD_SWEEP_INTERVAL.toSeconds());
+            return DEFAULT_COLD_SWEEP_INTERVAL;
         }
     }
 

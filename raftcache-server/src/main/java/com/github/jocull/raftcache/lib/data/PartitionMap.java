@@ -517,14 +517,16 @@ public class PartitionMap {
     }
 
     /**
-     * Removes every entry whose expiration has passed, publishing a
-     * {@link com.github.jocull.raftcache.lib.event.events.DeleteDataEvent} per hot removal
-     * (cold removals are silent — the entry was already served as absent).
+     * Removes every hot entry whose expiration has passed, publishing a
+     * {@link com.github.jocull.raftcache.lib.event.events.DeleteDataEvent} per removal.
      *
      * <p>Entries are served as absent as soon as they expire ({@link #getData}); this is
-     * the background cleanup that actually drops them from memory and from the cold index.
+     * the background cleanup that actually drops them from memory. Cold entries are
+     * reaped separately ({@link #reapExpiredCold()}) on a much slower cadence:
+     * correctness never depends on it — cold reads re-check expiry — only the
+     * cold index's size does.
      *
-     * @return the number of entries removed (hot and cold)
+     * @return the number of hot entries removed
      */
     public int sweepExpired() {
         final long now = clock.millis();
@@ -532,12 +534,20 @@ public class PartitionMap {
         for (final KeyMap keyMap : partitionMap.values()) {
             removed += keyMap.sweepExpired(now);
         }
-        if (coldStore != null) {
-            // Cold entries expire on the same clock; without this they stay
-            // indexed until a read or a rotation reaps them.
-            removed += coldStore.sweepExpired(now);
-        }
         return removed;
+    }
+
+    /**
+     * Drops every cold index entry expired at this map's clock, silently and
+     * without touching disk (records are reclaimed by the next rotation).
+     * Background-only hygiene, not correctness: {@link #getData} already
+     * serves expired cold entries as absent. Returns 0 when untiered.
+     */
+    public int reapExpiredCold() {
+        if (coldStore == null) {
+            return 0;
+        }
+        return coldStore.sweepExpired(clock.millis());
     }
 
     /**
