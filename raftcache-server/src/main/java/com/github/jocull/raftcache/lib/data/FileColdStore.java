@@ -471,7 +471,6 @@ public class FileColdStore implements ColdStore {
             LOGGER.warn("Failed to close rotated-out cold segment {}", old.file, e);
         }
         deleteQuietly(old.file);
-        fsyncDirectory();
         final Map<Integer, SegmentState> partitionGenerations =
                 generations.computeIfAbsent(partition, p -> new HashMap<>());
         partitionGenerations.remove(old.generation);
@@ -512,7 +511,12 @@ public class FileColdStore implements ColdStore {
                         encoded.value().getExpiresAtEpochMillis()));
                 writeOffset += encoded.record().length;
             }
-            out.force(false);
+            // No force() before the move: the cold tier is not durable
+            // (discarded on open), and the atomic move is what protects
+            // readers — a crash mid-rotation leaves a .tmp file the next
+            // open discards, with the old segment and index untouched.
+            // Forcing here held the partition lock for seconds on slow
+            // storage, stalling every writer and reader of the partition.
         } catch (IOException e) {
             deleteQuietly(temp);
             throw new IllegalStateException("Cold segment rotation for partition " + partition + " failed; old segment kept", e);
@@ -708,19 +712,6 @@ public class FileColdStore implements ColdStore {
             Files.deleteIfExists(path);
         } catch (IOException e) {
             LOGGER.warn("Failed to delete {}", path, e);
-        }
-    }
-
-    private void fsyncDirectory() {
-        try {
-            final FileChannel channel = FileChannel.open(directory, StandardOpenOption.READ);
-            try {
-                channel.force(false);
-            } finally {
-                channel.close();
-            }
-        } catch (IOException ignore) {
-            // Best-effort, like FileSnapshotStore: some filesystems expose no directory sync.
         }
     }
 
