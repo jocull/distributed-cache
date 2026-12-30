@@ -40,8 +40,8 @@ public class PartitionMap {
     private final AtomicLong lastCaptureMillis = new AtomicLong();
     private final AtomicLong maxCaptureMillis = new AtomicLong();
     // Time spent inside coldStore.entries() during capture() (cold decode
-    // + disk reads, under the monitor) — the split that attributes a slow
-    // capture to the cold tier vs. the hot tier.
+    // + disk reads) — the split that attributes a slow capture to the cold
+    // tier vs. the hot tier.
     private final AtomicLong lastColdCaptureMillis = new AtomicLong();
     private final AtomicLong maxColdCaptureMillis = new AtomicLong();
 
@@ -82,6 +82,11 @@ public class PartitionMap {
     private final Map<String, TokenEffect> tokenEffects = new HashMap<>();
     private final Map<String, Long> keyMutationVersions = new HashMap<>();
     private long lastFlushVersion = 0L;
+    // Bumped on every whole-state replacement (restore, flush). A watermark
+    // capture re-checks it because a replacement can move neither the
+    // applied position nor globalVersion when the installed state is no
+    // newer than the local counter.
+    private long captureEpoch = 0L;
 
     public PartitionMap(EventBus eventBus, int size) {
         this(eventBus, size, Clock.systemUTC());
@@ -610,6 +615,7 @@ public class PartitionMap {
      * state-machine events are published (flush is a bulk clear, not per-key removals).
      */
     public synchronized void flush() {
+        captureEpoch++;
         // G8: a flush is a superseding mutation of EVERY key -- record its order. It
         // consumes NO version (the no-op-flush version pin, PartitionMapTest: a flush
         // must not advance the counter), so the marker sits just past the current
@@ -852,6 +858,18 @@ public class PartitionMap {
         return new HashSet<>(appliedWriteTokens);
     }
 
+    private static final int WATERMARK_CAPTURE_ATTEMPTS = 3;
+
+    // Position + token records + the counters that witness every mutator
+    // (globalVersion for writes/deletes/expires/persists, lastFlushVersion
+    // for flush, captureEpoch for whole-state replacement), copied under
+    // one brief monitor hold. A scan whose re-check still sees these is
+    // the same point in time as the locked capture; any change discards it.
+    private record Watermark(TermIndex position, long globalVersion, long lastFlushVersion, long captureEpoch,
+                             Set<String> appliedWriteTokens, Map<String, TokenEffect> tokenEffects,
+                             Map<String, Long> keyMutationVersions) {
+    }
+
     /**
      * Captures the state machine's COMPLETE state in one atomic step
      * (SNAPSHOTS.md stage 1 + BUG-3, 2026-12-14): the data ({@link #capture()}) AND
@@ -862,22 +880,54 @@ public class PartitionMap {
      * (the leader's install/compaction paths) can trust that the payload reflects
      * exactly that state.
      *
+     * <p>Tries a watermark capture first: brief monitor hold for the position
+     * and token records, partition scans unlocked, brief re-check that the
+     * watermark still holds. Bounded retries, then the locked capture --
+     * still the fallback and the deterministic path under contention.
+     *
      * <p>The returned snapshot is fully detached: {@link DataVersion}s are immutable,
      * the position a value copy, the token set a copy -- later application cannot
      * disturb a captured state.
      */
-    public synchronized Snapshot captureState() {
+    public Snapshot captureState() {
         final long started = System.nanoTime();
-        final Map<String, DataVersion> state = capture();
-        // G8: the token's EFFECTS and the mutation ORDER ride the payload with the
-        // token set -- the adopting side needs them to decide (I-SUPPRESS) for every
-        // carried token and to materialize a missing, un-superseded effect.
-        final Snapshot snapshot = new Snapshot(appliedPosition.getTerm(), appliedPosition.getIndex(), state,
-                appliedWriteTokens, tokenEffects, keyMutationVersions, lastFlushVersion);
+        final Snapshot snapshot = tryCaptureWatermark().orElseGet(this::captureStateLocked);
         final long durationMillis = (System.nanoTime() - started) / 1_000_000L;
         lastCaptureMillis.set(durationMillis);
         maxCaptureMillis.accumulateAndGet(durationMillis, Math::max);
         return snapshot;
+    }
+
+    private Optional<Snapshot> tryCaptureWatermark() {
+        for (int attempt = 0; attempt < WATERMARK_CAPTURE_ATTEMPTS; attempt++) {
+            final Watermark watermark;
+            synchronized (this) {
+                watermark = new Watermark(appliedPosition, globalVersion.get(), lastFlushVersion, captureEpoch,
+                        new HashSet<>(appliedWriteTokens), new HashMap<>(tokenEffects),
+                        new HashMap<>(keyMutationVersions));
+            }
+            final Map<String, DataVersion> state = capture();
+            synchronized (this) {
+                if (watermark.position().equals(appliedPosition)
+                        && watermark.globalVersion() == globalVersion.get()
+                        && watermark.lastFlushVersion() == lastFlushVersion
+                        && watermark.captureEpoch() == captureEpoch) {
+                    return Optional.of(new Snapshot(watermark.position().getTerm(), watermark.position().getIndex(),
+                            state, watermark.appliedWriteTokens(), watermark.tokenEffects(),
+                            watermark.keyMutationVersions(), watermark.lastFlushVersion()));
+                }
+            }
+        }
+        return Optional.empty();
+    }
+
+    private synchronized Snapshot captureStateLocked() {
+        final Map<String, DataVersion> state = capture();
+        // G8: the token's EFFECTS and the mutation ORDER ride the payload with the
+        // token set -- the adopting side needs them to decide (I-SUPPRESS) for every
+        // carried token and to materialize a missing, un-superseded effect.
+        return new Snapshot(appliedPosition.getTerm(), appliedPosition.getIndex(), state,
+                appliedWriteTokens, tokenEffects, keyMutationVersions, lastFlushVersion);
     }
 
     /** Duration of the most recent {@link #captureState()}, in milliseconds (0 if none). */
@@ -931,6 +981,7 @@ public class PartitionMap {
             }
         }
         long maxVersion = 0L;
+        captureEpoch++;
         final Map<Partition, Map<String, DataVersion>> byPartition = new HashMap<>(partitionMap.size());
         for (final Map.Entry<String, DataVersion> entry : state.entrySet()) {
             byPartition.computeIfAbsent(getPartitionForKey(entry.getKey()), p -> new HashMap<>())

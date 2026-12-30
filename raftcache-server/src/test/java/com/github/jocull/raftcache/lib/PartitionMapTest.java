@@ -9,6 +9,8 @@ import com.github.jocull.raftcache.lib.data.KeyScanPage;
 import com.github.jocull.raftcache.lib.data.KeyScanQuery;
 import com.github.jocull.raftcache.lib.data.Partition;
 import com.github.jocull.raftcache.lib.data.PartitionMap;
+import com.github.jocull.raftcache.lib.data.Snapshot;
+import com.github.jocull.raftcache.lib.data.TokenEffect;
 import com.github.jocull.raftcache.lib.event.EventBus;
 import com.github.jocull.raftcache.lib.event.EventSubscriber;
 import com.github.jocull.raftcache.lib.event.events.DeleteDataEvent;
@@ -20,6 +22,8 @@ import java.nio.charset.StandardCharsets;
 import java.time.Duration;
 import java.time.Instant;
 import java.util.*;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Function;
 import java.util.stream.Collectors;
 import java.util.stream.IntStream;
@@ -775,5 +779,82 @@ public class PartitionMapTest {
         snapshotMap.setData(input("after", "v1"));
         assertEquals(8L, snapshotMap.getData("after").orElseThrow().getVersion(),
                 "After a fast-forwarding restore, the next local write must still be strictly newer");
+    }
+
+    @Test
+    void captureState_concurrentWriter_boundaryMatchesDataAndTokenRecords() throws Exception {
+        // One writer, in bridge order (setData then advance), while capturers
+        // run. A capture may see the write just before its advance lands
+        // (data seq = boundary + 1, exactly the locked capture's shape), but
+        // never older or newer, and data, token, effect, and mutation order
+        // must move together.
+        final PartitionMap pm = new PartitionMap(eventBus, 4);
+        final int rounds = 300;
+        final List<Snapshot> captured = Collections.synchronizedList(new ArrayList<>());
+        final AtomicReference<Throwable> failure = new AtomicReference<>();
+        final CountDownLatch start = new CountDownLatch(1);
+        final Thread writer = new Thread(() -> {
+            try {
+                start.await();
+                for (long seq = 1; seq <= rounds; seq++) {
+                    pm.setData(new KeyDataInput("k", Map.of("data",
+                            Long.toString(seq).getBytes(StandardCharsets.UTF_8)), "t" + seq));
+                    pm.advanceAppliedPosition(1, seq);
+                }
+            } catch (Throwable cause) {
+                failure.compareAndSet(null, cause);
+            }
+        });
+        final List<Thread> capturers = new ArrayList<>();
+        for (int c = 0; c < 2; c++) {
+            capturers.add(new Thread(() -> {
+                try {
+                    start.await();
+                    for (int i = 0; i < 150; i++) {
+                        captured.add(pm.captureState());
+                    }
+                } catch (Throwable cause) {
+                    failure.compareAndSet(null, cause);
+                }
+            }));
+        }
+        writer.start();
+        capturers.forEach(Thread::start);
+        start.countDown();
+        writer.join(30_000L);
+        for (final Thread capturer : capturers) {
+            capturer.join(30_000L);
+        }
+        assertFalse(writer.isAlive() || capturers.stream().anyMatch(Thread::isAlive),
+                "concurrent capture did not finish");
+        if (failure.get() != null) {
+            throw new AssertionError("concurrent captureState failed", failure.get());
+        }
+        assertFalse(captured.isEmpty(), "capturers must have captured");
+        for (final Snapshot snapshot : captured) {
+            final DataVersion entry = snapshot.entry("k");
+            if (entry == null) {
+                assertEquals(0L, snapshot.index(), "only a pre-write capture may lack the key");
+                continue;
+            }
+            final long seq = Long.parseLong(new String(entry.getData().get("data"), StandardCharsets.UTF_8));
+            assertTrue(seq == snapshot.index() || seq == snapshot.index() + 1L,
+                    "data seq " + seq + " vs boundary " + snapshot.index());
+            assertTrue(snapshot.appliedWriteTokens().contains("t" + seq),
+                    "the captured data's token must ride with it");
+            final TokenEffect effect = snapshot.tokenEffects().get("t" + seq);
+            assertNotNull(effect, "the captured data's effect must ride with it");
+            assertEquals("k", effect.key());
+            assertEquals(entry.getVersion(), effect.version());
+            assertArrayEquals(entry.getData().get("data"), effect.data().get("data"));
+            assertEquals(entry.getVersion(), snapshot.keyMutationVersions().get("k").longValue(),
+                    "the mutation order must agree with the captured version");
+            final PartitionMap fresh = new PartitionMap(new EventBus(), 4);
+            assertTrue(fresh.installSnapshot(snapshot), "a concurrent capture must install forward");
+            assertEquals(snapshot.index(), fresh.getAppliedIndex());
+            assertEquals(entry.getVersion(), fresh.getData("k").orElseThrow().getVersion());
+            assertArrayEquals(entry.getData().get("data"),
+                    fresh.getData("k").orElseThrow().getData().get("data"));
+        }
     }
 }
