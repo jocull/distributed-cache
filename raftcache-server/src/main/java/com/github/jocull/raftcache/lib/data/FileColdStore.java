@@ -40,8 +40,12 @@ import java.util.zip.CRC32;
  * and starts with an empty index, because the cold tier is per-node local
  * storage a terminated node loses wholesale (HOT-COLD-TIERING.md §5).
  *
- * <p>Methods are {@code synchronized}: the demotion thread and the read
- * path will share this one monitor when wiring lands; correctness first.
+ * <p>Locking is per partition: one monitor per partition, held for index
+ * and segment work on that partition only, so a cold read or flush on one
+ * partition never blocks another. Multi-partition operations (sweep,
+ * invalidateAll, close) take the locks one partition at a time. Callers
+ * never hold the {@link PartitionMap} monitor across a disk read here:
+ * promotion fetches first, then installs under its own lock.
  */
 public class FileColdStore implements ColdStore {
 
@@ -63,7 +67,12 @@ public class FileColdStore implements ColdStore {
     private final Map<Integer, SegmentState> active = new HashMap<>();
     private final Map<Integer, Integer> nextGeneration = new HashMap<>();
     private final Map<Integer, Map<String, IndexEntry>> index = new HashMap<>();
-    private boolean closed = false;
+    private final Map<Integer, Object> partitionLocks = new java.util.concurrent.ConcurrentHashMap<>();
+    private volatile boolean closed = false;
+
+    private Object lockFor(int partition) {
+        return partitionLocks.computeIfAbsent(partition, k -> new Object());
+    }
 
     public FileColdStore(Path directory) {
         this(directory, DEFAULT_MAX_SEGMENT_BYTES, Clock.systemUTC());
@@ -110,7 +119,13 @@ public class FileColdStore implements ColdStore {
     }
 
     @Override
-    public synchronized void put(int partition, String key, DataVersion value) {
+    public void put(int partition, String key, DataVersion value) {
+        synchronized (lockFor(partition)) {
+            putLocked(partition, key, value);
+        }
+    }
+
+    private void putLocked(int partition, String key, DataVersion value) {
         ensureOpen();
         validatePartition(partition);
         if (key == null) {
@@ -141,7 +156,13 @@ public class FileColdStore implements ColdStore {
     }
 
     @Override
-    public synchronized Optional<DataVersion> get(int partition, String key) {
+    public Optional<DataVersion> get(int partition, String key) {
+        synchronized (lockFor(partition)) {
+            return getLocked(partition, key);
+        }
+    }
+
+    private Optional<DataVersion> getLocked(int partition, String key) {
         ensureOpen();
         validatePartition(partition);
         if (key == null) {
@@ -174,26 +195,53 @@ public class FileColdStore implements ColdStore {
     }
 
     @Override
-    public synchronized void invalidate(int partition, String key) {
-        ensureOpen();
-        validatePartition(partition);
-        if (key == null) {
-            throw new IllegalArgumentException("key must not be null");
-        }
-        final Map<String, IndexEntry> partitionIndex = index.get(partition);
-        if (partitionIndex != null) {
-            partitionIndex.remove(key);
+    public void invalidate(int partition, String key) {
+        synchronized (lockFor(partition)) {
+            ensureOpen();
+            validatePartition(partition);
+            if (key == null) {
+                throw new IllegalArgumentException("key must not be null");
+            }
+            final Map<String, IndexEntry> partitionIndex = index.get(partition);
+            if (partitionIndex != null) {
+                partitionIndex.remove(key);
+            }
         }
     }
 
     @Override
-    public synchronized void invalidateAll() {
-        ensureOpen();
-        index.clear();
+    public boolean isIndexed(int partition, String key, long version) {
+        synchronized (lockFor(partition)) {
+            ensureOpen();
+            validatePartition(partition);
+            if (key == null) {
+                throw new IllegalArgumentException("key must not be null");
+            }
+            final Map<String, IndexEntry> partitionIndex = index.get(partition);
+            final IndexEntry entry = partitionIndex == null ? null : partitionIndex.get(key);
+            return entry != null && entry.version() == version;
+        }
     }
 
     @Override
-    public synchronized Map<String, DataVersion> entries(int partition) {
+    public void invalidateAll() {
+        ensureOpen();
+        for (final Integer partition : new ArrayList<>(index.keySet())) {
+            synchronized (lockFor(partition)) {
+                ensureOpen();
+                index.remove(partition);
+            }
+        }
+    }
+
+    @Override
+    public Map<String, DataVersion> entries(int partition) {
+        synchronized (lockFor(partition)) {
+            return entriesLocked(partition);
+        }
+    }
+
+    private Map<String, DataVersion> entriesLocked(int partition) {
         ensureOpen();
         validatePartition(partition);
         final Map<String, IndexEntry> partitionIndex = index.get(partition);
@@ -208,15 +256,22 @@ public class FileColdStore implements ColdStore {
     }
 
     @Override
-    public synchronized int sweepExpired(long nowEpochMillis) {
+    public int sweepExpired(long nowEpochMillis) {
         ensureOpen();
         int removed = 0;
-        for (final Map<String, IndexEntry> partitionIndex : index.values()) {
-            final Iterator<Map.Entry<String, IndexEntry>> iterator = partitionIndex.entrySet().iterator();
-            while (iterator.hasNext()) {
-                if (iterator.next().getValue().expiresAt() <= nowEpochMillis) {
-                    iterator.remove();
-                    removed++;
+        for (final Integer partition : new ArrayList<>(index.keySet())) {
+            synchronized (lockFor(partition)) {
+                ensureOpen();
+                final Map<String, IndexEntry> partitionIndex = index.get(partition);
+                if (partitionIndex == null) {
+                    continue;
+                }
+                final Iterator<Map.Entry<String, IndexEntry>> iterator = partitionIndex.entrySet().iterator();
+                while (iterator.hasNext()) {
+                    if (iterator.next().getValue().expiresAt() <= nowEpochMillis) {
+                        iterator.remove();
+                        removed++;
+                    }
                 }
             }
         }
@@ -224,11 +279,17 @@ public class FileColdStore implements ColdStore {
     }
 
     @Override
-    public synchronized int entryCount() {
+    public int entryCount() {
         ensureOpen();
         int total = 0;
-        for (final Map<String, IndexEntry> partitionIndex : index.values()) {
-            total += partitionIndex.size();
+        for (final Integer partition : new ArrayList<>(index.keySet())) {
+            synchronized (lockFor(partition)) {
+                ensureOpen();
+                final Map<String, IndexEntry> partitionIndex = index.get(partition);
+                if (partitionIndex != null) {
+                    total += partitionIndex.size();
+                }
+            }
         }
         return total;
     }
@@ -239,20 +300,28 @@ public class FileColdStore implements ColdStore {
             return;
         }
         closed = true;
-        for (final Map<Integer, SegmentState> partitionGenerations : generations.values()) {
-            for (final SegmentState state : partitionGenerations.values()) {
-                try {
-                    state.channel.force(false);
-                    state.channel.close();
-                } catch (IOException e) {
-                    LOGGER.warn("Failed to close cold segment {}", state.file, e);
+        final java.util.Set<Integer> partitions = new java.util.TreeSet<>();
+        partitions.addAll(generations.keySet());
+        partitions.addAll(active.keySet());
+        partitions.addAll(index.keySet());
+        for (final Integer partition : partitions) {
+            synchronized (lockFor(partition)) {
+                final Map<Integer, SegmentState> partitionGenerations = generations.remove(partition);
+                if (partitionGenerations != null) {
+                    for (final SegmentState state : partitionGenerations.values()) {
+                        try {
+                            state.channel.force(false);
+                            state.channel.close();
+                        } catch (IOException e) {
+                            LOGGER.warn("Failed to close cold segment {}", state.file, e);
+                        }
+                    }
                 }
+                active.remove(partition);
+                nextGeneration.remove(partition);
+                index.remove(partition);
             }
         }
-        generations.clear();
-        active.clear();
-        nextGeneration.clear();
-        index.clear();
     }
 
     // Segments and rotation

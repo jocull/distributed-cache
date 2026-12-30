@@ -201,26 +201,19 @@ public class PartitionMap {
         if (hot.isPresent() || coldStore == null) {
             return hot.map(dataVersion -> new KeyDataOutput(key, dataVersion.getData(), dataVersion.getVersion()));
         }
-        // Hot miss on a tiered map: fetch from cold and promote (synchronized
-        // so the fetch-and-install cannot race a demote of the same key).
-        synchronized (this) {
-            final Optional<DataVersion> rechecked = partitionMap.get(getPartitionForKey(key)).getEntry(key);
-            if (rechecked.isPresent()) {
-                return rechecked.map(dataVersion ->
-                        new KeyDataOutput(key, dataVersion.getData(), dataVersion.getVersion()));
-            }
-            return promoteCold(key).map(dataVersion ->
-                    new KeyDataOutput(key, dataVersion.getData(), dataVersion.getVersion()));
-        }
+        // Hot miss on a tiered map: fetch from cold OFF the monitor (disk
+        // read, cold store's own lock), then install under it.
+        return fetchCold(key)
+                .flatMap(fetched -> installCold(key, fetched))
+                .map(dataVersion -> new KeyDataOutput(key, dataVersion.getData(), dataVersion.getVersion()));
     }
 
     /**
-     * Fetches {@code key} from the cold tier and installs it hot, silently.
-     * Caller holds this map's monitor. The cold copy stays indexed as a
-     * flushable shadow (hot always wins on capture/keys); expiry is
-     * re-checked against this map's clock before anything is installed.
+     * Reads {@code key} from the cold tier (no map monitor held). Expiry is
+     * checked against this map's clock; an expired fetch is invalidated
+     * and reported absent.
      */
-    private Optional<DataVersion> promoteCold(String key) {
+    private Optional<DataVersion> fetchCold(String key) {
         if (coldStore == null) {
             return Optional.empty();
         }
@@ -232,9 +225,38 @@ public class PartitionMap {
             }
             return Optional.empty();
         }
-        partitionMap.get(partition).promoteEntry(key, cold.get());
-        promotions.incrementAndGet();
         return cold;
+    }
+
+    /**
+     * Installs a fetched cold entry hot, silently — but only if the hot
+     * tier still misses and the cold index still holds exactly the fetched
+     * version (a write, delete, or invalidation in between shows up in
+     * either check). Caller must have fetched via {@link #fetchCold}.
+     * The cold copy stays indexed as a flushable shadow.
+     */
+    private synchronized Optional<DataVersion> installCold(String key, DataVersion fetched) {
+        final Partition partition = getPartitionForKey(key);
+        final Optional<DataVersion> hot = partitionMap.get(partition).getEntry(key);
+        if (hot.isPresent()) {
+            return hot;
+        }
+        if (fetched.isExpired(clock.millis())
+                || !coldStore.isIndexed(partition.getPartition(), key, fetched.getVersion())) {
+            return Optional.empty();
+        }
+        partitionMap.get(partition).promoteEntry(key, fetched);
+        promotions.incrementAndGet();
+        return Optional.of(fetched);
+    }
+
+    /**
+     * Fetches {@code key} from the cold tier and installs it hot, silently.
+     * Caller holds this map's monitor (the mutator paths); the fetch still
+     * goes through {@link #fetchCold} so the same revalidation applies.
+     */
+    private Optional<DataVersion> promoteCold(String key) {
+        return fetchCold(key).flatMap(fetched -> installCold(key, fetched));
     }
 
     /**
@@ -471,11 +493,10 @@ public class PartitionMap {
         }
         Optional<DataVersion> entry = partitionMap.get(getPartitionForKey(key)).getEntry(key);
         if (entry.isEmpty() && coldStore != null) {
-            synchronized (this) {
+            entry = fetchCold(key).flatMap(fetched -> installCold(key, fetched));
+            if (entry.isEmpty()) {
+                // A concurrent write may have landed during the fetch.
                 entry = partitionMap.get(getPartitionForKey(key)).getEntry(key);
-                if (entry.isEmpty()) {
-                    entry = promoteCold(key);
-                }
             }
         }
         if (entry.isEmpty()) {

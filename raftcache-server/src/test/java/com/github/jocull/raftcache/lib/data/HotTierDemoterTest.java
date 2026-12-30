@@ -174,6 +174,11 @@ class HotTierDemoterTest {
             }
 
             @Override
+            public boolean isIndexed(int partition, String key, long version) {
+                return false;
+            }
+
+            @Override
             public int entryCount() {
                 return 0;
             }

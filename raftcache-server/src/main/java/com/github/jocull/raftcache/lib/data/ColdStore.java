@@ -68,6 +68,19 @@ public interface ColdStore extends AutoCloseable {
     Map<String, DataVersion> entries(int partition);
 
     /**
+     * Whether {@code key} is currently indexed in {@code partition} at
+     * exactly {@code version} — an index-only probe, no disk read. Used to
+     * revalidate a cold fetch made outside the caller's lock before
+     * installing it: a write, delete, or invalidation in between shows up
+     * here as a different version or no entry at all.
+     *
+     * @throws IllegalArgumentException if {@code key} is null or
+     *                                  {@code partition} is negative
+     * @throws IllegalStateException    if the store is closed
+     */
+    boolean isIndexed(int partition, String key, long version);
+
+    /**
      * Drops every indexed entry expired at {@code nowEpochMillis} (by the
      * stamp recorded at {@code put} time) and returns how many were dropped.
      * Silent: an expired cold entry is already served as absent, so no

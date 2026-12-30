@@ -290,6 +290,55 @@ class FileColdStoreTest {
     }
 
     @Test
+    void isIndexed_matchesOnlyTheIndexedVersion(@TempDir Path dir) {
+        try (FileColdStore store = new FileColdStore(dir)) {
+            assertFalse(store.isIndexed(0, "key", 1L));
+            store.put(0, "key", value(1L, "data", new byte[]{1}));
+            assertTrue(store.isIndexed(0, "key", 1L));
+            assertFalse(store.isIndexed(0, "key", 2L), "a different version is not indexed");
+            assertFalse(store.isIndexed(1, "key", 1L), "the key lives in partition 0");
+            store.invalidate(0, "key");
+            assertFalse(store.isIndexed(0, "key", 1L));
+        }
+    }
+
+    @Test
+    void concurrentPutsAndGets_acrossPartitions_allLand(@TempDir Path dir) throws Exception {
+        try (FileColdStore store = new FileColdStore(dir)) {
+            final int threads = 4, perThread = 50;
+            final var pool = java.util.concurrent.Executors.newFixedThreadPool(threads);
+            final var start = new java.util.concurrent.CountDownLatch(1);
+            final var failure = new java.util.concurrent.atomic.AtomicReference<Throwable>();
+            for (int t = 0; t < threads; t++) {
+                final int partition = t;
+                pool.submit(() -> {
+                    try {
+                        start.await();
+                        for (int i = 0; i < perThread; i++) {
+                            store.put(partition, "k" + i, value(i + 1L, "data", new byte[]{(byte) i}));
+                        }
+                        for (int i = 0; i < perThread; i++) {
+                            final var got = store.get(partition, "k" + i);
+                            if (got.isEmpty() || got.get().getData().get("data")[0] != (byte) i) {
+                                throw new AssertionError("lost or wrong record in partition " + partition);
+                            }
+                        }
+                    } catch (Throwable failureCause) {
+                        failure.compareAndSet(null, failureCause);
+                    }
+                });
+            }
+            start.countDown();
+            pool.shutdown();
+            assertTrue(pool.await(30L, java.util.concurrent.TimeUnit.SECONDS), "workers finished");
+            if (failure.get() != null) {
+                throw new AssertionError("concurrent cold-store worker failed", failure.get());
+            }
+            assertEquals(threads * perThread, store.entryCount());
+        }
+    }
+
+    @Test
     void useAfterClose_throwsAndDoubleCloseIsANoOp(@TempDir Path dir) {
         final FileColdStore store = new FileColdStore(dir);
         store.put(0, "key", value(1L, "data", new byte[]{1}));

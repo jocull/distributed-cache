@@ -186,7 +186,7 @@ class TieredLargeValueStressTest {
             assertEquals(8, map.coldEntryCount());
 
             clock.advanceMillis(1001L);
-            assertEquals(8, map.sweepExpired(), "all eight cold entries expire off disk at once");
+            assertEquals(8, map.reapExpiredCold(), "all eight cold entries expire off disk at once");
             assertEquals(0, map.coldEntryCount());
             for (int i = 0; i < 8; i++) {
                 assertTrue(map.getData("ttl-vol-" + i).isEmpty());
