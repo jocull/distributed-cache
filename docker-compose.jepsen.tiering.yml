@@ -1,0 +1,30 @@
+# Tiered Jepsen variant: the jepsen battery against hot/cold tiering.
+# Override for docker-compose.jepsen.yml:
+#   docker compose -f docker-compose.jepsen.yml -f docker-compose.jepsen.tiering.yml up -d
+# (compose merges `environment` by key, so JAVA_TOOL_OPTIONS is restated in
+# full, with the tiering flags appended.)
+#
+# Cold data is container-local: -Dnode.hotCold.dataDir=/app/data lives in
+# the container's own writable layer (WORKDIR /app, Dockerfile). No volumes:
+# a node kill / container removal discards its cold tier, exactly the
+# HOT-COLD-TIERING.md §5 model — state is re-derived from the Raft log.
+# Budget 40 MB against the 320 MB heap (55% default would leave too little
+# headroom for the Jepsen client mix); demotion every 5 s, idle 30 s.
+x-tiered-opts: &tiered-opts "-Xmx320m -Xms128m -XX:MaxMetaspaceSize=96m -Dnode.awaitPeersBeforeStart=true -Dnode.autoReconnect=true -Dnode.readIndex=true -Dnode.leaderCatchup=true -Dnode.hotCold.enabled=true -Dnode.hotCold.dataDir=/app/data -Dnode.hotCold.budgetBytes=41943040 -Dnode.hotCold.idleSeconds=30 -Dnode.hotCold.demoteIntervalSeconds=5"
+
+services:
+  node1:
+    environment:
+      JAVA_TOOL_OPTIONS: *tiered-opts
+  node2:
+    environment:
+      JAVA_TOOL_OPTIONS: *tiered-opts
+  node3:
+    environment:
+      JAVA_TOOL_OPTIONS: *tiered-opts
+  node4:
+    environment:
+      JAVA_TOOL_OPTIONS: *tiered-opts
+  node5:
+    environment:
+      JAVA_TOOL_OPTIONS: *tiered-opts
