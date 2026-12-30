@@ -369,8 +369,12 @@ public final class NodeMain {
         final long explicit = positiveLongProperty("node.hotCold.budgetBytes", -1L);
         final long budget = explicit > 0L ? explicit
                 : (long) (Runtime.getRuntime().maxMemory() * 0.55);
+        // Batch fraction 0.5: a pass only snapshots references and enqueues
+        // flushes (the disk work is off the pass thread), so a small cap
+        // throttles demotion far below any write burst for 128 KB–1 MB
+        // values. 0.1 of a 40 MB budget demoted ~0.8 MB/s.
         return new HotTierDemoter.Config(budget, 0.8, 0.6,
-                positiveLongProperty("node.hotCold.idleSeconds", 60L) * 1000L, 0.1);
+                positiveLongProperty("node.hotCold.idleSeconds", 60L) * 1000L, 0.5);
     }
 
     private static long positiveLongProperty(String name, long fallback) {

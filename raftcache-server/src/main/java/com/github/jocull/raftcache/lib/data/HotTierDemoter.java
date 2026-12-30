@@ -30,8 +30,8 @@ import java.util.concurrent.atomic.AtomicLong;
  *
  * <p>When {@link #start(Duration)} has run, demotions go through the
  * bounded flush queue (P4): {@link PartitionMap#beginDemote} snapshots
- * the entry, a dedicated {@code raftcache-flush} thread forces the cold
- * write off the map monitor, and {@link PartitionMap#completeDemote}
+ * the entry, {@code raftcache-flush-*} workers force the cold write off
+ * the map monitor, and {@link PartitionMap#completeDemote}
  * drops the hot copy only if it still holds the flushed version. A full
  * queue stops the pass. Before {@code start()}, {@link #demotePass()}
  * demotes synchronously through {@link PartitionMap#demote(String)} —
@@ -40,6 +40,10 @@ import java.util.concurrent.atomic.AtomicLong;
 public class HotTierDemoter implements AutoCloseable {
     private static final Logger LOGGER = LoggerFactory.getLogger(HotTierDemoter.class);
     private static final int DEFAULT_QUEUE_CAPACITY = 256;
+    // Flush workers drain in parallel: partitions lock independently, and a
+    // key never has two flushes in flight (pendingFlushes), so workers only
+    // ever contend on the same partition's lock, never on the same key.
+    private static final int DEFAULT_FLUSH_THREADS = 4;
 
     /**
      * @param budgetBytes     hot-tier byte budget (estimated bytes)
@@ -75,6 +79,7 @@ public class HotTierDemoter implements AutoCloseable {
     private final PartitionMap map;
     private final Config config;
     private final BlockingQueue<FlushRequest> flushQueue;
+    private final int flushThreads;
 
     private final AtomicLong passes = new AtomicLong();
     private final AtomicLong demotions = new AtomicLong();
@@ -86,20 +91,28 @@ public class HotTierDemoter implements AutoCloseable {
     private final AtomicLong maxQueueDepth = new AtomicLong();
 
     private ScheduledExecutorService executor;
-    private Thread flushThread;
+    private final List<Thread> flushThreadsRunning = new ArrayList<>();
     private volatile boolean running = false;
 
     public HotTierDemoter(PartitionMap map, Config config) {
-        this(map, config, DEFAULT_QUEUE_CAPACITY);
+        this(map, config, DEFAULT_QUEUE_CAPACITY, DEFAULT_FLUSH_THREADS);
     }
 
     public HotTierDemoter(PartitionMap map, Config config, int queueCapacity) {
+        this(map, config, queueCapacity, DEFAULT_FLUSH_THREADS);
+    }
+
+    public HotTierDemoter(PartitionMap map, Config config, int queueCapacity, int flushThreads) {
         this.map = Objects.requireNonNull(map, "map must not be null");
         this.config = Objects.requireNonNull(config, "config must not be null");
         if (queueCapacity <= 0) {
             throw new IllegalArgumentException("queueCapacity must be positive: " + queueCapacity);
         }
+        if (flushThreads <= 0) {
+            throw new IllegalArgumentException("flushThreads must be positive: " + flushThreads);
+        }
         this.flushQueue = new ArrayBlockingQueue<>(queueCapacity);
+        this.flushThreads = flushThreads;
     }
 
     /**
@@ -197,7 +210,7 @@ public class HotTierDemoter implements AutoCloseable {
         return 1;
     }
 
-    private void runFlushLoop() {
+    private void runFlushWorker() {
         while (running) {
             final FlushRequest request;
             try {
@@ -238,9 +251,12 @@ public class HotTierDemoter implements AutoCloseable {
             throw new IllegalArgumentException("interval must be positive");
         }
         running = true;
-        flushThread = new Thread(this::runFlushLoop, "raftcache-flush");
-        flushThread.setDaemon(true);
-        flushThread.start();
+        for (int i = 0; i < flushThreads; i++) {
+            final Thread worker = new Thread(this::runFlushWorker, "raftcache-flush-" + i);
+            worker.setDaemon(true);
+            worker.start();
+            flushThreadsRunning.add(worker);
+        }
         final ThreadFactory daemon = r -> {
             final Thread thread = new Thread(r, "raftcache-demote");
             thread.setDaemon(true);
@@ -259,15 +275,17 @@ public class HotTierDemoter implements AutoCloseable {
     @Override
     public synchronized void close() {
         running = false;
-        if (flushThread != null) {
-            flushThread.interrupt();
+        for (final Thread worker : flushThreadsRunning) {
+            worker.interrupt();
+        }
+        for (final Thread worker : flushThreadsRunning) {
             try {
-                flushThread.join(1000L);
+                worker.join(1000L);
             } catch (InterruptedException e) {
                 Thread.currentThread().interrupt();
             }
-            flushThread = null;
         }
+        flushThreadsRunning.clear();
         if (executor != null) {
             executor.shutdownNow();
             executor = null;

@@ -14,8 +14,9 @@ import java.util.Optional;
  * hot memory and rebuilds state from the Raft log/snapshot.
  *
  * <p>{@link #put} is the flush-on-evict seam: it returns only after the
- * record is written and forced, so a caller may evict the hot copy the
- * moment {@code put} returns. {@link #get} never serves a stale or corrupt
+ * record is written, so a caller may evict the hot copy the moment
+ * {@code put} returns. (No per-record force: the tier is not durable.)
+ * {@link #get} never serves a stale or corrupt
  * record: a CRC, key, version, or expiry mismatch is a miss.
  */
 public interface ColdStore extends AutoCloseable {
@@ -31,6 +32,17 @@ public interface ColdStore extends AutoCloseable {
      *                                  (including any needed rotation) fails
      */
     void put(int partition, String key, DataVersion value);
+
+    /**
+     * Drops the index entry for {@code key} only if it is still indexed at
+     * exactly {@code version} — the deferred-cleanup form of
+     * {@link #invalidate}: a flush completion whose stale copy must be
+     * reaped cannot delete a newer copy a later flush has already landed.
+     * No-op when the key is absent or indexed at another version.
+     *
+     * @return whether an entry was dropped
+     */
+    boolean invalidateIfVersion(int partition, String key, long version);
 
     /**
      * The cold copy of {@code key} in {@code partition}, when one is indexed

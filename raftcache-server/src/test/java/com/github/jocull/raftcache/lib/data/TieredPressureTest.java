@@ -131,7 +131,7 @@ class TieredPressureTest {
         final FileColdStore store = new FileColdStore(dir, clock);
         final PartitionMap map = new PartitionMap(new EventBus(), 4, clock, store);
         final HotTierDemoter demoter = new HotTierDemoter(map,
-                new HotTierDemoter.Config(hotBudget(), 0.8, 0.6, 0L, 0.1));
+                new HotTierDemoter.Config(hotBudget(), 0.8, 0.6, 0L, 0.5));
         final Map<String, Expected> expected = new ConcurrentHashMap<>();
         final List<Long> writeLatencies = Collections.synchronizedList(new ArrayList<>());
         final List<Long> readLatencies = Collections.synchronizedList(new ArrayList<>());

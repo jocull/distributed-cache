@@ -160,6 +160,11 @@ class HotTierDemoterTest {
             }
 
             @Override
+            public boolean invalidateIfVersion(int partition, String key, long version) {
+                return false;
+            }
+
+            @Override
             public void invalidateAll() {
             }
 

@@ -343,6 +343,19 @@ class FileColdStoreTest {
     }
 
     @Test
+    void invalidateIfVersion_dropsOnlyTheIndexedVersion(@TempDir Path dir) {
+        try (FileColdStore store = new FileColdStore(dir)) {
+            assertFalse(store.invalidateIfVersion(0, "key", 1L), "nothing indexed yet");
+            store.put(0, "key", value(1L, "data", new byte[]{1}));
+            assertFalse(store.invalidateIfVersion(0, "key", 2L), "a different version survives");
+            assertTrue(store.isIndexed(0, "key", 1L));
+            store.put(0, "key", value(2L, "data", new byte[]{2}));
+            assertTrue(store.invalidateIfVersion(0, "key", 2L), "the indexed version drops");
+            assertFalse(store.isIndexed(0, "key", 2L));
+        }
+    }
+
+    @Test
     void useAfterClose_throwsAndDoubleCloseIsANoOp(@TempDir Path dir) {
         final FileColdStore store = new FileColdStore(dir);
         store.put(0, "key", value(1L, "data", new byte[]{1}));

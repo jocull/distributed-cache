@@ -151,8 +151,11 @@ public class FileColdStore implements ColdStore {
         }
         final long offset = state.writeOffset;
         try {
+            // No force() per record: the cold tier is not a durability
+            // mechanism (HOT-COLD-TIERING.md §5 — discarded on open, rebuilt
+            // from the Raft log), so syncing every append only throttled the
+            // flush path. Segment creation and rotation still force.
             writeFully(state.channel, ByteBuffer.wrap(record), offset);
-            state.channel.force(false);
         } catch (IOException e) {
             throw new IllegalStateException("Failed to flush cold entry '" + key + "' (partition " + partition + ")", e);
         }
@@ -213,6 +216,27 @@ public class FileColdStore implements ColdStore {
             if (partitionIndex != null) {
                 partitionIndex.remove(key);
             }
+        }
+    }
+
+    @Override
+    public boolean invalidateIfVersion(int partition, String key, long version) {
+        synchronized (lockFor(partition)) {
+            ensureOpen();
+            validatePartition(partition);
+            if (key == null) {
+                throw new IllegalArgumentException("key must not be null");
+            }
+            final Map<String, IndexEntry> partitionIndex = index.get(partition);
+            if (partitionIndex == null) {
+                return false;
+            }
+            final IndexEntry entry = partitionIndex.get(key);
+            if (entry == null || entry.version() != version) {
+                return false;
+            }
+            partitionIndex.remove(key);
+            return true;
         }
     }
 

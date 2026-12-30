@@ -335,23 +335,37 @@ public class PartitionMap {
      * and the just-landed cold copy is invalidated so it cannot resurrect
      * a superseded version on the next read.
      */
-    public synchronized boolean completeDemote(String key, DataVersion flushed) {
-        final Long pending = pendingFlushes.remove(key);
-        if (pending == null || flushed == null || !pending.equals(flushed.getVersion())) {
-            if (flushed != null && coldStore != null) {
-                coldStore.invalidate(getPartitionForKey(key).getPartition(), key);
+    public boolean completeDemote(String key, DataVersion flushed) {
+        // Decide under the monitor, invalidate after releasing it: the cold
+        // invalidate takes a partition lock, and a rotation can hold that
+        // lock for seconds — blocking here with the map monitor held would
+        // stall every write, read, and capture behind one flush completion.
+        boolean invalidateCold = false;
+        boolean removed = false;
+        synchronized (this) {
+            final Long pending = pendingFlushes.remove(key);
+            if (pending == null || flushed == null || !pending.equals(flushed.getVersion())) {
+                invalidateCold = coldStore != null;
+            } else {
+                final Optional<DataVersion> current = partitionMap.get(getPartitionForKey(key)).getEntry(key);
+                if (current.isPresent() && current.get().getVersion() == flushed.getVersion()) {
+                    partitionMap.get(getPartitionForKey(key)).removeEntry(key);
+                    removed = true;
+                } else {
+                    invalidateCold = coldStore != null;
+                }
             }
-            return false;
         }
-        final Optional<DataVersion> current = partitionMap.get(getPartitionForKey(key)).getEntry(key);
-        if (current.isPresent() && current.get().getVersion() == flushed.getVersion()) {
-            partitionMap.get(getPartitionForKey(key)).removeEntry(key);
-            return true;
+        if (invalidateCold && coldStore != null) {
+            // Conditional: a later flush may already have landed a newer cold
+            // copy for this key; only reap the flushed (stale) version.
+            if (flushed == null) {
+                coldStore.invalidate(getPartitionForKey(key).getPartition(), key);
+            } else {
+                coldStore.invalidateIfVersion(getPartitionForKey(key).getPartition(), key, flushed.getVersion());
+            }
         }
-        if (coldStore != null) {
-            coldStore.invalidate(getPartitionForKey(key).getPartition(), key);
-        }
-        return false;
+        return removed;
     }
 
     /** Drops a pending-flush registration (flush failed; entry stays hot). */
