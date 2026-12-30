@@ -137,6 +137,7 @@ class FileColdStoreTest {
             assertDataEquals(value(1L, "data", new byte[]{1}), store.entries(0).get("a"));
             assertEquals(1, store.entries(1).size());
             assertTrue(store.entries(2).isEmpty());
+            assertEquals(2, store.entryCount(), "the expired entry is reaped by the scan");
         }
     }
 
@@ -189,6 +190,81 @@ class FileColdStoreTest {
 
             assertTrue(store.get(0, "key").isEmpty(), "a corrupt record is never served");
             assertEquals(0, store.entryCount(), "the corrupt index entry is dropped");
+        }
+    }
+
+    @Test
+    void entries_corruptRecord_isAMissAndReaped(@TempDir Path dir) throws IOException {
+        try (FileColdStore store = new FileColdStore(dir)) {
+            store.put(0, "key", value(1L, "data", new byte[]{1, 2, 3}));
+            final Path segment = segmentFiles(dir).get(0);
+            final byte[] raw = Files.readAllBytes(segment);
+            raw[12] ^= 0xFF; // inside the first record's payload: breaks its CRC
+            Files.write(segment, raw);
+
+            assertTrue(store.entries(0).isEmpty(), "a corrupt record is never served");
+            assertEquals(0, store.entryCount(), "the corrupt index entry is dropped");
+        }
+    }
+
+    @Test
+    void entries_concurrentWithRotationAndOverwrites_returnsOnlyConsistentLiveSet(@TempDir Path dir)
+            throws Exception {
+        // Small cap forces a rotation on most puts; every value encodes its
+        // own version in its payload byte, so a torn or stale decode shows
+        // up as a byte/version mismatch.
+        try (FileColdStore store = new FileColdStore(dir, 256L)) {
+            final int keys = 10, rounds = 200;
+            for (int k = 0; k < keys; k++) {
+                store.put(0, "k" + k, value(1L, "data", new byte[]{1}));
+            }
+            final var start = new java.util.concurrent.CountDownLatch(1);
+            final var failure = new java.util.concurrent.atomic.AtomicReference<Throwable>();
+            final Thread writer = new Thread(() -> {
+                try {
+                    start.await();
+                    for (int round = 2; round <= rounds + 1; round++) {
+                        for (int k = 0; k < keys; k++) {
+                            store.put(0, "k" + k, value(round, "data", new byte[]{(byte) round}));
+                        }
+                    }
+                } catch (Throwable cause) {
+                    failure.compareAndSet(null, cause);
+                }
+            });
+            final Thread reader = new Thread(() -> {
+                try {
+                    start.await();
+                    for (int i = 0; i < rounds; i++) {
+                        for (final Map.Entry<String, DataVersion> entry : store.entries(0).entrySet()) {
+                            final byte[] data = entry.getValue().getData().get("data");
+                            if (data == null || data.length != 1 || data[0] != (byte) entry.getValue().getVersion()) {
+                                throw new AssertionError("torn or stale entry for " + entry.getKey()
+                                        + ": version " + entry.getValue().getVersion() + " but data "
+                                        + Arrays.toString(data));
+                            }
+                        }
+                    }
+                } catch (Throwable cause) {
+                    failure.compareAndSet(null, cause);
+                }
+            });
+            writer.start();
+            reader.start();
+            start.countDown();
+            writer.join(30_000L);
+            reader.join(30_000L);
+            assertFalse(writer.isAlive() || reader.isAlive(), "concurrent capture/rotation did not finish");
+            if (failure.get() != null) {
+                throw new AssertionError("concurrent entries() failed", failure.get());
+            }
+            final Map<String, DataVersion> settled = store.entries(0);
+            assertEquals(keys, settled.size(), "exactly the live set, no lost or duplicated keys");
+            for (int k = 0; k < keys; k++) {
+                final DataVersion latest = settled.get("k" + k);
+                assertEquals(rounds + 1L, latest.getVersion());
+                assertArrayEquals(new byte[]{(byte) (rounds + 1)}, latest.getData().get("data"));
+            }
         }
     }
 

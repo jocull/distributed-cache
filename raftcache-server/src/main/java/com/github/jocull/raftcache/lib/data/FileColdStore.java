@@ -46,7 +46,10 @@ import java.util.zip.CRC32;
  * partition never blocks another. Multi-partition operations (sweep,
  * invalidateAll, close) take the locks one partition at a time. Callers
  * never hold the {@link PartitionMap} monitor across a disk read here:
- * promotion fetches first, then installs under its own lock.
+ * promotion fetches first, then installs under its own lock. {@link #entries}
+ * snapshots the index under the lock and decodes outside it (positioned
+ * {@link FileChannel} reads are thread-safe), revalidating each record
+ * afterwards, so a capture never holds a partition lock for disk I/O.
  */
 public class FileColdStore implements ColdStore {
 
@@ -269,23 +272,82 @@ public class FileColdStore implements ColdStore {
 
     @Override
     public Map<String, DataVersion> entries(int partition) {
+        // Brief lock: copy the index (IndexEntry is immutable) together with
+        // each record's SegmentState, whose channel positioned reads can use
+        // thread-safely. Decode outside the lock, then revalidate: a record
+        // moved by a write, invalidation, or rotation is re-fetched once.
+        final List<IndexedRecord> snapshot;
         synchronized (lockFor(partition)) {
-            return entriesLocked(partition);
+            ensureOpen();
+            validatePartition(partition);
+            final Map<String, IndexEntry> partitionIndex = index.get(partition);
+            if (partitionIndex == null || partitionIndex.isEmpty()) {
+                return Map.of();
+            }
+            final Map<Integer, SegmentState> partitionGenerations = generations.get(partition);
+            final List<IndexedRecord> copied = new ArrayList<>(partitionIndex.size());
+            for (final Map.Entry<String, IndexEntry> entry : new ArrayList<>(partitionIndex.entrySet())) {
+                final SegmentState state = partitionGenerations == null
+                        ? null : partitionGenerations.get(entry.getValue().generation());
+                if (state == null) {
+                    partitionIndex.remove(entry.getKey());
+                } else {
+                    copied.add(new IndexedRecord(entry.getKey(), entry.getValue(), state));
+                }
+            }
+            snapshot = copied;
+        }
+        final Map<String, DataVersion> live = new LinkedHashMap<>();
+        for (final IndexedRecord record : snapshot) {
+            final Optional<DataVersion> decoded;
+            try {
+                decoded = readRecordChecked(record.state().channel, record.key(), record.entry());
+            } catch (IOException e) {
+                // Segment rotated away (or truncated) mid-decode: the new
+                // index, if any, is the only source of truth left.
+                get(partition, record.key()).ifPresent(value -> live.put(record.key(), value));
+                continue;
+            }
+            if (decoded.isEmpty()) {
+                // Corrupt record: reap it only if the index still points at
+                // exactly this record; a moved entry is re-fetched instead.
+                if (removeIfIndexedAt(partition, record.key(), record.entry())) {
+                    LOGGER.warn("Cold record for '{}' (partition {}, generation {}) failed validation "
+                                    + "(CRC, length, key/version/expiry, or truncated); dropping the index entry",
+                            record.key(), partition, record.entry().generation());
+                } else {
+                    get(partition, record.key()).ifPresent(value -> live.put(record.key(), value));
+                }
+                continue;
+            }
+            if (decoded.get().isExpired(clock.millis())) {
+                if (!removeIfIndexedAt(partition, record.key(), record.entry())) {
+                    get(partition, record.key()).ifPresent(value -> live.put(record.key(), value));
+                }
+                continue;
+            }
+            if (isIndexed(partition, record.key(), decoded.get().getVersion())) {
+                live.put(record.key(), decoded.get());
+            } else {
+                get(partition, record.key()).ifPresent(value -> live.put(record.key(), value));
+            }
+        }
+        return live;
+    }
+
+    /** Drops the index entry only if it still is exactly {@code entry}. */
+    private boolean removeIfIndexedAt(int partition, String key, IndexEntry entry) {
+        synchronized (lockFor(partition)) {
+            final Map<String, IndexEntry> partitionIndex = index.get(partition);
+            if (partitionIndex != null && entry.equals(partitionIndex.get(key))) {
+                partitionIndex.remove(key);
+                return true;
+            }
+            return false;
         }
     }
 
-    private Map<String, DataVersion> entriesLocked(int partition) {
-        ensureOpen();
-        validatePartition(partition);
-        final Map<String, IndexEntry> partitionIndex = index.get(partition);
-        if (partitionIndex == null || partitionIndex.isEmpty()) {
-            return Map.of();
-        }
-        final Map<String, DataVersion> live = new LinkedHashMap<>();
-        for (final String key : new ArrayList<>(partitionIndex.keySet())) {
-            get(partition, key).ifPresent(value -> live.put(key, value));
-        }
-        return live;
+    private record IndexedRecord(String key, IndexEntry entry, SegmentState state) {
     }
 
     @Override
@@ -594,32 +656,45 @@ public class FileColdStore implements ColdStore {
 
     private Optional<DataVersion> readRecord(FileChannel channel, String key, IndexEntry entry) {
         try {
-            final byte[] raw = readExactly(channel, entry.offset(), entry.size());
-            if (raw.length < 8) {
-                return Optional.empty();
-            }
-            final DataInputStream in = new DataInputStream(new ByteArrayInputStream(raw));
-            final int payloadLength = in.readInt();
-            if (payloadLength < 0 || 4L + payloadLength + 4L != entry.size()) {
-                return Optional.empty();
-            }
-            final byte[] payload = new byte[payloadLength];
-            in.readFully(payload);
-            final int storedCrc = in.readInt();
-            final CRC32 crc = new CRC32();
-            crc.update(payload);
-            if ((int) crc.getValue() != storedCrc) {
-                return Optional.empty();
-            }
-            final Decoded decoded = decodePayload(payload);
-            if (!decoded.key().equals(key) || decoded.value().getVersion() != entry.version()
-                    || decoded.value().getExpiresAtEpochMillis() != entry.expiresAt()) {
-                return Optional.empty();
-            }
-            return Optional.of(decoded.value());
+            return readRecordChecked(channel, key, entry);
         } catch (IOException e) {
             return Optional.empty();
         }
+    }
+
+    // Like readRecord, but an unreadable segment (closed by rotation,
+    // truncated) throws instead of masquerading as a corrupt record: the
+    // caller must re-fetch from the current index, not reap this entry.
+    private Optional<DataVersion> readRecordChecked(FileChannel channel, String key, IndexEntry entry)
+            throws IOException {
+        final byte[] raw = readExactly(channel, entry.offset(), entry.size());
+        if (raw.length < 8) {
+            return Optional.empty();
+        }
+        final DataInputStream in = new DataInputStream(new ByteArrayInputStream(raw));
+        final int payloadLength = in.readInt();
+        if (payloadLength < 0 || 4L + payloadLength + 4L != entry.size()) {
+            return Optional.empty();
+        }
+        final byte[] payload = new byte[payloadLength];
+        in.readFully(payload);
+        final int storedCrc = in.readInt();
+        final CRC32 crc = new CRC32();
+        crc.update(payload);
+        if ((int) crc.getValue() != storedCrc) {
+            return Optional.empty();
+        }
+        final Decoded decoded;
+        try {
+            decoded = decodePayload(payload);
+        } catch (IOException e) {
+            return Optional.empty();
+        }
+        if (!decoded.key().equals(key) || decoded.value().getVersion() != entry.version()
+                || decoded.value().getExpiresAtEpochMillis() != entry.expiresAt()) {
+            return Optional.empty();
+        }
+        return Optional.of(decoded.value());
     }
 
     private record Decoded(String key, DataVersion value) {

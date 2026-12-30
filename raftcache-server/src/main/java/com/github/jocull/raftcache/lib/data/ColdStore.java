@@ -74,7 +74,10 @@ public interface ColdStore extends AutoCloseable {
     /**
      * Every live (unexpired, valid) cold entry of {@code partition}, as a
      * detached copy — the cold half of a snapshot capture. Expired or
-     * corrupt records are reaped during the scan.
+     * corrupt records are reaped during the scan. Implementations decode
+     * outside the partition lock and revalidate each record against the
+     * index, so a concurrent put, invalidation, or rotation shows up as
+     * a re-fetch (or a skip), never as a torn or stale entry.
      *
      * @throws IllegalArgumentException if {@code partition} is negative
      * @throws IllegalStateException    if the store is closed
