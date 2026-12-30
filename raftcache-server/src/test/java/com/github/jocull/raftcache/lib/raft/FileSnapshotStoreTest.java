@@ -29,6 +29,14 @@ class FileSnapshotStoreTest {
     private static final byte[] PAYLOAD_A = {1, 2, 3};
     private static final byte[] PAYLOAD_B = {9, 8, 7, 6};
 
+    // Spools live in a subdir of the store dir: a second @TempDir parameter
+    // would share the store's directory and pollute the file counts.
+    private static Path spoolUnder(Path dir, String name) throws IOException {
+        final Path spoolDir = dir.resolve("spool");
+        Files.createDirectories(spoolDir);
+        return spoolDir.resolve(name);
+    }
+
     private static List<Path> files(Path dir) {
         try (var list = Files.list(dir)) {
             return list.filter(Files::isRegularFile).toList();
@@ -130,6 +138,68 @@ class FileSnapshotStoreTest {
 
         assertTrue(store.loadLatest().isEmpty(), "a rejected save stores nothing");
         assertTrue(files(dir).isEmpty(), "a rejected save leaves no file behind");
+    }
+
+    @Test
+    void saveFrom_roundTripsExactBytesAndLeavesTheSourceInPlace(@TempDir Path dir) throws IOException {
+        final FileSnapshotStore store = new FileSnapshotStore(dir);
+        final Path spool = spoolUnder(dir, "spool.bin");
+        Files.write(spool, PAYLOAD_A);
+
+        store.saveFrom(spool, new TermIndex(5, 10L));
+
+        final SnapshotStore.Stored stored = store.loadLatest().orElseThrow();
+        assertEquals(new TermIndex(5, 10L), stored.boundary());
+        assertArrayEquals(PAYLOAD_A, stored.payload(), "saveFrom persists the spool's bytes unchanged");
+        assertArrayEquals(PAYLOAD_A, Files.readAllBytes(spool), "the source spool is read, never moved");
+        assertEquals(1, files(dir).size());
+    }
+
+    @Test
+    void saveFrom_supersedesThePreviousSnapshot(@TempDir Path dir) throws IOException {
+        final FileSnapshotStore store = new FileSnapshotStore(dir);
+        final Path spool = spoolUnder(dir, "spool.bin");
+        Files.write(spool, PAYLOAD_A);
+        store.saveFrom(spool, new TermIndex(5, 10L));
+        Files.write(spool, PAYLOAD_B);
+        store.saveFrom(spool, new TermIndex(6, 20L));
+
+        assertEquals(1, files(dir).size(), "saveFrom retains only the latest, like save");
+        final SnapshotStore.Stored stored = store.loadLatest().orElseThrow();
+        assertEquals(new TermIndex(6, 20L), stored.boundary());
+        assertArrayEquals(PAYLOAD_B, stored.payload());
+    }
+
+    @Test
+    void saveFrom_rejectsNullEmptyAndMissingSourcesAndPersistsNothing(@TempDir Path dir) throws IOException {
+        final FileSnapshotStore store = new FileSnapshotStore(dir);
+        final Path empty = spoolUnder(dir, "empty.bin");
+        Files.write(empty, new byte[0]);
+        final Path missing = dir.resolve("spool").resolve("missing.bin");
+
+        assertThrows(IllegalArgumentException.class, () -> store.saveFrom(null, new TermIndex(1, 1L)));
+        assertThrows(IllegalArgumentException.class, () -> store.saveFrom(empty, null), "a null boundary is undefined");
+        assertThrows(IllegalArgumentException.class, () -> store.saveFrom(empty, new TermIndex(1, 1L)),
+                "an empty spool is a caller error, like an empty payload");
+        assertThrows(IllegalArgumentException.class, () -> store.saveFrom(missing, new TermIndex(1, 1L)),
+                "a missing spool is not a regular file");
+
+        assertTrue(store.loadLatest().isEmpty(), "a rejected saveFrom stores nothing");
+        assertTrue(files(dir).isEmpty(), "a rejected saveFrom leaves no file behind");
+    }
+
+    @Test
+    void saveFromWithNegativeTerm_rejectsWithoutTearingOutTheValidSnapshot(@TempDir Path dir) throws IOException {
+        final FileSnapshotStore store = new FileSnapshotStore(dir);
+        store.save(new TermIndex(5, 10L), PAYLOAD_A);
+        final Path spool = spoolUnder(dir, "spool.bin");
+        Files.write(spool, PAYLOAD_B);
+
+        assertThrows(IllegalArgumentException.class, () -> store.saveFrom(spool, forgeTerm(-3, 10L)),
+                "the negative-term guard applies to saveFrom too");
+        final SnapshotStore.Stored stored = store.loadLatest().orElseThrow();
+        assertEquals(new TermIndex(5, 10L), stored.boundary(), "a refused saveFrom must not tear out the valid snapshot");
+        assertArrayEquals(PAYLOAD_A, stored.payload());
     }
 
     @Test

@@ -2,7 +2,12 @@ package com.github.jocull.raftcache.lib.raft;
 
 import org.junit.jupiter.api.Test;
 
+import java.io.IOException;
+import java.nio.file.Files;
+import java.nio.file.Path;
 import java.util.Optional;
+
+import org.junit.jupiter.api.io.TempDir;
 
 import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
@@ -62,6 +67,20 @@ class InMemorySnapshotStoreTest {
 
         assertArrayEquals(PAYLOAD_A, store.loadLatest().orElseThrow().payload(),
                 "a caller mutating its own array after save must not corrupt the store");
+    }
+
+    @Test
+    void saveFrom_defaultDelegatesToSave(@TempDir Path spoolDir) throws IOException {
+        final Path spool = spoolDir.resolve("spool.bin");
+        Files.write(spool, PAYLOAD_A);
+        final InMemorySnapshotStore store = new InMemorySnapshotStore();
+
+        store.saveFrom(spool, new TermIndex(5, 10L));
+
+        final SnapshotStore.Stored stored = store.loadLatest().orElseThrow();
+        assertEquals(new TermIndex(5, 10L), stored.boundary());
+        assertArrayEquals(PAYLOAD_A, stored.payload(), "the default saveFrom persists the spool's bytes via save");
+        assertArrayEquals(PAYLOAD_A, Files.readAllBytes(spool), "the source spool is left in place");
     }
 
     @Test

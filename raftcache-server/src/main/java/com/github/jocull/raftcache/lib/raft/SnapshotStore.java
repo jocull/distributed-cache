@@ -1,5 +1,9 @@
 package com.github.jocull.raftcache.lib.raft;
 
+import java.io.IOException;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.util.Objects;
 import java.util.Optional;
 
 /**
@@ -55,6 +59,32 @@ public interface SnapshotStore {
      *                          for this, and a failed save must propagate to the caller)
      */
     void save(TermIndex boundary, byte[] payload);
+
+    /**
+     * Persist the latest snapshot from an existing file — the exact wire bytes a
+     * follower assembled in its spool (or a leader sealed for the wire) — instead
+     * of materializing them into a {@code byte[]} first. The bytes saved are the
+     * file's bytes, unchanged, under the same latest-only and atomicity rules as
+     * {@link #save(TermIndex, byte[])}; the source file is read, never moved or
+     * deleted. The default delegates to {@link #save(TermIndex, byte[])}; file
+     * backed stores override this to copy file→file.
+     *
+     * @param spool    the file holding the exact wire bytes; must not be {@code null}
+     * @param boundary the start point (term, index) the log is compacted to; must not be
+     *                 {@code null} and must have a non-negative index
+     * @throws IllegalArgumentException if {@code boundary} is invalid or the spool is not
+     *                                  a non-empty regular file
+     * @throws RuntimeException if the write cannot be completed
+     */
+    default void saveFrom(Path spool, TermIndex boundary) {
+        Objects.requireNonNull(spool, "spool must not be null");
+        Objects.requireNonNull(boundary, "boundary must not be null");
+        try {
+            save(boundary, Files.readAllBytes(spool));
+        } catch (IOException e) {
+            throw new IllegalStateException("Failed to read snapshot spool " + spool + " for store save", e);
+        }
+    }
 
     /**
      * @return the most-recently saved snapshot (its boundary and exact wire bytes), or an

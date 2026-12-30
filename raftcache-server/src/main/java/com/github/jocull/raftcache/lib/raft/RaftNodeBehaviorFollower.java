@@ -891,15 +891,10 @@ class RaftNodeBehaviorFollower extends RaftNodeBehavior {
 
         // SNAPSHOT STORE (stage 6b): persist the EXACT wire bytes we just assembled (the
         // leader's one serialization, not a re-serialize) before we adopt or compact.
-        // Byte-stable and save-before-trim, exactly as the leader path. The store
-        // interface takes bytes, so this one copy exists only when a store is
-        // wired (tests; NodeMain wires none).
+        // Byte-stable and save-before-trim, exactly as the leader path. File stores
+        // copy the spool file->file; others go through the default byte[] path.
         if (self.snapshotStore() != null) {
-            try {
-                self.snapshotStore().save(boundary, Files.readAllBytes(spool));
-            } catch (IOException e) {
-                throw new IllegalStateException("Failed to read assembled snapshot spool for store save", e);
-            }
+            self.snapshotStore().saveFrom(spool, boundary);
         }
 
         // Advance the state machine FIRST (adopt), then compact the log to the boundary

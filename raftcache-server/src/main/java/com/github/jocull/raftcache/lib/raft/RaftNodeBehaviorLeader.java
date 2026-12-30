@@ -787,11 +787,7 @@ class RaftNodeBehaviorLeader extends RaftNodeBehavior {
                                        BackgroundSnapshotCapture capture) {
         try {
             if (self.snapshotStore() != null) {
-                try {
-                    self.snapshotStore().save(boundary, Files.readAllBytes(pair.spool));
-                } catch (IOException e) {
-                    throw new IllegalStateException("Failed to read spooled snapshot for store save", e);
-                }
+                self.snapshotStore().saveFrom(pair.spool, boundary);
             }
             LOGGER.info("{} All live followers at committed {} - compacting log to the snapshot boundary",
                     self.getId(), boundary);
@@ -1010,13 +1006,9 @@ class RaftNodeBehaviorLeader extends RaftNodeBehavior {
                 // entries (the log still holds them), so a failed save aborts before the
                 // trim -- it propagates out of this call and the log stays intact.
                 if (self.snapshotStore() != null) {
-                    // The store interface takes bytes; materialize them from
-                    // the spool only here (store wiring is test-only).
                     final SerializedSnapshot serialized = serializeSnapshotPayload(snapshotPayload);
                     try {
-                        self.snapshotStore().save(boundary, Files.readAllBytes(serialized.file));
-                    } catch (IOException e) {
-                        throw new IllegalStateException("Failed to read spooled snapshot for store save", e);
+                        self.snapshotStore().saveFrom(serialized.file, boundary);
                     } finally {
                         try {
                             Files.deleteIfExists(serialized.file);

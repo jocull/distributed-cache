@@ -67,29 +67,63 @@ public class FileSnapshotStore implements SnapshotStore {
 
     @Override
     public void save(TermIndex boundary, byte[] payload) {
-        if (boundary == null) {
-            throw new IllegalArgumentException("boundary must not be null");
-        }
+        validateBoundary(boundary);
         if (payload == null) {
             throw new IllegalArgumentException("payload must not be null");
         }
-        // The TermIndex constructor rejects both negative axes, which makes a negative term
-        // look unreachable — but a deserialized or otherwise construction-bypassed boundary
-        // reaches this guard with one (stage 6p). A negative term is not merely invalid, it is
-        // UNRECOVERABLE: snapshotFile() would name it raft-snapshot--N-K.snap, a name parseBoundary()
-        // can never read back, so this write would be the one loadLatest silently skips — while
-        // deleteSuperseded() below has already torn out every valid snapshot. Refuse BEFORE any
-        // temp file, any write, any delete, in the shape of the sibling index guard.
+        if (payload.length == 0) {
+            throw new IllegalArgumentException("payload must not be empty");
+        }
+        storeAtomically(boundary, temp -> Files.write(temp, payload));
+        LOGGER.debug("Persisted snapshot {} ({} bytes) to {}", boundary, payload.length, directory.resolve(snapshotFile(boundary)));
+    }
+
+    @Override
+    public void saveFrom(Path spool, TermIndex boundary) {
+        validateBoundary(boundary);
+        if (spool == null) {
+            throw new IllegalArgumentException("spool must not be null");
+        }
+        if (!Files.isRegularFile(spool)) {
+            throw new IllegalArgumentException("spool must be a regular file: " + spool);
+        }
+        try {
+            if (Files.size(spool) == 0L) {
+                throw new IllegalArgumentException("spool must not be empty");
+            }
+        } catch (IOException e) {
+            throw new IllegalStateException("Failed to stat snapshot spool " + spool, e);
+        }
+        // Copy file->file into the temp: the spool stays put for its caller
+        // (transfer resume, discard), and the publish below is the same
+        // atomic move + supersede pass as save().
+        storeAtomically(boundary, temp -> Files.copy(spool, temp, StandardCopyOption.REPLACE_EXISTING));
+    }
+
+    // The TermIndex constructor rejects both negative axes, which makes a negative term
+    // look unreachable — but a deserialized or otherwise construction-bypassed boundary
+    // reaches this guard with one (stage 6p). A negative term is not merely invalid, it is
+    // UNRECOVERABLE: snapshotFile() would name it raft-snapshot--N-K.snap, a name parseBoundary()
+    // can never read back, so this write would be the one loadLatest silently skips — while
+    // deleteSuperseded() has already torn out every valid snapshot. Refuse BEFORE any
+    // temp file, any write, any delete, in the shape of the sibling index guard.
+    private static void validateBoundary(TermIndex boundary) {
+        if (boundary == null) {
+            throw new IllegalArgumentException("boundary must not be null");
+        }
         if (boundary.getTerm() < 0) {
             throw new IllegalArgumentException("boundary term must not be negative: " + boundary);
         }
         if (boundary.getIndex() < 0) {
             throw new IllegalArgumentException("boundary index must not be negative: " + boundary);
         }
-        if (payload.length == 0) {
-            throw new IllegalArgumentException("payload must not be empty");
-        }
+    }
 
+    // Fill a same-directory temp file, move it over the snapshot file, drop
+    // every earlier snapshot, and fsync the directory — the atomicity shape
+    // both save() and saveFrom() publish through. A failed fill or move
+    // leaves the previous snapshot intact and no temp behind.
+    private void storeAtomically(TermIndex boundary, TempFill fill) {
         // Anchor the target in the store's directory: snapshotFile() returns only the file NAME
         // (its identity), so resolving it against here is what keeps the write -- and the
         // "delete every earlier snapshot" pass -- confined to this store's directory rather than
@@ -101,10 +135,9 @@ public class FileSnapshotStore implements SnapshotStore {
         } catch (IOException e) {
             throw new IllegalStateException("Failed to create temp snapshot file under " + directory, e);
         }
-
         boolean moved = false;
         try {
-            Files.write(temp, payload);
+            fill.fill(temp);
             moveOver(target, temp);
             moved = true;
             // Drop every earlier snapshot: only the latest is retained.
@@ -121,7 +154,11 @@ public class FileSnapshotStore implements SnapshotStore {
                 }
             }
         }
-        LOGGER.debug("Persisted snapshot {} ({} bytes) to {}", boundary, payload.length, target);
+    }
+
+    @FunctionalInterface
+    private interface TempFill {
+        void fill(Path temp) throws IOException;
     }
 
     @Override
