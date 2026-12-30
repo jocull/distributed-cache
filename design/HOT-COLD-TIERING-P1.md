@@ -69,14 +69,15 @@ public interface ColdStore extends AutoCloseable {
 ## 3. File layout — `<dir>/cold-<partition>-<generation>.seg`
 
 Per-partition segment sets, so flush/load work never touches another
-partition's files (§9). The generation increments on rotation; exactly one
-generation per partition is live at a time.
+partition's files (§9). The generation increments on rotation; a partition
+may hold several live generations (rotation packs the rotated segment
+across bounded generations — see `HOT-COLD-STRESS-2026-12-29.md`).
 
-**Header** (offset 0): 8-byte magic `RAFTCLD1` + 1 version byte (`1`). A
-mismatched magic or unknown version on a live segment is refused — the file
-is treated as absent (its index entries, if any, are dropped) rather than
-misparsed. Since the index is built only by this process's `put`s, a bad
-header on a segment this process opened cannot occur from its own writes.
+**Header** (offset 0): 8-byte magic `RAFTCLD1` + 1 version byte (`1`),
+written when a segment is created. It is a format marker only: never read
+back, because records are addressed by offset from the in-memory index,
+which is built solely by this process's `put`s, and open discards
+pre-existing files — a foreign or misparsed file can never be indexed.
 
 **Record** (repeated, append-ordered), big-endian:
 
