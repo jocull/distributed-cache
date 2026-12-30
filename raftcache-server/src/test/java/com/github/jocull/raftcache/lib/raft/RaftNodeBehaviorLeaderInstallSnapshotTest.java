@@ -2280,7 +2280,9 @@ class RaftNodeBehaviorLeaderInstallSnapshotTest {
             assertEquals(new TermIndex(TERM, LAST_INDEX), node.logs.getStartTermIndex());
             assertEquals(0, synchronousCalls.get(),
                     "compaction must poll the sealed pair, never capture on the raft executor");
-            assertTrue(capture.peekLatest().isEmpty(), "the sealed pair is consumed once");
+            awaitSealed(capture, LAST_INDEX);
+            assertTrue(capture.peekLatest().isPresent(),
+                    "compaction consumes the pair but immediately triggers a fresh seal for the next pin");
             closeCurrent(node);
         }
     }

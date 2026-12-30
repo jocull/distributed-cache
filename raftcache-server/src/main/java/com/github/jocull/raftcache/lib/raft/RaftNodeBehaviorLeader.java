@@ -780,7 +780,11 @@ class RaftNodeBehaviorLeader extends RaftNodeBehavior {
     // P3 compaction from a sealed background pair: the store is saved from
     // the spool (no second serialization), the log compacts to the
     // committed boundary the pair covers, and the spool is discarded.
-    private void compactFromSealedPair(BackgroundSnapshotCapture.SealedSnapshotPair pair, TermIndex boundary) {
+    // Compaction consumes the pair, so trigger a fresh seal immediately:
+    // otherwise the next laggard pin finds no pair and falls back to a
+    // synchronous capture.
+    private void compactFromSealedPair(BackgroundSnapshotCapture.SealedSnapshotPair pair, TermIndex boundary,
+                                       BackgroundSnapshotCapture capture) {
         try {
             if (self.snapshotStore() != null) {
                 try {
@@ -794,6 +798,7 @@ class RaftNodeBehaviorLeader extends RaftNodeBehavior {
             self.logs.compact(boundary, pair.payload);
         } finally {
             pair.discard();
+            capture.triggerCapture();
         }
     }
 
@@ -972,7 +977,7 @@ class RaftNodeBehaviorLeader extends RaftNodeBehavior {
                 if (peeked.isPresent() && peeked.get().boundaryIndex >= self.logs.getCommittedTermIndex().getIndex()) {
                     final var pair = backgroundCapture.takeLatest();
                     if (pair.isPresent()) {
-                        compactFromSealedPair(pair.get(), self.logs.getCommittedTermIndex());
+                        compactFromSealedPair(pair.get(), self.logs.getCommittedTermIndex(), backgroundCapture);
                         return;
                     }
                 }
