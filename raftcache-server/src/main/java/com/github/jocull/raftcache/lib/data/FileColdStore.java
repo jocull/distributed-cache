@@ -161,6 +161,9 @@ public class FileColdStore implements ColdStore {
         final Optional<DataVersion> decoded = readRecord(state.channel, key, entry);
         if (decoded.isEmpty()) {
             partitionIndex.remove(key);
+            LOGGER.warn("Cold record for '{}' (partition {}, generation {}) failed validation "
+                            + "(CRC, length, key/version/expiry, or truncated); dropping the index entry",
+                    key, partition, entry.generation());
             return Optional.empty();
         }
         if (!decoded.get().isExpired(clock.millis())) {
