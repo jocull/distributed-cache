@@ -126,10 +126,29 @@ Two sizing/defect findings from this run:
   (`RaftNodeBehaviorSerializeSnapshotTest`). The whole-state `byte[]`
   itself is a SNAPSHOTS.md design item, not fixed here.
 
+## Spool re-run (stage 9, 2026-12-30)
+
+Same `large-endurance` shape with spool-file snapshot streaming
+(SNAPSHOTS.md stage 9): **GREEN** again — WGL `:valid? true`,
+3,052 data completions, 0 `:fail` (118 read `:info`, 235 write
+`:info`), throughput 0.84 ops/s. The fix's evidence:
+
+| Metric | Before (in-memory `byte[]`) | After (spool files) |
+|---|---|---|
+| `OutOfMemoryError` lines | 162 | **0** |
+| Snapshot capture failures | 162 | **0** |
+| Compactions / installs | 17 / 44 | 6 / 24 |
+| Full GCs | 1,942 | **108** |
+| Young pauses | 6,715 | 3,175 |
+| Final telemetry | `cold=335, demotions=600` | `cold=332, demotions=423, flushFailures=0` |
+
+Trade-off: throughput fell 1.27 → 0.84 ops/s — spooling serializes
+to the shared eMMC instead of memory. Correctness is unchanged and
+the heap cliff is gone; if spool I/O ever dominates, the spool
+directory can move to tmpfs (the cost returns as memory, bounded by
+the number of concurrent transfers).
+
 ## Next
 
 - The 106 s stall sample needs a second data point on an uncontended
   host before it can be attributed.
-- Streaming snapshot serialization (no whole-state `byte[]`) would
-  remove the memory cliff behind the OOMs above; design change, not
-  yet attempted.
