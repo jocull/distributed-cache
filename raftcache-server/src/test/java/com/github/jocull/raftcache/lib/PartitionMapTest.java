@@ -782,6 +782,74 @@ public class PartitionMapTest {
     }
 
     @Test
+    void captureState_quiescent_takesWatermarkPath() {
+        final PartitionMap pm = new PartitionMap(eventBus, 4);
+        pm.setData(input("k", "v"));
+
+        pm.captureState();
+
+        assertEquals(1L, pm.watermarkCaptureAttempts());
+        assertEquals(1L, pm.watermarkCaptureHits());
+        assertEquals(0L, pm.watermarkCaptureFallbacks());
+    }
+
+    @Test
+    void captureState_concurrentFlush_neverMixesGenerations() throws Exception {
+        // The writer stamps every key with one generation, then flushes.
+        // A consistent capture sees all present keys at one generation (or
+        // none, mid-flush); a scan straddling the flush without a
+        // lastFlushVersion re-check would mix generations.
+        final PartitionMap pm = new PartitionMap(eventBus, 16);
+        final int keys = 32, generations = 60;
+        final CountDownLatch start = new CountDownLatch(1);
+        final AtomicReference<Throwable> failure = new AtomicReference<>();
+        final Thread writer = new Thread(() -> {
+            try {
+                start.await();
+                for (long gen = 1; gen <= generations; gen++) {
+                    for (int k = 0; k < keys; k++) {
+                        pm.setData(input("k" + k, "g" + gen));
+                    }
+                    pm.flush();
+                }
+            } catch (Throwable cause) {
+                failure.compareAndSet(null, cause);
+            }
+        });
+        final List<Thread> capturers = new ArrayList<>();
+        for (int c = 0; c < 2; c++) {
+            capturers.add(new Thread(() -> {
+                try {
+                    start.await();
+                    for (int i = 0; i < 200; i++) {
+                        final Set<String> generationsSeen = new HashSet<>();
+                        for (final DataVersion entry : pm.captureState().entries().values()) {
+                            generationsSeen.add(new String(entry.getData().get("data"), StandardCharsets.UTF_8));
+                        }
+                        if (generationsSeen.size() > 1) {
+                            throw new AssertionError("torn capture mixed generations: " + generationsSeen);
+                        }
+                    }
+                } catch (Throwable cause) {
+                    failure.compareAndSet(null, cause);
+                }
+            }));
+        }
+        writer.start();
+        capturers.forEach(Thread::start);
+        start.countDown();
+        writer.join(30_000L);
+        for (final Thread capturer : capturers) {
+            capturer.join(30_000L);
+        }
+        assertFalse(writer.isAlive() || capturers.stream().anyMatch(Thread::isAlive),
+                "concurrent capture/flush did not finish");
+        if (failure.get() != null) {
+            throw new AssertionError("concurrent captureState()/flush() failed", failure.get());
+        }
+    }
+
+    @Test
     void captureState_concurrentWriter_boundaryMatchesDataAndTokenRecords() throws Exception {
         // One writer, in bridge order (setData then advance), while capturers
         // run. A capture may see the write just before its advance lands

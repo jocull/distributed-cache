@@ -12,8 +12,10 @@ import java.nio.charset.StandardCharsets;
 import java.nio.file.Path;
 import java.time.Duration;
 import java.time.Instant;
+import java.util.Arrays;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.atomic.AtomicReference;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
@@ -255,5 +257,49 @@ class PartitionMapTieringTest {
         assertFalse(untiered.demote("key"));
         assertEquals(0, untiered.coldEntryCount());
         assertTrue(untiered.getData("key").isPresent());
+    }
+
+    @Test
+    void captureState_doesNotHoldMonitorDuringColdScan(@TempDir Path dir) throws Exception {
+        // 128 MB of cold records: a capture scanning them must not block a
+        // write. Under the old locked captureState the setData below would
+        // queue on the monitor until the scan finished (capture thread dead
+        // when the write returns); the watermark path lets it through, and
+        // the retry then seals.
+        try (Tiered t = tiered(dir)) {
+            final int keys = 512;
+            final byte[] payload = new byte[256 * 1024];
+            Arrays.fill(payload, (byte) 7);
+            for (int k = 0; k < keys; k++) {
+                t.map().setData(new KeyDataInput("k" + k, Map.of("data", payload)));
+                assertTrue(t.map().demote("k" + k));
+            }
+            assertEquals(keys, t.map().coldEntryCount());
+            final long hitsBefore = t.map().watermarkCaptureHits();
+            final var captured = new AtomicReference<Snapshot>();
+            final var failure = new AtomicReference<Throwable>();
+            final Thread capturer = new Thread(() -> {
+                try {
+                    captured.set(t.map().captureState());
+                } catch (Throwable cause) {
+                    failure.compareAndSet(null, cause);
+                }
+            });
+            capturer.start();
+            Thread.sleep(200L);
+            t.map().setData(input("during", "new"));
+            assertTrue(capturer.isAlive(), "write must complete while captureState() is still scanning");
+            capturer.join(30_000L);
+            assertFalse(capturer.isAlive(), "captureState() did not finish");
+            if (failure.get() != null) {
+                throw new AssertionError("concurrent captureState() failed", failure.get());
+            }
+            assertTrue(t.map().watermarkCaptureHits() > hitsBefore,
+                    "the final capture must seal via the watermark, not the locked fallback");
+            for (int k = 0; k < keys; k++) {
+                assertTrue(captured.get().entries().containsKey("k" + k));
+            }
+            assertTrue(captured.get().entries().containsKey("during"));
+        }
     }
 }

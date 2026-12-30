@@ -419,6 +419,43 @@ class FileColdStoreTest {
     }
 
     @Test
+    void entries_doesNotHoldPartitionLockDuringDecode(@TempDir Path dir) throws Exception {
+        // 256 MB of records takes long enough to decode that a put issued
+        // mid-scan must complete while entries() is still running — under
+        // the old decode-under-lock shape it would block until the scan
+        // finished, and the reader thread would already be dead here.
+        try (FileColdStore store = new FileColdStore(dir, 512L * 1024 * 1024)) {
+            final int keys = 1024;
+            for (int k = 0; k < keys; k++) {
+                store.put(0, "k" + k, value(1L, "data", filled(256 * 1024, (byte) k)));
+            }
+            final var captured = new java.util.concurrent.atomic.AtomicReference<Map<String, DataVersion>>();
+            final var failure = new java.util.concurrent.atomic.AtomicReference<Throwable>();
+            final Thread reader = new Thread(() -> {
+                try {
+                    captured.set(store.entries(0));
+                } catch (Throwable cause) {
+                    failure.compareAndSet(null, cause);
+                }
+            });
+            reader.start();
+            Thread.sleep(200L);
+            store.put(0, "during", value(1L, "data", new byte[]{9}));
+            assertTrue(reader.isAlive(), "put must complete while entries() is still decoding");
+            reader.join(30_000L);
+            assertFalse(reader.isAlive(), "entries() did not finish");
+            if (failure.get() != null) {
+                throw new AssertionError("concurrent entries() failed", failure.get());
+            }
+            final Map<String, DataVersion> result = captured.get();
+            assertEquals(keys, result.size(), "the index snapshot predates the put: exactly the pre-scan set");
+            for (int k = 0; k < keys; k++) {
+                assertTrue(result.containsKey("k" + k));
+            }
+        }
+    }
+
+    @Test
     void invalidateIfVersion_dropsOnlyTheIndexedVersion(@TempDir Path dir) {
         try (FileColdStore store = new FileColdStore(dir)) {
             assertFalse(store.invalidateIfVersion(0, "key", 1L), "nothing indexed yet");

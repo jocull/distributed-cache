@@ -41,9 +41,14 @@ public class PartitionMap {
     private final AtomicLong maxCaptureMillis = new AtomicLong();
     // Time spent inside coldStore.entries() during capture() (cold decode
     // + disk reads) — the split that attributes a slow capture to the cold
-    // tier vs. the hot tier.
+    // tier vs. the hot tier. Reported via maxColdCaptureMillis().
     private final AtomicLong lastColdCaptureMillis = new AtomicLong();
     private final AtomicLong maxColdCaptureMillis = new AtomicLong();
+    // Watermark-capture outcomes (P2): attempts are per scan, hits seal a
+    // capture without the monitor, fallbacks take the locked path instead.
+    private final AtomicLong watermarkCaptureAttempts = new AtomicLong();
+    private final AtomicLong watermarkCaptureHits = new AtomicLong();
+    private final AtomicLong watermarkCaptureFallbacks = new AtomicLong();
 
     // APPLIED STATE (BUG-3, 2026-12-14): the applied position (term, index) and the
     // applied-write token set are STATE of this state machine -- they live HERE, with
@@ -891,7 +896,14 @@ public class PartitionMap {
      */
     public Snapshot captureState() {
         final long started = System.nanoTime();
-        final Snapshot snapshot = tryCaptureWatermark().orElseGet(this::captureStateLocked);
+        final Optional<Snapshot> watermarked = tryCaptureWatermark();
+        final Snapshot snapshot;
+        if (watermarked.isPresent()) {
+            snapshot = watermarked.get();
+        } else {
+            watermarkCaptureFallbacks.incrementAndGet();
+            snapshot = captureStateLocked();
+        }
         final long durationMillis = (System.nanoTime() - started) / 1_000_000L;
         lastCaptureMillis.set(durationMillis);
         maxCaptureMillis.accumulateAndGet(durationMillis, Math::max);
@@ -900,6 +912,7 @@ public class PartitionMap {
 
     private Optional<Snapshot> tryCaptureWatermark() {
         for (int attempt = 0; attempt < WATERMARK_CAPTURE_ATTEMPTS; attempt++) {
+            watermarkCaptureAttempts.incrementAndGet();
             final Watermark watermark;
             synchronized (this) {
                 watermark = new Watermark(appliedPosition, globalVersion.get(), lastFlushVersion, captureEpoch,
@@ -912,6 +925,7 @@ public class PartitionMap {
                         && watermark.globalVersion() == globalVersion.get()
                         && watermark.lastFlushVersion() == lastFlushVersion
                         && watermark.captureEpoch() == captureEpoch) {
+                    watermarkCaptureHits.incrementAndGet();
                     return Optional.of(new Snapshot(watermark.position().getTerm(), watermark.position().getIndex(),
                             state, watermark.appliedWriteTokens(), watermark.tokenEffects(),
                             watermark.keyMutationVersions(), watermark.lastFlushVersion()));
@@ -948,6 +962,21 @@ public class PartitionMap {
     /** Longest cold-tier share of any capture, in milliseconds. */
     public long maxColdCaptureMillis() {
         return maxColdCaptureMillis.get();
+    }
+
+    /** Watermark-capture scans attempted (per attempt, not per {@link #captureState()}). */
+    public long watermarkCaptureAttempts() {
+        return watermarkCaptureAttempts.get();
+    }
+
+    /** Watermark-capture scans that sealed without holding the monitor. */
+    public long watermarkCaptureHits() {
+        return watermarkCaptureHits.get();
+    }
+
+    /** {@link #captureState()} calls that exhausted the watermark retries and took the locked path. */
+    public long watermarkCaptureFallbacks() {
+        return watermarkCaptureFallbacks.get();
     }
 
     /**
