@@ -13,6 +13,7 @@ import java.util.Optional;
 
 import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
@@ -309,9 +310,10 @@ class FileColdStoreTest {
             final var pool = java.util.concurrent.Executors.newFixedThreadPool(threads);
             final var start = new java.util.concurrent.CountDownLatch(1);
             final var failure = new java.util.concurrent.atomic.AtomicReference<Throwable>();
+            final java.util.List<java.util.concurrent.Future<?>> futures = new java.util.ArrayList<>();
             for (int t = 0; t < threads; t++) {
                 final int partition = t;
-                pool.submit(() -> {
+                futures.add(pool.submit(() -> {
                     try {
                         start.await();
                         for (int i = 0; i < perThread; i++) {
@@ -326,11 +328,13 @@ class FileColdStoreTest {
                     } catch (Throwable failureCause) {
                         failure.compareAndSet(null, failureCause);
                     }
-                });
+                }));
             }
             start.countDown();
+            for (final var future : futures) {
+                future.get(30L, java.util.concurrent.TimeUnit.SECONDS);
+            }
             pool.shutdown();
-            assertTrue(pool.await(30L, java.util.concurrent.TimeUnit.SECONDS), "workers finished");
             if (failure.get() != null) {
                 throw new AssertionError("concurrent cold-store worker failed", failure.get());
             }

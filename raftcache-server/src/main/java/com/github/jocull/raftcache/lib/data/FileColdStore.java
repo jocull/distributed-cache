@@ -63,10 +63,13 @@ public class FileColdStore implements ColdStore {
     // partition -> generation -> segment. A partition can hold several live
     // generations at once (rotation compacts one segment, not the partition);
     // `active` names the generation appends go to.
-    private final Map<Integer, Map<Integer, SegmentState>> generations = new HashMap<>();
-    private final Map<Integer, SegmentState> active = new HashMap<>();
-    private final Map<Integer, Integer> nextGeneration = new HashMap<>();
-    private final Map<Integer, Map<String, IndexEntry>> index = new HashMap<>();
+    // Outer maps are concurrent: different partitions touch them under
+    // different locks. Inner per-partition maps are plain HashMaps, guarded
+    // by that partition's lock only.
+    private final Map<Integer, Map<Integer, SegmentState>> generations = new java.util.concurrent.ConcurrentHashMap<>();
+    private final Map<Integer, SegmentState> active = new java.util.concurrent.ConcurrentHashMap<>();
+    private final Map<Integer, Integer> nextGeneration = new java.util.concurrent.ConcurrentHashMap<>();
+    private final Map<Integer, Map<String, IndexEntry>> index = new java.util.concurrent.ConcurrentHashMap<>();
     private final Map<Integer, Object> partitionLocks = new java.util.concurrent.ConcurrentHashMap<>();
     private volatile boolean closed = false;
 
