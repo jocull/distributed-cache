@@ -148,7 +148,38 @@ the heap cliff is gone; if spool I/O ever dominates, the spool
 directory can move to tmpfs (the cost returns as memory, bounded by
 the number of concurrent transfers).
 
-## Next
+## The 106 s stall, attributed (2026-12-30)
 
-- The 106 s stall sample needs a second data point on an uncontended
-  host before it can be attributed.
+Re-run at 1 GB with a new cold-share split in `PartitionMap.capture()`:
+
+| Phase | Result |
+|---|---|
+| Fill | 1,026 MB in 44 s (23.3 MB/s) |
+| Read + snapshot | GC +57 collections / **2.0 s**; worst GC pause **284 ms**, 0 full GCs |
+| Capture | max 10,995 ms inside `captureState()`, of which **cold share 10,991 ms** (99.96%) |
+| Read / pass / write maxima | 24.6 s / 24.6 s / 18.7 s — all waiting on the same monitor |
+| Cold rotations | max 18,671 ms |
+
+Attribution: the stall is **cold decode under the `PartitionMap`
+monitor**, not GC and not a lock bug. `capture()` reads every cold
+record from disk and decodes it into fresh `DataVersion`s while
+holding the monitor, so writes, reads, and demote passes queue
+behind it. Rotations amplify it: a rotation holds a partition lock
+for seconds of disk I/O, and `entries()` waits on that lock while
+holding the monitor. At 3 GB this compounds (four partitions, queue
+saturated) into the single 106 s sample.
+
+**Decision: do not decouple capture.** `captureState()` must be
+atomic with the applied position and token records — a snapshot
+pinned to a boundary must reflect exactly that state — and the
+fetch-then-install pattern used for single-key reads cannot
+revalidate a whole-state capture without reintroducing the torn-
+capture window BUG-3/G8 closed. The cost is also bounded by
+deployability: a snapshot of state larger than the heap cannot be
+serialized anyway (see the memory-cliff note above), so a 3 GB
+capture is outside any legal configuration — at the 48 MB state of
+the endurance runs, `maxCapture` was 851 ms. Two-phase rotation
+(lock release during rewrite) was considered and rejected for the
+same reason: it changes the index-swap atomicity the rotation
+currently gets for free, for a stall that only manifests at
+non-deployable volumes.
