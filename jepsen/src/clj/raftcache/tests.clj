@@ -26,10 +26,10 @@
     slow-*-long        – 500 ops, twelve cycles of the multi-node shapes
     slow-trio-bidir-h15 – four trio sets at 15 s holds (snapshot probe)
     mixed              – 5 keys, conc 10, interleaved kills + partitions
-    snapshot-install   – 5 keys, conc 10, 200 ops/key: target held down until
-                         the leader compacts past it, then restarted so it MUST
-                         adopt a snapshot (state + idempotency tokens) before
-                         serving again
+    snapshot-install   – 5 keys, ~20 ops/s for 180 s: target held down 90 s
+                         while 512+ ops commit, so the leader compacts past
+                         it; on restart it MUST adopt a snapshot (state +
+                         idempotency tokens) before serving again
     soak               – 5 keys, conc 10, 20 ops/key, long interleaved
                          kills + partitions (long-duration soak; also the
                          primary source of sustained throughput/latency data)
@@ -713,49 +713,42 @@
    Long-duration soak; perf stats are its primary product (no SLA)."
   (time-driven-test "soak" 150 20 nemesis-soak))
 
-(defn- fgen-snapshot [_]
-  "Snapshot-install per-key generator: 200 random read/write ops for the key
-   (5 keys × 200 = 1000 data ops total) — roughly double the leader's 512-entry
-   compaction threshold, so that ≥512 ops are committed while the target is
-   down with margin to spare, and the leader's start point provably advances
-   past the target's last replicated index before it rejoins."
-  (vec (for [_ (range 200)]
-         (gen/limit 1
-                    (gen/mix [(fn [] {:type :invoke :f :write :value (rand/long 1000)})
-                              (fn [] {:type :invoke :f :read})])))))
-
 (defn- nemesis-snapshot-install []
   "Deterministic snapshot-install path: kill ONE node and hold it down for
-   15 s — long enough for the other four (a quorum, with the dead node
-   excluded from the commit-witness gate) to commit 512+ ops and force the
-   leader to compact its log to the snapshot boundary while the target's
-   index lags behind the new start point. Then bring the target back: its
-   log is volatile (in-memory durability contract), so it restarts with an
-   EMPTY log and the leader is obligated to send it an InstallSnapshot
-   carrying the state machine AND the idempotency-token set. The trailing
-   15 s keeps traffic flowing through the reinstalled node — retried writes
-   that reach it must be suppressed by the adopted token set, and its reads
+   90 s. The suite is time-paced at 20 ops/s, so ~1800 entries commit
+   during the hold — well past the leader's 512-entry compaction trigger,
+   forcing the four live nodes (a quorum, with the dead node excluded from
+   the commit-witness gate) to compact their logs to the snapshot boundary
+   while the target is still down. The hold must outlast the commit lag,
+   not just the trigger count: with a 45 s hold the target restarted and
+   append-caught-up 4 s before the gate fired, so no install was needed.
+   Shorter holds could not do this either: an op-count generator finishes
+   in ~5 s (before the hold mattered), and 128 KB runs commit at
+   ~1.6 ops/s. Then bring the target back: its log is volatile
+   (in-memory durability contract), so it restarts with an EMPTY log and
+   the leader is obligated to send it an InstallSnapshot carrying the
+   state machine AND the idempotency-token set. The trailing 15 s keeps
+   traffic flowing through the reinstalled node — retried writes that
+   reach it must be suppressed by the adopted token set, and its reads
    must reflect the adopted state. This is the only suite that exercises
    the install path end-to-end (evidence: the three INFO lines in the node
    logs — leader \"compacting log to the snapshot boundary\", leader
    \"transferring N bytes of snapshot\", follower \"Installed snapshot\")."
   (let [target (nth nodes (rand/long 5))]
     [(assoc {:f :kill  :value target} :type :invoke)
-     (gen/sleep 15)
+     (gen/sleep 90)
      (assoc {:f :start :value target} :type :invoke)
      (gen/sleep 15)]))
 
 (def snapshot-install
-  "5 keys, conc 10, 200 ops/key (1000 total): the target is killed at t≈0
-   and held down while 512+ ops commit, forcing the leader to compact past
-   its index; on restart it MUST adopt a snapshot (state + idempotency
-   tokens) before it can serve. Exercises the token-through-snapshot path
-   end-to-end."
-  (base-test "snapshot-install" 10
-             (gen/any
-               (independent/concurrent-generator 2 [1 2 3 4 5] fgen-snapshot)
-               (gen/nemesis (nemesis-snapshot-install)))
-             nemy/base))
+  "Time-driven: ~20 ops/s for 180 s over 5 keys: the target is killed at
+   t≈0 and held down 90 s while 512+ ops commit, forcing the leader to
+   compact past its index; on restart it MUST adopt a snapshot (state +
+   idempotency tokens) before it can serve. Exercises the
+   token-through-snapshot path end-to-end. (Time-paced, not op-count:
+   see nemesis-snapshot-install — an op-count suite finishes before the
+   hold can force a compaction.)"
+  (time-driven-test "snapshot-install" 180 20 nemesis-snapshot-install))
 
 (defn- nemesis-marathon []
   "The long gauntlet: ~2½–3 minutes of fault injection in ten phases.

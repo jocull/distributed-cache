@@ -34,7 +34,7 @@ endurance/storm suites (each ~7 min to 75 min, deliberately kept out of
 | `slow-*-long`     | 5 keys, concurrency 10, ~20 ops/s, 180 s | twelve cycles of the multi-node shapes (time-driven) |
 | `slow-trio-bidir-h15` | 5 keys, concurrency 10, ~20 ops/s, 180 s | four trio sets at 15 s holds (snapshot-catch-up probe) |
 | `mixed`           | 5 keys, concurrency 10                   | interleaved kills + partitions           |
-| `snapshot-install`| 5 keys, concurrency 10, 200 ops/key (1000) | target node down 15 s until the leader compacts past it; on restart it must adopt a snapshot (state + idempotency tokens) |
+| `snapshot-install`| 5 keys, ~20 ops/s for 180 s (time-paced) | target node down 90 s while 512+ ops commit, forcing the leader to compact past it; on restart it must adopt a snapshot (state + idempotency tokens) |
 | `soak`            | 5 keys, concurrency 10, 20 ops/key (100) | long: 8 kill/start + 2 partition/heal    |
 | `marathon`        | 5 keys, concurrency 10, 400 ops/key (2000) | long gauntlet: every node a fault victim (shuffled), three 15 s holds (each forces compaction + snapshot install), double-kills at quorum 3/5, 2v3 + single-node partitions, churn bursts (~2½-3 min of faults) |
 | `endurance-smoke` | 5 keys, 20 ops/s, concurrency 10, ~7000 data ops | **standalone**: 3 chaos rotations (kill/start cycles + one 2v3 partition/heal), ~6.7 min — smoke of the endurance harness at realistic pace |
