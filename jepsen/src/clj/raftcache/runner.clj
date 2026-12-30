@@ -67,7 +67,7 @@
                      (println "Available: register | register-multi | kill-leader | double-kill |"
                               "churn | partition-halves | partition-random | slow-node | slow-node-long | slow-node-jitter | slow-node-bidirectional | slow-pair | slow-trio | slow-pair-jitter | slow-trio-bidirectional | slow-pair-long | slow-trio-long | slow-pair-jitter-long | slow-trio-bidirectional-long | slow-trio-bidirectional-hold15 | mixed | snapshot-install | soak | marathon |"
                                "endurance | endurance-smoke | endurance-hot | endurance-extreme | endurance-storm |"
-                               " storm-smoke | two-kill-storm | large-values | all | negctl | recheck")
+                               " storm-smoke | two-kill-storm | large-values | large-endurance | all | negctl | recheck")
                      (flush)
                      (System/exit 2)))
         name (if (= name "all") :all (keyword name))]

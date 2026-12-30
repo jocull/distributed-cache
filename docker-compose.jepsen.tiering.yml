@@ -13,7 +13,7 @@
 # GC logging to container stdout (`docker compose logs <node>`): 128 KB–1 MB
 # values are humongous under G1's default 1 MB region at this heap, so the
 # tiering runs are as much a GC-pressure probe as a storage one.
-x-tiered-opts: &tiered-opts "-Xmx320m -Xms128m -XX:MaxMetaspaceSize=96m -XX:+UseG1GC -Xlog:gc*=info,gc+age=trace -Dnode.awaitPeersBeforeStart=true -Dnode.autoReconnect=true -Dnode.readIndex=true -Dnode.leaderCatchup=true -Dnode.hotCold.enabled=true -Dnode.hotCold.dataDir=/app/data -Dnode.hotCold.budgetBytes=41943040 -Dnode.hotCold.idleSeconds=30 -Dnode.hotCold.demoteIntervalSeconds=5"
+x-tiered-opts: &tiered-opts "-Xmx320m -Xms128m -XX:MaxMetaspaceSize=96m -XX:+UseG1GC -Xlog:gc*=info,gc+age=trace -Dnode.awaitPeersBeforeStart=true -Dnode.autoReconnect=true -Dnode.readIndex=true -Dnode.leaderCatchup=true -Dnode.hotCold.enabled=true -Dnode.hotCold.dataDir=/app/data -Dnode.hotCold.budgetBytes=41943040 -Dnode.hotCold.idleSeconds=30 -Dnode.hotCold.demoteIntervalSeconds=5 -Dnode.hotCold.telemetrySeconds=60"
 
 services:
   node1:

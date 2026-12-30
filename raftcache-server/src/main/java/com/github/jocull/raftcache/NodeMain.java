@@ -21,6 +21,9 @@ import java.util.Objects;
 import java.util.Set;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutionException;
+import java.util.concurrent.Executors;
+import java.util.concurrent.ScheduledExecutorService;
+import java.util.concurrent.ThreadFactory;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
 import java.util.stream.Collectors;
@@ -89,6 +92,7 @@ public final class NodeMain {
     private DistributedCache cache;
     private ColdStore coldStore;
     private HotTierDemoter demoter;
+    private ScheduledExecutorService telemetryExecutor;
 
     private final Object stateLock = new Object();
     private boolean stopped = false;
@@ -353,16 +357,53 @@ public final class NodeMain {
             }
             return new PartitionMap(eventBus, PARTITION_MAP_SIZE);
         }
-        coldStore = new FileColdStore(java.nio.file.Paths.get(dataDir.trim()));
+        final FileColdStore fileColdStore = new FileColdStore(java.nio.file.Paths.get(dataDir.trim()));
+        coldStore = fileColdStore;
         final PartitionMap tiered = new PartitionMap(eventBus, PARTITION_MAP_SIZE,
                 java.time.Clock.systemUTC(), coldStore);
         final HotTierDemoter.Config config = demoterConfig();
         demoter = new HotTierDemoter(tiered, config);
         demoter.start(java.time.Duration.ofSeconds(positiveLongProperty("node.hotCold.demoteIntervalSeconds", 10L)));
+        startTieringTelemetry(tiered, fileColdStore);
         LOGGER.info("hot/cold tiering ENABLED: cold store under {}, demoter budget={} bytes, "
                         + "high/low watermarks={}/{}",
                 dataDir.trim(), config.budgetBytes(), config.highWatermark(), config.lowWatermark());
         return tiered;
+    }
+
+    // Periodic demotion/rotation/capture telemetry (-Dnode.hotCold.telemetrySeconds,
+    // default 300; <= 0 disables). Long tiering runs are otherwise blind to
+    // hot/cold pressure except through GC logs and stalls.
+    private void startTieringTelemetry(PartitionMap tiered, FileColdStore fileColdStore) {
+        final long intervalSeconds;
+        try {
+            intervalSeconds = Long.parseLong(System.getProperty("node.hotCold.telemetrySeconds", "300").trim());
+        } catch (NumberFormatException e) {
+            return;
+        }
+        if (intervalSeconds <= 0L) {
+            return;
+        }
+        final ThreadFactory daemon = r -> {
+            final Thread thread = new Thread(r, "raftcache-telemetry");
+            thread.setDaemon(true);
+            return thread;
+        };
+        telemetryExecutor = Executors.newSingleThreadScheduledExecutor(daemon);
+        telemetryExecutor.scheduleAtFixedRate(() -> {
+            try {
+                LOGGER.info("hot/cold telemetry: hot={} entries ({} bytes), cold={} entries, "
+                                + "demotions={}, passes={}, maxPass={} ms, maxQueue={}, flushFailures={}, "
+                                + "rotations={}, maxRotation={} ms, maxCapture={} ms",
+                        tiered.hotEntryCount(), tiered.hotBytes(), tiered.coldEntryCount(),
+                        demoter.demotions(), demoter.passes(), demoter.maxPassDurationMillis(),
+                        demoter.maxQueueDepth(), demoter.flushFailures(),
+                        fileColdStore.rotations(), fileColdStore.maxRotationMillis(),
+                        tiered.maxCaptureMillis());
+            } catch (RuntimeException failure) {
+                LOGGER.warn("hot/cold telemetry failed", failure);
+            }
+        }, intervalSeconds, intervalSeconds, TimeUnit.SECONDS);
     }
 
     private static HotTierDemoter.Config demoterConfig() {
@@ -477,6 +518,10 @@ public final class NodeMain {
     // Teardown
 
     private void teardown() {
+        if (telemetryExecutor != null) {
+            telemetryExecutor.shutdownNow();
+            telemetryExecutor = null;
+        }
         closeQuietly(cache, "cache");
         closeQuietly(demoter, "hot-tier demoter");
         demoter = null;

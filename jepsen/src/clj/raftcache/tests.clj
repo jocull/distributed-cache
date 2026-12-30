@@ -1164,6 +1164,21 @@
    inside the 180 s budget."
   (endurance-test "large-values" 180 2 30 20 (vec (range 1 21))))
 
+(def large-endurance
+  "Large-payload endurance under tiering: 192 keys at ~20 ops/s for 3600 s
+   under `nemesis-endurance` (30 rotations of [kill -> 75 s hold -> start]
+   plus double-kill / 2v3 partition / churn / isolate phases — every
+   restart a forced snapshot install). The payload size comes from
+   `RAFT_JEPSEN_PAYLOAD_BYTES` (codec.clj); run it at 262144 (256 KB):
+   live state is 192 x 256 KB = 48 MB, above the tiered overlay's 40 MB
+   hot budget, so demotion/promotion trip continuously instead of only
+   on idle, and snapshot installs carry cold-tier state. ~36k writes
+   move ~9 GB through Raft. Nemesis self-paces to ~48 min, inside the
+   3600 s budget. Run standalone against the tiering overlay with
+   `-Xmx4g` for the harness; watch `hot/cold telemetry` lines and GC
+   logs in `docker compose logs`."
+  (endurance-test "large-endurance" 3600 30 75 20 (vec (range 1 193))))
+
 (def long-suites
   "Time-driven endurance suites. Run standalone (each is minutes to hours);
    deliberately EXCLUDED from the `all` battery (adding ~7 h 34 m per pass)."
@@ -1174,7 +1189,8 @@
    :endurance-storm   endurance-storm
    :storm-smoke       storm-smoke
    :two-kill-storm    two-kill-storm
-   :large-values      large-values})
+   :large-values      large-values
+   :large-endurance   large-endurance})
 
 (def all
   {:register           register
