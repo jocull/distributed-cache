@@ -67,6 +67,17 @@ public interface ColdStore extends AutoCloseable {
      */
     Map<String, DataVersion> entries(int partition);
 
+    /**
+     * Drops every indexed entry expired at {@code nowEpochMillis} (by the
+     * stamp recorded at {@code put} time) and returns how many were dropped.
+     * Silent: an expired cold entry is already served as absent, so no
+     * event is owed. The on-disk records are reclaimed by the next
+     * rotation; this only clears the index.
+     *
+     * @throws IllegalStateException if the store is closed
+     */
+    int sweepExpired(long nowEpochMillis);
+
     /** The number of indexed cold entries, across all partitions. */
     int entryCount();
 

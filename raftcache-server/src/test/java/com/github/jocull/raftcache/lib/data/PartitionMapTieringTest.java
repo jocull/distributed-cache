@@ -219,6 +219,26 @@ class PartitionMapTieringTest {
     }
 
     @Test
+    void sweepExpired_reapsColdEntriesAsWellAsHot(@TempDir Path dir) {
+        final MutableClock clock = new MutableClock(Instant.EPOCH);
+        try (Tiered t = tiered(dir, clock)) {
+            t.map().setData(input("cold-dead", "v"));
+            t.map().expireData(new KeyDataExpireInput("cold-dead", Duration.ofMillis(1000L)));
+            t.map().demote("cold-dead");
+            t.map().setData(input("hot-dead", "v"));
+            t.map().expireData(new KeyDataExpireInput("hot-dead", Duration.ofMillis(1000L)));
+            t.map().setData(input("live", "v"));
+            assertEquals(1, t.map().coldEntryCount());
+
+            clock.advanceMillis(1000L);
+            assertEquals(2, t.map().sweepExpired(), "one hot and one cold entry removed");
+            assertEquals(0, t.map().coldEntryCount(), "the cold index is reaped by the sweep");
+            assertTrue(t.map().getData("cold-dead").isEmpty());
+            assertTrue(t.map().getData("live").isPresent());
+        }
+    }
+
+    @Test
     void demoteOfAbsentExpiredOrUntiered_returnsFalse(@TempDir Path dir) {
         final MutableClock clock = new MutableClock(Instant.EPOCH);
         try (Tiered t = tiered(dir, clock)) {

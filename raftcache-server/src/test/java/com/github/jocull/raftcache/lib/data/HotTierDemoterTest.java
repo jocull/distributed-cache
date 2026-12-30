@@ -169,6 +169,11 @@ class HotTierDemoterTest {
             }
 
             @Override
+            public int sweepExpired(long nowEpochMillis) {
+                return 0;
+            }
+
+            @Override
             public int entryCount() {
                 return 0;
             }

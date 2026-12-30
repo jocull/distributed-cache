@@ -516,18 +516,24 @@ public class PartitionMap {
 
     /**
      * Removes every entry whose expiration has passed, publishing a
-     * {@link com.github.jocull.raftcache.lib.event.events.DeleteDataEvent} per removal.
+     * {@link com.github.jocull.raftcache.lib.event.events.DeleteDataEvent} per hot removal
+     * (cold removals are silent — the entry was already served as absent).
      *
      * <p>Entries are served as absent as soon as they expire ({@link #getData}); this is
-     * the background cleanup that actually drops them from memory.
+     * the background cleanup that actually drops them from memory and from the cold index.
      *
-     * @return the number of entries removed
+     * @return the number of entries removed (hot and cold)
      */
     public int sweepExpired() {
         final long now = clock.millis();
         int removed = 0;
         for (final KeyMap keyMap : partitionMap.values()) {
             removed += keyMap.sweepExpired(now);
+        }
+        if (coldStore != null) {
+            // Cold entries expire on the same clock; without this they stay
+            // indexed until a read or a rotation reaps them.
+            removed += coldStore.sweepExpired(now);
         }
         return removed;
     }

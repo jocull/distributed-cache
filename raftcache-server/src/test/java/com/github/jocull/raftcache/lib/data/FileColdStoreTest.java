@@ -5,6 +5,7 @@ import org.junit.jupiter.api.io.TempDir;
 
 import java.io.IOException;
 import java.nio.file.Files;
+import java.util.Arrays;
 import java.nio.file.Path;
 import java.util.List;
 import java.util.Map;
@@ -207,6 +208,59 @@ class FileColdStoreTest {
             assertThrows(IllegalArgumentException.class, () -> store.entries(-1));
             assertEquals(0, store.entryCount(), "rejected puts store nothing");
         }
+    }
+
+    @Test
+    void sweepExpired_dropsOnlyExpiredIndexEntries(@TempDir Path dir) {
+        try (FileColdStore store = new FileColdStore(dir)) {
+            final long now = System.currentTimeMillis();
+            store.put(0, "live", value(1L, "data", new byte[]{1}));
+            store.put(0, "dead", new DataVersion(Map.of("data", new byte[]{1}), 1L, now - 1L));
+            store.put(1, "dead-too", new DataVersion(Map.of("data", new byte[]{1}), 1L, now - 1L));
+
+            assertEquals(2, store.sweepExpired(now), "both expired entries are reaped");
+            assertEquals(1, store.entryCount());
+            assertTrue(store.get(0, "live").isPresent());
+            assertTrue(store.get(0, "dead").isEmpty());
+            assertEquals(0, store.sweepExpired(now), "a second sweep finds nothing new");
+        }
+    }
+
+    @Test
+    void recordLargerThanTheSegmentCap_stillRoundTrips(@TempDir Path dir) {
+        try (FileColdStore store = new FileColdStore(dir, 64L * 1024L)) {
+            final byte[] payload = new byte[512 * 1024];
+            Arrays.fill(payload, (byte) 7);
+            store.put(0, "big", value(1L, "data", payload));
+
+            final Optional<DataVersion> got = store.get(0, "big");
+            assertTrue(got.isPresent());
+            assertArrayEquals(payload, got.get().getData().get("data"));
+            assertEquals(1, segmentFiles(dir).size(), "an oversized record lands alone, no rotation loop");
+        }
+    }
+
+    @Test
+    void rotationWithLargeValues_preservesEveryLiveRecord(@TempDir Path dir) {
+        try (FileColdStore store = new FileColdStore(dir, 256L * 1024L)) {
+            store.put(0, "big-1", value(1L, "data", filled(200 * 1024, (byte) 1)));
+            store.put(0, "big-2", value(1L, "data", filled(200 * 1024, (byte) 2)));
+            store.put(0, "big-3", value(1L, "data", filled(200 * 1024, (byte) 3)));
+
+            assertEquals(1, segmentFiles(dir).size(), "rotation rewrote the live set into one segment");
+            assertArrayEquals(filled(200 * 1024, (byte) 1),
+                    store.get(0, "big-1").orElseThrow().getData().get("data"));
+            assertArrayEquals(filled(200 * 1024, (byte) 2),
+                    store.get(0, "big-2").orElseThrow().getData().get("data"));
+            assertArrayEquals(filled(200 * 1024, (byte) 3),
+                    store.get(0, "big-3").orElseThrow().getData().get("data"));
+        }
+    }
+
+    private static byte[] filled(int length, byte fill) {
+        final byte[] bytes = new byte[length];
+        Arrays.fill(bytes, fill);
+        return bytes;
     }
 
     @Test

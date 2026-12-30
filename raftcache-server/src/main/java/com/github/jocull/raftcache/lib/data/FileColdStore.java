@@ -21,6 +21,7 @@ import java.time.Clock;
 import java.util.Objects;
 import java.util.ArrayList;
 import java.util.HashMap;
+import java.util.Iterator;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
@@ -195,6 +196,22 @@ public class FileColdStore implements ColdStore {
             get(partition, key).ifPresent(value -> live.put(key, value));
         }
         return live;
+    }
+
+    @Override
+    public synchronized int sweepExpired(long nowEpochMillis) {
+        ensureOpen();
+        int removed = 0;
+        for (final Map<String, IndexEntry> partitionIndex : index.values()) {
+            final Iterator<Map.Entry<String, IndexEntry>> iterator = partitionIndex.entrySet().iterator();
+            while (iterator.hasNext()) {
+                if (iterator.next().getValue().expiresAt() <= nowEpochMillis) {
+                    iterator.remove();
+                    removed++;
+                }
+            }
+        }
+        return removed;
     }
 
     @Override
