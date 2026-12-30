@@ -246,21 +246,23 @@ public class PartitionMap {
      * @return whether a live hot entry was demoted ({@code false} when the
      *         map is untiered, the key is absent, or it is already expired)
      */
-    public synchronized boolean demote(String key) {
+    public boolean demote(String key) {
         if (coldStore == null) {
             return false;
         }
         if (key == null) {
             throw new IllegalArgumentException("key must not be null");
         }
-        final Partition partition = getPartitionForKey(key);
-        final Optional<DataVersion> hot = partitionMap.get(partition).getEntry(key);
-        if (hot.isEmpty()) {
+        // Through the P4 two-phase path, so a synchronous demote cannot race
+        // an async flush of the same key: beginDemote refuses while a flush
+        // is pending, and completeDemote drops the hot copy only if it still
+        // holds the flushed version.
+        final Optional<DataVersion> snapshot = beginDemote(key);
+        if (snapshot.isEmpty()) {
             return false;
         }
-        coldStore.put(partition.getPartition(), key, hot.get());
-        partitionMap.get(partition).removeEntry(key);
-        return true;
+        flushCold(key, snapshot.get());
+        return completeDemote(key, snapshot.get());
     }
 
     /**
