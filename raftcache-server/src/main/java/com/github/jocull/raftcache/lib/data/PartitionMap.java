@@ -49,6 +49,13 @@ public class PartitionMap {
     private final AtomicLong watermarkCaptureAttempts = new AtomicLong();
     private final AtomicLong watermarkCaptureHits = new AtomicLong();
     private final AtomicLong watermarkCaptureFallbacks = new AtomicLong();
+    private final AtomicLong lastInstallMillis = new AtomicLong();
+    private final AtomicLong maxInstallMillis = new AtomicLong();
+    // The brief commit section of installSnapshot (swaps + token records +
+    // materialization + boundary) — the part that holds this monitor. Staging
+    // (KeyValue construction, reconciliation decisions) happens off it.
+    private final AtomicLong lastInstallCommitMillis = new AtomicLong();
+    private final AtomicLong maxInstallCommitMillis = new AtomicLong();
 
     // APPLIED STATE (BUG-3, 2026-12-14): the applied position (term, index) and the
     // applied-write token set are STATE of this state machine -- they live HERE, with
@@ -773,10 +780,9 @@ public class PartitionMap {
     }
 
     /**
-     * G8 (options B + A, spec §4): installs a snapshot in ONE critical section --
-     * data, token records, applied position -- mutually exclusive with an in-flight
-     * apply (the H1 apply↔adopt interleaving is closed at the map, not assumed away
-     * by the adopt's "no in-flight applications" expectation), and RECONCILES the
+     * G8 (options B + A, spec §4): installs a snapshot mutually exclusively with
+     * an in-flight apply (the H1 apply↔adopt interleaving is closed at the map, not
+     * assumed away by the adopt's "no in-flight applications" expectation), and RECONCILES the
      * installed state against (I-APPLY) BEFORE the boundary advances: every carried
      * token whose effect is missing from the payload AND not superseded by the
      * payload's own order record has its recorded effect MATERIALIZED (re-applied,
@@ -795,6 +801,12 @@ public class PartitionMap {
      * mutation lands: a materialized effect must not count as the supersession of a
      * NEWER one.
      *
+     * <p>Staged (P4): the per-partition {@code KeyValue} maps and the reconciliation
+     * decisions are built off this monitor — the O(entries) work — and the commit
+     * under it is only partition swaps, token-record replacement, materialization,
+     * and the boundary, last. The forward-only check runs before staging (fast
+     * refuse) and again under the monitor before any swap (authoritative).
+     *
      * <p>Forward-only (S2/S5), checked BEFORE any state change: a snapshot below the
      * last applied index is refused with zero state change; at the boundary the
      * install is an idempotent re-install of the same (reconciled) state.
@@ -802,27 +814,112 @@ public class PartitionMap {
      * @throws NullPointerException if {@code snapshot} is null
      * @return whether the snapshot was installed ({@code false} = refused as behind)
      */
-    public synchronized boolean installSnapshot(Snapshot snapshot) {
+    public boolean installSnapshot(Snapshot snapshot) {
         Objects.requireNonNull(snapshot, "snapshot");
-        if (snapshot.index() < appliedPosition.getIndex()) {
-            return false;
+        final long started = System.nanoTime();
+        try {
+            return installSnapshotStaged(snapshot);
+        } finally {
+            final long durationMillis = (System.nanoTime() - started) / 1_000_000L;
+            lastInstallMillis.set(durationMillis);
+            maxInstallMillis.accumulateAndGet(durationMillis, Math::max);
         }
-        // 1. The data (the existing silent-install path -- no state-machine events).
-        restore(snapshot.entries());
-        // 2. The token records -- the sender's set + effects + order, authoritative.
-        appliedWriteTokens.clear();
-        appliedWriteTokens.addAll(snapshot.appliedWriteTokens());
-        tokenEffects.clear();
-        tokenEffects.putAll(snapshot.tokenEffects());
-        keyMutationVersions.clear();
-        keyMutationVersions.putAll(snapshot.keyMutationVersions());
-        lastFlushVersion = snapshot.lastFlushVersion();
-        // 3. Reconcile (I-APPLY): per key, the HIGHEST-VERSION carried effect is the
-        //    settled effect (every older one is superseded by it); materialize it iff
-        //    it is missing from the sender's data and not superseded by the sender's
-        //    order record -- oldest-first across keys, purely for determinism.
+    }
+
+    private boolean installSnapshotStaged(Snapshot snapshot) {
+        synchronized (this) {
+            if (snapshot.index() < appliedPosition.getIndex()) {
+                return false;
+            }
+        }
+        // STAGE off the monitor: validate, build the per-partition KeyValue maps,
+        // and decide reconciliation against the sender's state. A malformed
+        // snapshot throws here, before any local state has moved.
+        final Map<String, DataVersion> entries = snapshot.entries();
+        if (entries == null) {
+            throw new IllegalArgumentException("state must not be null");
+        }
+        final Set<String> tokens = snapshot.appliedWriteTokens() == null ? Set.of() : snapshot.appliedWriteTokens();
+        final Map<String, TokenEffect> effects = snapshot.tokenEffects() == null ? Map.of() : snapshot.tokenEffects();
+        final Map<String, Long> mutations = snapshot.keyMutationVersions() == null ? Map.of() : snapshot.keyMutationVersions();
+        // One fresh mutable map per partition, even when empty: KeyMap.swap
+        // installs the reference itself, so a shared empty map would be
+        // mutated through two partitions at once.
+        final Map<Partition, Map<String, KeyValue>> staged = new HashMap<>(partitionMap.size());
+        for (final Partition partition : partitionMap.keySet()) {
+            staged.put(partition, new HashMap<>());
+        }
+        long maxVersion = 0L;
+        for (final Map.Entry<String, DataVersion> entry : entries.entrySet()) {
+            if (entry.getKey() == null) {
+                throw new IllegalArgumentException("key must not be null");
+            }
+            if (entry.getValue() == null) {
+                throw new IllegalArgumentException("state value must not be null");
+            }
+            final Partition partition = getPartitionForKey(entry.getKey());
+            final KeyValue keyValue = new KeyValue(entry.getKey(), partitionMap.get(partition));
+            keyValue.restore(entry.getValue());
+            staged.get(partition).put(entry.getKey(), keyValue);
+            if (entry.getValue().getVersion() > maxVersion) {
+                maxVersion = entry.getValue().getVersion();
+            }
+        }
+        final List<TokenEffect> toMaterialize = reconcileDecisions(effects, snapshot);
+        // COMMIT under the monitor: swaps are O(partitions), not O(entries).
+        synchronized (this) {
+            final long commitStarted = System.nanoTime();
+            try {
+                if (snapshot.index() < appliedPosition.getIndex()) {
+                    return false;
+                }
+                captureEpoch++;
+                for (final Map.Entry<Partition, KeyMap> partitionEntry : partitionMap.entrySet()) {
+                    partitionEntry.getValue().swap(staged.get(partitionEntry.getKey()));
+                }
+                // A full replacement: any cold copy is either in the installed
+                // state (now hot) or superseded by its absence.
+                pendingFlushes.clear();
+                if (coldStore != null) {
+                    coldStore.invalidateAll();
+                }
+                // The token records -- the sender's set + effects + order, authoritative.
+                appliedWriteTokens.clear();
+                appliedWriteTokens.addAll(tokens);
+                tokenEffects.clear();
+                tokenEffects.putAll(effects);
+                keyMutationVersions.clear();
+                keyMutationVersions.putAll(mutations);
+                lastFlushVersion = snapshot.lastFlushVersion();
+                if (maxVersion > globalVersion.get()) {
+                    globalVersion.set(maxVersion);
+                }
+                for (final TokenEffect effect : toMaterialize) {
+                    final long version = globalVersion.incrementAndGet();
+                    partitionMap.get(getPartitionForKey(effect.key()))
+                            .setEntry(effect.key(), new DataVersion(effect.data(), version));
+                    keyMutationVersions.put(effect.key(), version);
+                }
+                // The boundary LAST (the BUG-3 torn-capture ordering): the position
+                // is the coordinate where the (now reconciled) payload was installed.
+                appliedPosition = new TermIndex((int) snapshot.term(), snapshot.index());
+                return true;
+            } finally {
+                final long commitMillis = (System.nanoTime() - commitStarted) / 1_000_000L;
+                lastInstallCommitMillis.set(commitMillis);
+                maxInstallCommitMillis.accumulateAndGet(commitMillis, Math::max);
+            }
+        }
+    }
+
+    // Reconciliation decisions (I-APPLY) as a pure function of the sender's
+    // snapshot: per key the highest-version carried effect is the settled one;
+    // materialize it iff the sender's data does not reflect it and the
+    // sender's order record does not supersede it. Oldest-first across keys,
+    // purely for determinism.
+    private static List<TokenEffect> reconcileDecisions(Map<String, TokenEffect> effects, Snapshot snapshot) {
         final Map<String, TokenEffect> settledByKey = new HashMap<>();
-        for (final TokenEffect effect : snapshot.tokenEffects().values()) {
+        for (final TokenEffect effect : effects.values()) {
             final TokenEffect current = settledByKey.get(effect.key());
             if (current == null || effect.version() > current.version()) {
                 settledByKey.put(effect.key(), effect);
@@ -835,15 +932,27 @@ public class PartitionMap {
             }
         }
         toMaterialize.sort(Comparator.comparingLong(TokenEffect::version));
-        for (final TokenEffect effect : toMaterialize) {
-            final long version = globalVersion.incrementAndGet();
-            partitionMap.get(getPartitionForKey(effect.key())).setEntry(effect.key(), new DataVersion(effect.data(), version));
-            keyMutationVersions.put(effect.key(), version);
-        }
-        // 4. The boundary LAST (the BUG-3 torn-capture ordering): the position is the
-        //    coordinate where the (now reconciled) payload was installed.
-        appliedPosition = new TermIndex((int) snapshot.term(), snapshot.index());
-        return true;
+        return toMaterialize;
+    }
+
+    /** Duration of the most recent {@link #installSnapshot(Snapshot)}, in milliseconds (0 if none). */
+    public long lastInstallMillis() {
+        return lastInstallMillis.get();
+    }
+
+    /** Longest {@link #installSnapshot(Snapshot)} observed, in milliseconds. */
+    public long maxInstallMillis() {
+        return maxInstallMillis.get();
+    }
+
+    /** Duration of the most recent install commit section (the monitor hold), in milliseconds. */
+    public long lastInstallCommitMillis() {
+        return lastInstallCommitMillis.get();
+    }
+
+    /** Longest install commit section observed, in milliseconds. */
+    public long maxInstallCommitMillis() {
+        return maxInstallCommitMillis.get();
     }
 
     private static boolean senderStateReflectsOrSupersedes(TokenEffect effect, Snapshot snapshot) {

@@ -14,7 +14,14 @@ class KeyMap {
     private final PartitionMap parent;
     private final Partition partition;
 
-    private final Map<String, KeyValue> keyMap = new HashMap<>();
+    // Guards the keyMap reference itself: a staged install swaps the whole
+    // map in one assignment (see {@link #swap}), so the reference must not
+    // double as the lock — a thread holding the old map's monitor would
+    // keep writing into a map no longer installed. Every access below takes
+    // this lock briefly, fetches the current KeyValue, and works on it
+    // outside the lock.
+    private final Object lock = new Object();
+    private volatile Map<String, KeyValue> keyMap = new HashMap<>();
 
     public KeyMap(PartitionMap parent, Partition partition) {
         this.parent = parent;
@@ -34,7 +41,7 @@ class KeyMap {
             throw new IllegalArgumentException("key must not be null");
         }
         final KeyValue keyValue;
-        synchronized (keyMap) {
+        synchronized (lock) {
             keyValue = keyMap.get(key);
         }
         if (keyValue == null) {
@@ -55,7 +62,7 @@ class KeyMap {
     List<PartitionMap.HotCandidate> candidates() {
         final long now = parent.getClock().millis();
         final List<PartitionMap.HotCandidate> candidates = new ArrayList<>();
-        synchronized (keyMap) {
+        synchronized (lock) {
             for (final Map.Entry<String, KeyValue> entry : keyMap.entrySet()) {
                 final Optional<DataVersion> data = entry.getValue().getData();
                 if (data.isPresent() && !data.get().isExpired(now)) {
@@ -71,7 +78,7 @@ class KeyMap {
     List<String> liveKeys() {
         final long now = parent.getClock().millis();
         final List<String> keys = new ArrayList<>();
-        synchronized (keyMap) {
+        synchronized (lock) {
             for (final Map.Entry<String, KeyValue> entry : keyMap.entrySet()) {
                 final Optional<DataVersion> data = entry.getValue().getData();
                 if (data.isPresent() && !data.get().isExpired(now)) {
@@ -95,7 +102,7 @@ class KeyMap {
             throw new IllegalArgumentException("data must not be null");
         }
         final KeyValue keyValue;
-        synchronized (keyMap) {
+        synchronized (lock) {
             keyValue = keyMap.compute(key, (k, v) -> {
                 if (v == null) {
                     return new KeyValue(key, this);
@@ -119,7 +126,7 @@ class KeyMap {
             throw new IllegalArgumentException("data must not be null");
         }
         final KeyValue keyValue;
-        synchronized (keyMap) {
+        synchronized (lock) {
             keyValue = keyMap.compute(key, (k, v) -> {
                 if (v == null) {
                     return new KeyValue(key, this);
@@ -140,7 +147,7 @@ class KeyMap {
             throw new IllegalArgumentException("key must not be null");
         }
         final KeyValue removed;
-        synchronized (keyMap) {
+        synchronized (lock) {
             removed = keyMap.remove(key);
         }
         return removed == null ? Optional.empty() : removed.getData();
@@ -151,7 +158,7 @@ class KeyMap {
             throw new IllegalArgumentException("key must not be null");
         }
         final KeyValue removed;
-        synchronized (keyMap) {
+        synchronized (lock) {
             removed = keyMap.remove(key);
         }
         if (removed != null) {
@@ -175,7 +182,7 @@ class KeyMap {
             throw new IllegalArgumentException("key must not be null");
         }
         final KeyValue keyValue;
-        synchronized (keyMap) {
+        synchronized (lock) {
             keyValue = keyMap.get(key);
         }
         if (keyValue == null) {
@@ -203,7 +210,7 @@ class KeyMap {
             throw new IllegalArgumentException("key must not be null");
         }
         final KeyValue keyValue;
-        synchronized (keyMap) {
+        synchronized (lock) {
             keyValue = keyMap.get(key);
         }
         if (keyValue == null) {
@@ -230,7 +237,7 @@ class KeyMap {
      */
     public int sweepExpired(long nowEpochMillis) {
         final List<String> expired = new ArrayList<>();
-        synchronized (keyMap) {
+        synchronized (lock) {
             final Iterator<Map.Entry<String, KeyValue>> iterator = keyMap.entrySet().iterator();
             while (iterator.hasNext()) {
                 final Map.Entry<String, KeyValue> entry = iterator.next();
@@ -261,7 +268,7 @@ class KeyMap {
     public Map<String, DataVersion> capture() {
         final long now = parent.getClock().millis();
         final Map<String, DataVersion> state = new HashMap<>(keyMap.size());
-        synchronized (keyMap) {
+        synchronized (lock) {
             for (final Map.Entry<String, KeyValue> entry : keyMap.entrySet()) {
                 final Optional<DataVersion> dataVersion = entry.getValue().getData();
                 if (dataVersion.isPresent() && !dataVersion.get().isExpired(now)) {
@@ -270,6 +277,19 @@ class KeyMap {
             }
         }
         return state;
+    }
+
+    /**
+     * Replaces this partition's entries with a pre-built map of restored
+     * {@link KeyValue}s — the staged-install swap: the caller built every
+     * {@code KeyValue} off this map's lock, so installing is one reference
+     * assignment under {@link #lock}, not a per-entry clear-and-put. The
+     * staged map must be freshly built for this partition and not shared.
+     */
+    void swap(Map<String, KeyValue> staged) {
+        synchronized (lock) {
+            keyMap = staged;
+        }
     }
 
     /**
@@ -296,7 +316,7 @@ class KeyMap {
                 throw new IllegalArgumentException("state value must not be null");
             }
         }
-        synchronized (keyMap) {
+        synchronized (lock) {
             keyMap.clear();
             for (final Map.Entry<String, DataVersion> entry : state.entrySet()) {
                 final KeyValue keyValue = new KeyValue(entry.getKey(), this);

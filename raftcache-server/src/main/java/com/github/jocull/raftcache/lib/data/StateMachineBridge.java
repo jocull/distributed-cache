@@ -257,9 +257,11 @@ public class StateMachineBridge extends EventSubscriber implements AutoCloseable
      * forward), and at the boundary the install is simply an idempotent re-install of
      * the same state.
      *
-     * <p>G8 (2026-12-15): the install is ONE atomic critical section on the map
-     * (data, token records, boundary -- mutually exclusive with an in-flight apply,
-     * closing the H1 apply↔adopt interleaving the old three-call sequence left open),
+     * <p>G8 (2026-12-15): the install commits under the map's monitor -- data
+     * swaps, token records, boundary -- mutually exclusive with an in-flight apply,
+     * closing the H1 apply↔adopt interleaving the old three-call sequence left open
+     * (the O(entries) staging happens off the monitor; see
+     * {@link PartitionMap#installSnapshot(Snapshot)}),
      * and the installed state is RECONCILED against (I-APPLY) before the boundary
      * advances: a carried token whose effect is missing from the payload and not
      * superseded by the payload's order record has its effect materialized. A wound

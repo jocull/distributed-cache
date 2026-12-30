@@ -411,14 +411,16 @@ public final class NodeMain {
                 LOGGER.info("hot/cold telemetry: hot={} entries ({} bytes), cold={} entries, "
                                 + "demotions={}, passes={}, maxPass={} ms, maxQueue={}, flushFailures={}, "
                                 + "rotations={}, maxRotation={} ms, maxCapture={} ms, maxColdCapture={} ms, "
-                                + "watermarkAttempts={}, watermarkHits={}, watermarkFallbacks={}",
+                                + "watermarkAttempts={}, watermarkHits={}, watermarkFallbacks={}, "
+                                + "maxInstall={} ms, maxInstallCommit={} ms",
                         tiered.hotEntryCount(), tiered.hotBytes(), tiered.coldEntryCount(),
                         demoter.demotions(), demoter.passes(), demoter.maxPassDurationMillis(),
                         demoter.maxQueueDepth(), demoter.flushFailures(),
                         fileColdStore.rotations(), fileColdStore.maxRotationMillis(),
                         tiered.maxCaptureMillis(), tiered.maxColdCaptureMillis(),
                         tiered.watermarkCaptureAttempts(), tiered.watermarkCaptureHits(),
-                        tiered.watermarkCaptureFallbacks());
+                        tiered.watermarkCaptureFallbacks(),
+                        tiered.maxInstallMillis(), tiered.maxInstallCommitMillis());
             } catch (RuntimeException failure) {
                 LOGGER.warn("hot/cold telemetry failed", failure);
             }
