@@ -22,20 +22,23 @@ import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.concurrent.atomic.AtomicReference;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 /**
  * Sustained pressure on both tiers at 128 KB – 1 MB values: concurrent
- * writers fill past a small hot budget under a running demoter, concurrent
- * readers verify every byte while a snapshotter repeatedly captures the
- * tiered map and installs the snapshot into a follower, then a rewrite
- * sweep lands on top. Reports write/read latency quantiles, GC counts and
- * times, heap, demoter pass durations, queue high-water mark, and cold
- * rotation counts — the stall/locking/GC evidence a volume-only run
- * cannot give.
+ * writers fill past a small hot budget under a running demoter while a
+ * snapshotter captures once per quartile of the fill and installs into a
+ * follower, then concurrent readers verify every byte while a snapshotter
+ * repeatedly captures the tiered map and installs into a follower, then a
+ * rewrite sweep lands on top. Reports write/read latency quantiles, GC
+ * counts and times, heap, demoter pass durations, queue high-water mark,
+ * cold rotation counts, and watermark-capture outcomes — the
+ * stall/locking/GC evidence a volume-only run cannot give.
  *
  * <p>Scale is a system property: {@code -Dtiering.pressure.totalMB}
  * (default 32). Run {@code -Dtiering.pressure.totalMB=3072} for the
@@ -133,6 +136,37 @@ class TieredPressureTest {
                 now.heapUsedBytes() / 1024.0 / 1024.0);
     }
 
+    // Captures once and installs into an untiered follower, verifying the
+    // install holds exactly the snapshot's entries. Hashes are checked
+    // against `expected` only when the writer has recorded them (a capture
+    // during the fill may legitimately see a key before its expected entry
+    // lands, so completeness against `expected` is not asserted here).
+    private static void captureAndVerifyIntoFollower(PartitionMap source, PartitionMap follower,
+                                                     Map<String, Expected> expected,
+                                                     List<Long> captureLatencies, List<Long> installLatencies) {
+        final long captureStart = System.nanoTime();
+        final Snapshot snapshot = source.captureState();
+        captureLatencies.add(System.nanoTime() - captureStart);
+        final long installStart = System.nanoTime();
+        assertTrue(follower.installSnapshot(snapshot), "snapshot installs into follower");
+        installLatencies.add(System.nanoTime() - installStart);
+        for (final Map.Entry<String, DataVersion> entry : snapshot.entries().entrySet()) {
+            final var got = follower.getData(entry.getKey());
+            assertTrue(got.isPresent(), "follower has " + entry.getKey());
+            assertEquals(fnv(entry.getValue().getData().get("data")),
+                    fnv(got.get().getData().get("data")), "follower bytes for " + entry.getKey());
+            final Expected want = expected.get(entry.getKey());
+            if (want != null) {
+                assertEquals(want.hash(), fnv(entry.getValue().getData().get("data")),
+                        "captured bytes for " + entry.getKey());
+            }
+        }
+        // Release the decoded copies before the next capture: a capture
+        // transiently materializes the whole state, so holding every
+        // install would pin GBs of heap.
+        follower.restore(Map.of());
+    }
+
     @Test
     void concurrentFillReadSnapshotOverwrite_underDemotion_losesNothing(@TempDir Path dir) throws Exception {
         final MutableClock clock = new MutableClock(Instant.EPOCH);
@@ -154,6 +188,30 @@ class TieredPressureTest {
             final AtomicLong nextIndex = new AtomicLong();
             final AtomicLong writtenBytes = new AtomicLong();
             final long fillStart = System.nanoTime();
+            // Snapshotter during the fill: one capture per quartile of bytes
+            // written, so watermark outcomes are measured with writers (and
+            // the demoter) still active, not only on the quiesced map.
+            final AtomicBoolean fillDone = new AtomicBoolean();
+            final AtomicReference<Throwable> fillSnapshotFailure = new AtomicReference<>();
+            final PartitionMap fillFollower = new PartitionMap(new EventBus(), 4, clock);
+            final Thread fillSnapshotter = new Thread(() -> {
+                try {
+                    for (int step = 1; step <= 4; step++) {
+                        final long threshold = targetBytes * step / 4;
+                        while (writtenBytes.get() < threshold && !fillDone.get()) {
+                            Thread.sleep(25L);
+                        }
+                        captureAndVerifyIntoFollower(map, fillFollower, expected,
+                                captureLatencies, installLatencies);
+                    }
+                } catch (Throwable cause) {
+                    fillSnapshotFailure.compareAndSet(null, cause);
+                }
+            });
+            final long fillWatermarkAttempts0 = map.watermarkCaptureAttempts();
+            final long fillWatermarkHits0 = map.watermarkCaptureHits();
+            final long fillWatermarkFallbacks0 = map.watermarkCaptureFallbacks();
+            fillSnapshotter.start();
             final ExecutorService writePool = Executors.newFixedThreadPool(writers());
             final List<Future<?>> writeFutures = new ArrayList<>();
             for (int w = 0; w < writers(); w++) {
@@ -186,12 +244,21 @@ class TieredPressureTest {
             for (final Future<?> future : writeFutures) {
                 future.get(600L, TimeUnit.SECONDS);
             }
+            fillDone.set(true);
+            fillSnapshotter.join(600_000L);
             writePool.shutdown();
+            if (fillSnapshotFailure.get() != null) {
+                throw new AssertionError("fill-phase snapshot failed", fillSnapshotFailure.get());
+            }
             final double fillSeconds = (System.nanoTime() - fillStart) / 1_000_000_000.0;
             report("fill", gc);
             System.out.printf("[tiering-pressure] wrote %d entries, %.1f MB in %.2f s (%.1f MB/s)%n",
                     expected.size(), writtenBytes.get() / 1024.0 / 1024.0, fillSeconds,
                     writtenBytes.get() / 1024.0 / 1024.0 / fillSeconds);
+            System.out.printf("[tiering-pressure] fill captures: watermarkAttempts=%d watermarkHits=%d watermarkFallbacks=%d%n",
+                    map.watermarkCaptureAttempts() - fillWatermarkAttempts0,
+                    map.watermarkCaptureHits() - fillWatermarkHits0,
+                    map.watermarkCaptureFallbacks() - fillWatermarkFallbacks0);
             awaitCondition("demoter converges hot bytes under the budget",
                     () -> map.hotBytes() <= hotBudget(), 180_000L);
 
