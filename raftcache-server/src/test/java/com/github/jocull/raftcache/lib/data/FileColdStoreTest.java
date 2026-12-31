@@ -269,6 +269,100 @@ class FileColdStoreTest {
     }
 
     @Test
+    void concurrentPutInvalidateGetChurn_staysConsistent(@TempDir Path dir) throws Exception {
+        // Small cap forces a rotation on most puts, so reads race compaction
+        // retiring sealed generations; every value encodes its own version in
+        // its payload byte, so a torn or stale serve shows up as a mismatch.
+        try (FileColdStore store = new FileColdStore(dir, 256L)) {
+            final int writers = 4, keysPerWriter = 8, rounds = 200;
+            final var start = new java.util.concurrent.CountDownLatch(1);
+            final var failure = new java.util.concurrent.atomic.AtomicReference<Throwable>();
+            final List<Thread> threads = new java.util.ArrayList<>();
+            // One writer per partition over a per-partition key range: versions
+            // are monotonic per writer, so the settled state is exactly `rounds`.
+            for (int w = 0; w < writers; w++) {
+                final int partition = w;
+                final Thread t = new Thread(() -> {
+                    try {
+                        start.await();
+                        for (int round = 1; round <= rounds; round++) {
+                            for (int k = 0; k < keysPerWriter; k++) {
+                                store.put(partition, "k" + k, value(round, "data", new byte[]{(byte) round}));
+                            }
+                        }
+                    } catch (Throwable cause) {
+                        failure.compareAndSet(null, cause);
+                    }
+                });
+                threads.add(t);
+            }
+            final java.util.Random random = new java.util.Random(42L);
+            for (int i = 0; i < 2; i++) {
+                final Thread t = new Thread(() -> {
+                    try {
+                        start.await();
+                        for (int n = 0; n < rounds * keysPerWriter; n++) {
+                            store.invalidate(random.nextInt(writers), "k" + random.nextInt(keysPerWriter));
+                        }
+                    } catch (Throwable cause) {
+                        failure.compareAndSet(null, cause);
+                    }
+                });
+                threads.add(t);
+            }
+            for (int i = 0; i < 2; i++) {
+                final Thread t = new Thread(() -> {
+                    try {
+                        start.await();
+                        for (int n = 0; n < rounds * keysPerWriter; n++) {
+                            final Optional<DataVersion> got =
+                                    store.get(random.nextInt(writers), "k" + random.nextInt(keysPerWriter));
+                            if (got.isPresent()) {
+                                final DataVersion v = got.get();
+                                final byte[] data = v.getData().get("data");
+                                if (data == null || data.length != 1 || data[0] != (byte) v.getVersion()) {
+                                    throw new AssertionError("torn or stale serve: version " + v.getVersion()
+                                            + " but data " + Arrays.toString(data));
+                                }
+                            }
+                        }
+                    } catch (Throwable cause) {
+                        failure.compareAndSet(null, cause);
+                    }
+                });
+                threads.add(t);
+            }
+            for (final Thread t : threads) {
+                t.start();
+            }
+            start.countDown();
+            for (final Thread t : threads) {
+                t.join(60_000L);
+                assertFalse(t.isAlive(), "churn thread did not finish");
+            }
+            if (failure.get() != null) {
+                throw new AssertionError("concurrent churn failed", failure.get());
+            }
+            // Settled state: every key reads exactly the last version its
+            // writer put, and the index agrees.
+            for (int w = 0; w < writers; w++) {
+                for (int k = 0; k < keysPerWriter; k++) {
+                    store.put(w, "k" + k, value(rounds + 1L, "data", new byte[]{(byte) (rounds + 1)}));
+                }
+            }
+            assertEquals(writers * keysPerWriter, store.entryCount(), "exactly the live set, no lost keys");
+            for (int w = 0; w < writers; w++) {
+                for (int k = 0; k < keysPerWriter; k++) {
+                    final DataVersion latest = store.get(w, "k" + k).orElseThrow();
+                    assertEquals(rounds + 1L, latest.getVersion());
+                    assertArrayEquals(new byte[]{(byte) (rounds + 1)}, latest.getData().get("data"));
+                    assertTrue(store.isIndexed(w, "k" + k, rounds + 1L));
+                }
+            }
+        }
+    }
+
+    @Test
     void invalidArguments_areRejected(@TempDir Path dir) {
         assertThrows(IllegalArgumentException.class, () -> new FileColdStore((Path) null));
         assertThrows(IllegalArgumentException.class, () -> new FileColdStore(dir, 9L));

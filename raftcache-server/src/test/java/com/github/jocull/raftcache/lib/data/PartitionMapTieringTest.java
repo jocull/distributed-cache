@@ -80,6 +80,29 @@ class PartitionMapTieringTest {
     }
 
     @Test
+    void expiredOverwriteAfterDemote_doesNotResurrectTheColdCopy(@TempDir Path dir) {
+        // The setData invalidation is load-bearing for read consistency, not
+        // cache hygiene: if the cold V1 lingered, the read below would
+        // resurrect it once V2 expires (design/COLD-STORE-LOCKING.md §4).
+        final MutableClock clock = new MutableClock(Instant.EPOCH);
+        try (Tiered t = tiered(dir, clock)) {
+            t.map().setData(input("key", "v1"));
+            assertTrue(t.map().expireData(new KeyDataExpireInput("key", Duration.ofMillis(10_000L))));
+            assertTrue(t.map().demote("key"), "V1 flushes to cold with its TTL");
+            assertEquals(1, t.map().coldEntryCount());
+
+            t.map().setData(input("key", "v2"));
+            assertEquals(0, t.map().coldEntryCount(), "the write supersedes the cold copy");
+            assertTrue(t.map().expireData(new KeyDataExpireInput("key", Duration.ofMillis(5_000L))));
+
+            clock.advanceMillis(6_000L); // V2 expired; a lingering cold V1 would still be live
+            assertTrue(t.map().getData("key").isEmpty(),
+                    "an expired overwrite must not resurrect the demoted original");
+            assertEquals(0, t.map().coldEntryCount());
+        }
+    }
+
+    @Test
     void deleteOfAColdOnlyEntry_reportsDeletedAndClearsCold(@TempDir Path dir) {
         try (Tiered t = tiered(dir)) {
             t.map().setData(input("key", "v1"));

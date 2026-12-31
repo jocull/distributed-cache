@@ -41,15 +41,17 @@ import java.util.zip.CRC32;
  * and starts with an empty index, because the cold tier is per-node local
  * storage a terminated node loses wholesale (HOT-COLD-TIERING.md §5).
  *
- * <p>Locking is per partition: one monitor per partition, held for index
- * and segment work on that partition only, so a cold read or flush on one
- * partition never blocks another. Multi-partition operations (sweep,
- * invalidateAll, close) take the locks one partition at a time. Callers
- * never hold the {@link PartitionMap} monitor across a disk read here:
- * promotion fetches first, then installs under its own lock. {@link #entries}
- * snapshots the index under the lock and decodes outside it (positioned
- * {@link FileChannel} reads are thread-safe), revalidating each record
- * afterwards, so a capture never holds a partition lock for disk I/O.
+ * <p>Locking is per partition: one monitor per partition, held for append,
+ * rotation, compaction, and cold reads on that partition only, so a flush on
+ * one partition never blocks another. The index maps are concurrent, so
+ * invalidation ({@link #invalidate}, {@link #invalidateIfVersion}) and the
+ * index-only probe ({@link #isIndexed}) take no monitor at all. Multi-partition
+ * operations (sweep, invalidateAll, close) take the locks one partition at a
+ * time. Callers never hold the {@link PartitionMap} monitor across a disk read
+ * here: promotion fetches first, then installs under its own lock.
+ * {@link #entries} snapshots the index under the lock and decodes outside it
+ * (positioned {@link FileChannel} reads are thread-safe), revalidating each
+ * record afterwards, so a capture never holds a partition lock for disk I/O.
  *
  * <p>Rotation is two-phase so its disk I/O never holds a partition lock:
  * the triggering put rolls to a fresh active segment and seals the filled
@@ -183,7 +185,7 @@ public class FileColdStore implements ColdStore {
         }
         state.writeOffset += record.length;
         state.size += record.length;
-        index.computeIfAbsent(partition, p -> new HashMap<>()).put(key,
+        index.computeIfAbsent(partition, p -> new java.util.concurrent.ConcurrentHashMap<>()).put(key,
                 new IndexEntry(state.generation, offset, value.getVersion(), record.length, value.getExpiresAtEpochMillis()));
     }
 
@@ -228,52 +230,47 @@ public class FileColdStore implements ColdStore {
 
     @Override
     public void invalidate(int partition, String key) {
-        synchronized (lockFor(partition)) {
-            ensureOpen();
-            validatePartition(partition);
-            if (key == null) {
-                throw new IllegalArgumentException("key must not be null");
-            }
-            final Map<String, IndexEntry> partitionIndex = index.get(partition);
-            if (partitionIndex != null) {
-                partitionIndex.remove(key);
-            }
+        ensureOpen();
+        validatePartition(partition);
+        if (key == null) {
+            throw new IllegalArgumentException("key must not be null");
+        }
+        final Map<String, IndexEntry> partitionIndex = index.get(partition);
+        if (partitionIndex != null) {
+            partitionIndex.remove(key);
         }
     }
 
     @Override
     public boolean invalidateIfVersion(int partition, String key, long version) {
-        synchronized (lockFor(partition)) {
-            ensureOpen();
-            validatePartition(partition);
-            if (key == null) {
-                throw new IllegalArgumentException("key must not be null");
-            }
-            final Map<String, IndexEntry> partitionIndex = index.get(partition);
-            if (partitionIndex == null) {
-                return false;
-            }
-            final IndexEntry entry = partitionIndex.get(key);
-            if (entry == null || entry.version() != version) {
-                return false;
-            }
-            partitionIndex.remove(key);
-            return true;
+        ensureOpen();
+        validatePartition(partition);
+        if (key == null) {
+            throw new IllegalArgumentException("key must not be null");
         }
+        final Map<String, IndexEntry> partitionIndex = index.get(partition);
+        if (partitionIndex == null) {
+            return false;
+        }
+        final IndexEntry current = partitionIndex.get(key);
+        if (current == null || current.version() != version) {
+            return false;
+        }
+        // remove(key, value) fails if a concurrent put repointed the entry, so
+        // a flush completion can never reap a newer cold copy.
+        return partitionIndex.remove(key, current);
     }
 
     @Override
     public boolean isIndexed(int partition, String key, long version) {
-        synchronized (lockFor(partition)) {
-            ensureOpen();
-            validatePartition(partition);
-            if (key == null) {
-                throw new IllegalArgumentException("key must not be null");
-            }
-            final Map<String, IndexEntry> partitionIndex = index.get(partition);
-            final IndexEntry entry = partitionIndex == null ? null : partitionIndex.get(key);
-            return entry != null && entry.version() == version;
+        ensureOpen();
+        validatePartition(partition);
+        if (key == null) {
+            throw new IllegalArgumentException("key must not be null");
         }
+        final Map<String, IndexEntry> partitionIndex = index.get(partition);
+        final IndexEntry entry = partitionIndex == null ? null : partitionIndex.get(key);
+        return entry != null && entry.version() == version;
     }
 
     @Override
@@ -354,14 +351,8 @@ public class FileColdStore implements ColdStore {
 
     /** Drops the index entry only if it still is exactly {@code entry}. */
     private boolean removeIfIndexedAt(int partition, String key, IndexEntry entry) {
-        synchronized (lockFor(partition)) {
-            final Map<String, IndexEntry> partitionIndex = index.get(partition);
-            if (partitionIndex != null && entry.equals(partitionIndex.get(key))) {
-                partitionIndex.remove(key);
-                return true;
-            }
-            return false;
-        }
+        final Map<String, IndexEntry> partitionIndex = index.get(partition);
+        return partitionIndex != null && partitionIndex.remove(key, entry);
     }
 
     private record IndexedRecord(String key, IndexEntry entry, SegmentState state) {
