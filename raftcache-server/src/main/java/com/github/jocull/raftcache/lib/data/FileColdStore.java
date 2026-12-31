@@ -10,6 +10,7 @@ import java.io.DataOutputStream;
 import java.io.IOException;
 import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
+import java.nio.channels.ClosedChannelException;
 import java.nio.channels.FileChannel;
 import java.nio.file.AtomicMoveNotSupportedException;
 import java.nio.file.Files;
@@ -42,16 +43,18 @@ import java.util.zip.CRC32;
  * storage a terminated node loses wholesale (HOT-COLD-TIERING.md §5).
  *
  * <p>Locking is per partition: one monitor per partition, held for append,
- * rotation, compaction, and cold reads on that partition only, so a flush on
- * one partition never blocks another. The index maps are concurrent, so
- * invalidation ({@link #invalidate}, {@link #invalidateIfVersion}) and the
- * index-only probe ({@link #isIndexed}) take no monitor at all. Multi-partition
- * operations (sweep, invalidateAll, close) take the locks one partition at a
- * time. Callers never hold the {@link PartitionMap} monitor across a disk read
- * here: promotion fetches first, then installs under its own lock.
- * {@link #entries} snapshots the index under the lock and decodes outside it
- * (positioned {@link FileChannel} reads are thread-safe), revalidating each
- * record afterwards, so a capture never holds a partition lock for disk I/O.
+ * rotation, and compaction on that partition only, so a flush on one partition
+ * never blocks another. The index maps are concurrent, so cold reads
+ * ({@link #get}), invalidation ({@link #invalidate},
+ * {@link #invalidateIfVersion}), and the index-only probe ({@link #isIndexed})
+ * take no monitor at all; a read that races a segment retirement re-resolves
+ * from the current index. Multi-partition operations (sweep, invalidateAll,
+ * close) take the locks one partition at a time. Callers never hold the
+ * {@link PartitionMap} monitor across a disk read here: promotion fetches
+ * first, then installs under its own lock. {@link #entries} snapshots the
+ * index under the lock and decodes outside it (positioned {@link FileChannel}
+ * reads are thread-safe), revalidating each record afterwards, so a capture
+ * never holds a partition lock for disk I/O.
  *
  * <p>Rotation is two-phase so its disk I/O never holds a partition lock:
  * the triggering put rolls to a fresh active segment and seals the filled
@@ -69,6 +72,10 @@ public class FileColdStore implements ColdStore {
     private static final byte VERSION = 1;
     private static final int HEADER_LENGTH = MAGIC.length + 1;
     private static final long DEFAULT_MAX_SEGMENT_BYTES = 16L * 1024 * 1024;
+    // Bound on get's re-resolve loop: a closed-channel read means the segment
+    // was retired mid-read, and the current index resolves to an open one —
+    // the loop converges in a couple of iterations on a live store.
+    private static final int MAX_GET_RETRIES = 64;
 
     private final Path directory;
     private final long maxSegmentBytes;
@@ -191,41 +198,62 @@ public class FileColdStore implements ColdStore {
 
     @Override
     public Optional<DataVersion> get(int partition, String key) {
-        synchronized (lockFor(partition)) {
-            return getLocked(partition, key);
-        }
-    }
-
-    private Optional<DataVersion> getLocked(int partition, String key) {
         ensureOpen();
         validatePartition(partition);
         if (key == null) {
             throw new IllegalArgumentException("key must not be null");
         }
-        final Map<String, IndexEntry> partitionIndex = index.get(partition);
-        final IndexEntry entry = partitionIndex == null ? null : partitionIndex.get(key);
-        if (entry == null) {
-            return Optional.empty();
+        // Lock-free read: resolve the index entry, positioned-read outside
+        // the partition monitor, re-resolving if a read races a segment
+        // retirement — the same shape entries() uses. A value is only ever
+        // returned for the entry resolved for that read.
+        for (int attempt = 0; ; attempt++) {
+            final Map<String, IndexEntry> partitionIndex = index.get(partition);
+            final IndexEntry entry = partitionIndex == null ? null : partitionIndex.get(key);
+            if (entry == null) {
+                return Optional.empty();
+            }
+            final Map<Integer, SegmentState> partitionGenerations = generations.get(partition);
+            final SegmentState state =
+                    partitionGenerations == null ? null : partitionGenerations.get(entry.generation());
+            if (state == null) {
+                removeIfIndexedAt(partition, key, entry);
+                return Optional.empty();
+            }
+            final Optional<DataVersion> decoded;
+            try {
+                decoded = readRecordChecked(state.channel, key, entry);
+            } catch (IOException e) {
+                if (e instanceof ClosedChannelException) {
+                    // The generation was retired mid-read (compaction, reap,
+                    // or close); re-resolve from the current index.
+                    if (attempt >= MAX_GET_RETRIES) {
+                        return Optional.empty();
+                    }
+                    continue;
+                }
+                reapFailedValidation(partition, key, entry);
+                return Optional.empty();
+            }
+            if (decoded.isEmpty()) {
+                reapFailedValidation(partition, key, entry);
+                return Optional.empty();
+            }
+            if (decoded.get().isExpired(clock.millis())) {
+                removeIfIndexedAt(partition, key, entry);
+                return Optional.empty();
+            }
+            return decoded;
         }
-        final Map<Integer, SegmentState> partitionGenerations = generations.get(partition);
-        final SegmentState state = partitionGenerations == null ? null : partitionGenerations.get(entry.generation());
-        if (state == null) {
-            partitionIndex.remove(key);
-            return Optional.empty();
-        }
-        final Optional<DataVersion> decoded = readRecord(state.channel, key, entry);
-        if (decoded.isEmpty()) {
-            partitionIndex.remove(key);
+    }
+
+    /** Drops a failed-validation record's index entry, if it still is exactly {@code entry}. */
+    private void reapFailedValidation(int partition, String key, IndexEntry entry) {
+        if (removeIfIndexedAt(partition, key, entry)) {
             LOGGER.warn("Cold record for '{}' (partition {}, generation {}) failed validation "
                             + "(CRC, length, key/version/expiry, or truncated); dropping the index entry",
                     key, partition, entry.generation());
-            return Optional.empty();
         }
-        if (!decoded.get().isExpired(clock.millis())) {
-            return decoded;
-        }
-        partitionIndex.remove(key);
-        return Optional.empty();
     }
 
     @Override
@@ -477,7 +505,7 @@ public class FileColdStore implements ColdStore {
             // the constructor discards pre-existing segments on open.
             writeFully(channel, ByteBuffer.wrap(headerBytes()), 0L);
             final SegmentState state = new SegmentState(file, generation, channel, HEADER_LENGTH);
-            generations.computeIfAbsent(partition, p -> new HashMap<>()).put(generation, state);
+            generations.computeIfAbsent(partition, p -> new java.util.concurrent.ConcurrentHashMap<>()).put(generation, state);
             return state;
         } catch (IOException e) {
             throw new IllegalStateException("Failed to open cold segment " + file, e);

@@ -88,9 +88,11 @@ Raft log/snapshot (HOT-COLD-TIERING.md §5).
 Inner index map → `ConcurrentHashMap`:
 
 - `invalidate`: `remove(key)` — no monitor.
-- `invalidateIfVersion`: `computeIfPresent(key, (k, e) -> e.version() == v ?
-  null : e)` — the check-and-remove is one atomic operation, no TOCTOU window;
-  returns whether the entry was dropped, same contract as today.
+- `invalidateIfVersion`: version check then `remove(key, value)` — the
+  remove is conditional on value equality, so a concurrent put that
+  repointed the entry (always at a newer version) makes it fail and the
+  call returns `false`: a flush completion can never reap a newer cold
+  copy. Same contract as today.
 - `isIndexed`: plain `get`.
 - `removeIfIndexedAt` (the internal reap helper): `remove(key, entry)` —
   `IndexEntry` is a record, so value equality is the identity check.
@@ -148,10 +150,31 @@ per put (0.107 → 0.0027 per put) even as the put rate doubles. The residual
 50 stalls are not monitor waits — `invalidate` takes no lock — they are
 scheduler/GC noise on a shared host.
 
-`TieringCouplingProbeTest` (3 × 20 s phases): engine-monitor contention
-dominates the tiered phases (`blocked@ PartitionMap.setData`,
-`completeDemote`, `installCold` — the §5 residuals, unchanged by C1/C2 by
-design). Baseline: untiered a-write max 258 ms; hotA-coldB max rotation
-lock 1148 ms; coldA-coldB max rotation lock 2275 ms.
+`TieringCouplingProbeTest` (3 × 20 s phases, same host, one run per
+state): the §5 engine-monitor holds are unchanged by C1/C2 by design, but
+the engine-level tails improved anyway — with invalidation and reads off
+the partition monitor, far fewer threads swarm it, and the monitor holder
+runs to completion instead of being preempted mid-hold. Max rotation lock
+fell from seconds to tens of milliseconds:
 
-(to be filled in: post-C1 probe, full-suite counts, Jepsen runs)
+| Phase | pre-C2 a-write max | post-C1 a-write max | pre-C2 max rotation lock | post-C1 max rotation lock |
+|---|---|---|---|---|
+| untiered | 258 ms | 125 ms | — | — |
+| hotA-coldB | 1194 ms | 153 ms | 1148 ms | 24 ms |
+| coldA-coldB | 2297 ms | 216 ms | 2275 ms | 14 ms |
+
+Single runs on a shared host — run-to-run churn variance is larger than
+the p50s (which sit at 0.00 ms in every phase), but the tail and
+rotation-lock deltas are consistent with the lock-topology change.
+
+(to be filled in: Jepsen runs)
+
+One flake observed during the first C1 full-suite run (828/829):
+`CacheVerbsScanStormTest`'s "no spurious election" bar failed once under
+28 min of sustained host load; the test never enables tiering (its
+`StressCluster` harness does not set `node.hotCold.enabled`), so it does
+not exercise the changed code, and it passed 3/3 on immediate rerun and
+in the confirmation run (829/829). Recorded, not investigated — a repeat
+would earn its own postmortem.
+
+Full module suite at C1: 829/829 (confirmation run).
