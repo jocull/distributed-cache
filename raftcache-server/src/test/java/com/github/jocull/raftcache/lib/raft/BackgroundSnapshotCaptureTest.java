@@ -102,6 +102,33 @@ class BackgroundSnapshotCaptureTest {
             Thread.sleep(100L);
             assertEquals(5L, capture.peekLatest().orElseThrow().boundaryIndex,
                     "a failing capture must not displace the good pair");
+
+            behavior.set(() -> {
+                throw new OutOfMemoryError("simulated heap exhaustion");
+            });
+            capture.triggerCapture();
+            Thread.sleep(100L);
+            assertEquals(5L, capture.peekLatest().orElseThrow().boundaryIndex,
+                    "an Error from the supplier must not displace the good pair");
+        }
+    }
+
+    @Test
+    void errorFromTheSupplier_doesNotKillTheCaptureThread() throws Exception {
+        final AtomicReference<Supplier<Object>> behavior = new AtomicReference<>();
+        behavior.set(() -> {
+            throw new OutOfMemoryError("simulated heap exhaustion");
+        });
+        try (final var capture = new BackgroundSnapshotCapture(() -> behavior.get().get(), Duration.ofMinutes(1))) {
+            capture.triggerCapture();
+            Thread.sleep(100L);
+            assertTrue(capture.peekLatest().isEmpty(), "an Error seals nothing");
+
+            behavior.set(() -> new Snapshot(1, 9, Map.of()));
+            capture.triggerCapture();
+            awaitLatest(capture, "capture after an Error");
+            assertEquals(9L, capture.peekLatest().orElseThrow().boundaryIndex,
+                    "the capture thread survives an Error and seals the next good capture");
         }
     }
 }

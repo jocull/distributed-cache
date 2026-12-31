@@ -228,7 +228,8 @@ public class HotTierDemoter implements AutoCloseable {
                     demotions.incrementAndGet();
                     lastFlushAgeMillis.set(map.getClock().millis() - request.enqueuedAtMillis());
                 }
-            } catch (RuntimeException failure) {
+            } catch (Throwable failure) {
+                // Errors included: a dead worker would shrink the pool for good.
                 flushFailures.incrementAndGet();
                 map.failDemote(request.key(), request.value());
                 LOGGER.warn("Flush of '{}' failed; entry stays hot for the next pass",

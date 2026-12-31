@@ -129,7 +129,14 @@ public final class BackgroundSnapshotCapture implements AutoCloseable {
                 }
                 captureRequested = false;
             }
-            captureAndPublish();
+            try {
+                captureAndPublish();
+            } catch (Throwable failure) {
+                // An Error (heap exhaustion, say) must not end the cadence;
+                // the sync fallback covers the gap until the next tick.
+                LOGGER.warn("Background snapshot capture threw ({}: {}); keeping the previous sealed pair",
+                        failure.getClass().getSimpleName(), failure.getMessage());
+            }
         }
     }
 

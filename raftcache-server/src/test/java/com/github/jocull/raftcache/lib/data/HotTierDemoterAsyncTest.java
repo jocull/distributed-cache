@@ -12,6 +12,7 @@ import java.time.Duration;
 import java.time.Instant;
 import java.util.Map;
 import java.util.Optional;
+import java.util.concurrent.atomic.AtomicInteger;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
@@ -134,6 +135,40 @@ class HotTierDemoterAsyncTest {
             for (int i = 1; i <= 4; i++) {
                 assertTrue(map.getData("k" + i).isPresent(), "demoted keys still read via promotion");
             }
+        } finally {
+            demoter.close();
+        }
+    }
+
+    @Test
+    void flushWorkerSurvivesAnErrorFromFlushCold(@TempDir Path dir) throws InterruptedException {
+        final AtomicInteger flushAttempts = new AtomicInteger();
+        final MutableClock clock = new MutableClock(Instant.EPOCH);
+        final PartitionMap map = new PartitionMap(new EventBus(), 4, clock,
+                new FileColdStore(dir, clock)) {
+            @Override
+            public void flushCold(String key, DataVersion flushed) {
+                if (flushAttempts.incrementAndGet() == 1) {
+                    throw new OutOfMemoryError("simulated heap exhaustion");
+                }
+                super.flushCold(key, flushed);
+            }
+        };
+        final HotTierDemoter demoter = new HotTierDemoter(map,
+                // budget 64: the 77-byte entry trips the 51-byte high watermark,
+                // so the pass enqueues it (the idle-only path would skip it).
+                new HotTierDemoter.Config(64L, 0.8, 0.6, 60_000L, 1.0), 8, 1);
+        map.setData(input("k1", "value-1"));
+        try {
+            demoter.start(Duration.ofHours(1L));
+            assertEquals(1, demoter.demotePass(), "the entry enqueues through the flush queue");
+            awaitCondition("the failed flush to be counted", () -> demoter.flushFailures() == 1);
+            // The Error must not take the worker with it: failDemote releases the
+            // hold, so a later pass can re-enqueue and the surviving worker flushes.
+            awaitCondition("a retry to enqueue after the Error", () -> demoter.demotePass() == 1);
+            awaitCondition("the surviving worker to flush the retry",
+                    () -> map.coldEntryCount() == 1);
+            assertEquals(1L, demoter.demotions());
         } finally {
             demoter.close();
         }
