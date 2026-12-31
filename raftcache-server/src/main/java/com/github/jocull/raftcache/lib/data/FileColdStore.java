@@ -50,6 +50,14 @@ import java.util.zip.CRC32;
  * snapshots the index under the lock and decodes outside it (positioned
  * {@link FileChannel} reads are thread-safe), revalidating each record
  * afterwards, so a capture never holds a partition lock for disk I/O.
+ *
+ * <p>Rotation is two-phase so its disk I/O never holds a partition lock:
+ * the triggering put rolls to a fresh active segment and seals the filled
+ * one under a brief hold, then rewrites the sealed generation's live
+ * records off the lock, then repoints the index under another brief hold.
+ * The sealed generation stays readable until the repoint lands, so a read
+ * or capture concurrent with a rotation sees either the old or the new
+ * record — never a miss for live data.
  */
 public class FileColdStore implements ColdStore {
 
@@ -76,9 +84,14 @@ public class FileColdStore implements ColdStore {
     private final Map<Integer, Map<String, IndexEntry>> index = new java.util.concurrent.ConcurrentHashMap<>();
     private final Map<Integer, Object> partitionLocks = new java.util.concurrent.ConcurrentHashMap<>();
     private volatile boolean closed = false;
+    // partition -> sealed generations awaiting off-lock compaction, in seal
+    // order. Guarded by the partition monitor; drained by the put that seals
+    // (and retried by later puts after a failed compaction).
+    private final Map<Integer, List<SegmentState>> pendingCompaction = new java.util.concurrent.ConcurrentHashMap<>();
     private final AtomicLong rotations = new AtomicLong();
     private final AtomicLong lastRotationMillis = new AtomicLong();
     private final AtomicLong maxRotationMillis = new AtomicLong();
+    private final AtomicLong maxRotationLockMillis = new AtomicLong();
 
     private Object lockFor(int partition) {
         return partitionLocks.computeIfAbsent(partition, k -> new Object());
@@ -133,6 +146,10 @@ public class FileColdStore implements ColdStore {
         synchronized (lockFor(partition)) {
             putLocked(partition, key, value);
         }
+        // A rotation may have sealed a generation; compact it off the
+        // partition lock so readers and writers are never blocked by the
+        // rewrite I/O. Also retries anything a previous put left pending.
+        compactPending(partition);
     }
 
     private void putLocked(int partition, String key, DataVersion value) {
@@ -404,6 +421,15 @@ public class FileColdStore implements ColdStore {
         return maxRotationMillis.get();
     }
 
+    /**
+     * Longest partition-lock hold a rotation took — phase 1 (swap + seal) or
+     * phase 3 (index repoint) — in milliseconds. The phase-2 rewrite runs
+     * off the lock, so this is what rotation costs other readers and writers.
+     */
+    public long maxRotationLockMillis() {
+        return maxRotationLockMillis.get();
+    }
+
     @Override
     public synchronized void close() {
         if (closed) {
@@ -414,6 +440,7 @@ public class FileColdStore implements ColdStore {
         partitions.addAll(generations.keySet());
         partitions.addAll(active.keySet());
         partitions.addAll(index.keySet());
+        partitions.addAll(pendingCompaction.keySet());
         for (final Integer partition : partitions) {
             synchronized (lockFor(partition)) {
                 final Map<Integer, SegmentState> partitionGenerations = generations.remove(partition);
@@ -431,6 +458,7 @@ public class FileColdStore implements ColdStore {
                 active.remove(partition);
                 nextGeneration.remove(partition);
                 index.remove(partition);
+                pendingCompaction.remove(partition);
             }
         }
     }
@@ -466,35 +494,44 @@ public class FileColdStore implements ColdStore {
     }
 
     /**
-     * Compacts only the segment being rotated: live records indexed to
-     * {@code old}'s generation are rewritten into fresh generations and
-     * {@code old} is deleted; other generations are untouched. The live
+     * Rotation phase 1, under the partition lock: roll to a fresh active
+     * segment and seal the filled one. Compaction is per segment, not per
+     * partition: live records indexed to {@code old}'s generation are
+     * rewritten into fresh generations off the lock ({@link #compactPending}),
+     * then {@code old} is retired; other generations are untouched. The live
      * set is packed across as many generations as needed to stay under
      * {@code maxSegmentBytes} each (one oversized record alone), so a
      * partition whose live set exceeds the cap still only rotates the
      * segment that filled — rewriting the whole live set on every append
-     * was the rotation storm the 256 MB stress run exposed. A segment
-     * whose bytes are all still live just rolls to a fresh generation.
+     * was the rotation storm the 256 MB stress run exposed. A segment whose
+     * bytes are all still live just rolls to a fresh generation.
      */
     private SegmentState rotate(int partition, SegmentState old) {
         final long started = System.nanoTime();
         try {
-            return rotateInternal(partition, old);
+            final SegmentState fresh = createSegment(partition, allocateGeneration(partition));
+            active.put(partition, fresh);
+            if (!allLive(partition, old)) {
+                // Seal `old`: appends move to `fresh`, so no new index entry
+                // can point at `old`; off-lock compaction reclaims it. Until
+                // the repoint lands, `old` stays readable through its index
+                // entries, so concurrent reads never miss live data.
+                pendingCompaction.computeIfAbsent(partition, p -> new ArrayList<>()).add(old);
+            }
+            return fresh;
         } finally {
             final long durationMillis = (System.nanoTime() - started) / 1_000_000L;
             rotations.incrementAndGet();
             lastRotationMillis.set(durationMillis);
             maxRotationMillis.accumulateAndGet(durationMillis, Math::max);
+            maxRotationLockMillis.accumulateAndGet(durationMillis, Math::max);
         }
     }
 
-    private SegmentState rotateInternal(int partition, SegmentState old) {
-        final Map<String, IndexEntry> partitionIndex = index.get(partition);
-        // All-live fast path: when every byte past the header is still
-        // indexed, there is nothing to reclaim — rewriting the segment
-        // would double the I/O for no benefit and hold the partition lock
-        // for seconds. Just roll to a fresh generation.
+    /** Whether every byte past the header of {@code old} is still indexed. */
+    private boolean allLive(int partition, SegmentState old) {
         long liveBytes = 0L;
+        final Map<String, IndexEntry> partitionIndex = index.get(partition);
         if (partitionIndex != null) {
             for (final IndexEntry entry : partitionIndex.values()) {
                 if (entry.generation() == old.generation) {
@@ -502,80 +539,219 @@ public class FileColdStore implements ColdStore {
                 }
             }
         }
-        if (liveBytes + HEADER_LENGTH >= old.size) {
-            final SegmentState fresh = createSegment(partition, allocateGeneration(partition));
-            active.put(partition, fresh);
-            return fresh;
-        }
-        final List<Encoded> live = new ArrayList<>();
-        if (partitionIndex != null) {
-            for (final Map.Entry<String, IndexEntry> entry : new ArrayList<>(partitionIndex.entrySet())) {
-                if (entry.getValue().generation() != old.generation) {
-                    continue;
+        return liveBytes + HEADER_LENGTH >= old.size;
+    }
+
+    /**
+     * Drains the sealed generations awaiting compaction: each one's live
+     * records are rewritten off the partition lock, then the index is
+     * repointed under a brief hold. A generation that fails to rewrite stays
+     * pending for a later put to retry — its records remain readable through
+     * the sealed generation until then, so no acknowledged read is lost.
+     */
+    private void compactPending(int partition) {
+        while (true) {
+            final List<SegmentState> batch;
+            synchronized (lockFor(partition)) {
+                if (closed) {
+                    return;
                 }
-                readRecord(old.channel, entry.getKey(), entry.getValue())
-                        .filter(value -> !value.isExpired(clock.millis()))
-                        .ifPresent(value -> live.add(new Encoded(entry.getKey(), value, encodeRecord(entry.getKey(), value))));
+                final List<SegmentState> pending = pendingCompaction.get(partition);
+                if (pending == null || pending.isEmpty()) {
+                    return;
+                }
+                batch = new ArrayList<>(pending);
+                pending.clear();
+            }
+            int i = 0;
+            for (; i < batch.size(); i++) {
+                try {
+                    compactSealedGeneration(partition, batch.get(i));
+                } catch (RuntimeException failure) {
+                    LOGGER.warn("Cold compaction failed for a sealed segment of partition {}; "
+                            + "a later put will retry", partition, failure);
+                    break;
+                }
+            }
+            if (i == batch.size()) {
+                continue; // drained; re-check in case another put sealed more
+            }
+            synchronized (lockFor(partition)) {
+                final List<SegmentState> pending =
+                        pendingCompaction.computeIfAbsent(partition, p -> new ArrayList<>());
+                for (; i < batch.size(); i++) {
+                    pending.add(batch.get(i));
+                }
+            }
+            return;
+        }
+    }
+
+    /**
+     * Compacts one sealed generation: phase 2 rewrites its live records into
+     * fresh generations off the partition lock; phase 3 repoints the index
+     * and retires the sealed generation under a brief hold.
+     */
+    private void compactSealedGeneration(int partition, SegmentState sealed) {
+        // Phase 2a, brief lock: snapshot the index entries pointing at the
+        // sealed generation. Phase 1 stopped appends to it, so this set only
+        // shrinks (invalidations, expiry sweeps) — stable enough to decode
+        // off the lock.
+        final List<Map.Entry<String, IndexEntry>> snapshot = new ArrayList<>();
+        synchronized (lockFor(partition)) {
+            final Map<String, IndexEntry> partitionIndex = index.get(partition);
+            if (partitionIndex != null) {
+                for (final Map.Entry<String, IndexEntry> entry : new ArrayList<>(partitionIndex.entrySet())) {
+                    if (entry.getValue().generation() == sealed.generation) {
+                        snapshot.add(entry);
+                    }
+                }
             }
         }
-        final List<List<Encoded>> packs = new ArrayList<>();
-        List<Encoded> current = new ArrayList<>();
-        long currentSize = HEADER_LENGTH;
-        for (final Encoded encoded : live) {
-            if (!current.isEmpty() && currentSize + encoded.record().length > maxSegmentBytes) {
-                packs.add(current);
-                current = new ArrayList<>();
-                currentSize = HEADER_LENGTH;
-            }
-            current.add(encoded);
-            currentSize += encoded.record().length;
-        }
-        if (!current.isEmpty() || packs.isEmpty()) {
-            packs.add(current);
+        // Phase 2b, off the lock: decode, drop expired, re-encode, and pack
+        // the live records into fresh generations. Positioned reads on the
+        // sealed channel are thread-safe; nothing here holds the lock.
+        final List<Encoded> live = new ArrayList<>();
+        for (final Map.Entry<String, IndexEntry> entry : snapshot) {
+            readRecord(sealed.channel, entry.getKey(), entry.getValue())
+                    .filter(value -> !value.isExpired(clock.millis()))
+                    .ifPresent(value -> live.add(new Encoded(entry.getKey(), value,
+                            encodeRecord(entry.getKey(), value))));
         }
         final List<SegmentState> written = new ArrayList<>();
         final Map<String, IndexEntry> rebuilt = new HashMap<>();
-        try {
-            for (final List<Encoded> pack : packs) {
-                final int generation = allocateGeneration(partition);
-                final Map<String, IndexEntry> packIndex = new HashMap<>();
-                final SegmentState state = writeGeneration(partition, generation, pack, packIndex);
-                written.add(state);
-                rebuilt.putAll(packIndex);
+        if (!live.isEmpty()) {
+            final List<List<Encoded>> packs = new ArrayList<>();
+            List<Encoded> current = new ArrayList<>();
+            long currentSize = HEADER_LENGTH;
+            for (final Encoded encoded : live) {
+                if (!current.isEmpty() && currentSize + encoded.record().length > maxSegmentBytes) {
+                    packs.add(current);
+                    current = new ArrayList<>();
+                    currentSize = HEADER_LENGTH;
+                }
+                current.add(encoded);
+                currentSize += encoded.record().length;
             }
-        } catch (RuntimeException failure) {
-            for (final SegmentState state : written) {
+            if (!current.isEmpty() || packs.isEmpty()) {
+                packs.add(current);
+            }
+            try {
+                for (final List<Encoded> pack : packs) {
+                    final int generation = allocateGeneration(partition);
+                    final Map<String, IndexEntry> packIndex = new HashMap<>();
+                    final SegmentState state = writeGeneration(partition, generation, pack, packIndex);
+                    written.add(state);
+                    rebuilt.putAll(packIndex);
+                }
+            } catch (RuntimeException failure) {
+                for (final SegmentState state : written) {
+                    try {
+                        state.channel.close();
+                    } catch (IOException ignore) {
+                        // Best-effort cleanup of a half-written set; the
+                        // sealed generation stays live and pending.
+                    }
+                    deleteQuietly(state.file);
+                }
+                throw failure;
+            }
+        }
+        // Phase 3, brief lock: repoint the index, then retire the sealed
+        // generation. A key overwritten while compaction was off the lock now
+        // indexes the fresh active generation — the repoint skips it, so the
+        // newer value always wins.
+        final long started = System.nanoTime();
+        try {
+            synchronized (lockFor(partition)) {
+                if (closed) {
+                    for (final SegmentState state : written) {
+                        try {
+                            state.channel.close();
+                        } catch (IOException ignore) {
+                            // The store is closing; its files are discarded on next open.
+                        }
+                        deleteQuietly(state.file);
+                    }
+                    return;
+                }
+                final Map<String, IndexEntry> partitionIndex = index.get(partition);
+                if (partitionIndex != null) {
+                    for (final Map.Entry<String, IndexEntry> entry : rebuilt.entrySet()) {
+                        final IndexEntry current = partitionIndex.get(entry.getKey());
+                        if (current != null && current.generation() == sealed.generation) {
+                            partitionIndex.put(entry.getKey(), entry.getValue());
+                        }
+                    }
+                    // Live records of `sealed` that expired or failed to decode
+                    // drop out with the generation.
+                    partitionIndex.values().removeIf(entry -> entry.generation() == sealed.generation);
+                }
+                final Map<Integer, SegmentState> partitionGenerations = generations.get(partition);
+                if (partitionGenerations != null) {
+                    partitionGenerations.remove(sealed.generation);
+                    for (final SegmentState state : written) {
+                        partitionGenerations.put(state.generation, state);
+                    }
+                }
+                if (sealed.channel.isOpen()) {
+                    try {
+                        sealed.channel.close();
+                    } catch (IOException e) {
+                        LOGGER.warn("Failed to close compacted cold segment {}", sealed.file, e);
+                    }
+                }
+                deleteQuietly(sealed.file);
+                reapUnreferencedGenerations(partition);
+            }
+        } finally {
+            maxRotationLockMillis.accumulateAndGet((System.nanoTime() - started) / 1_000_000L, Math::max);
+        }
+    }
+
+    /**
+     * Drops generations no index entry references any more — under overwrite
+     * churn a pack is orphaned the rotation after it is written, and without
+     * this the cold directory would grow with total appends instead of the
+     * live set. The active generation stays even when empty: a failed append
+     * can leave it unreferenced, and retiring it would break the write path.
+     * Caller holds the partition lock.
+     */
+    private void reapUnreferencedGenerations(int partition) {
+        final Map<String, IndexEntry> partitionIndex = index.get(partition);
+        final java.util.Set<Integer> referenced = new java.util.HashSet<>();
+        if (partitionIndex != null) {
+            for (final IndexEntry entry : partitionIndex.values()) {
+                referenced.add(entry.generation());
+            }
+        }
+        final Map<Integer, SegmentState> partitionGenerations = generations.get(partition);
+        if (partitionGenerations == null) {
+            return;
+        }
+        final SegmentState currentActive = active.get(partition);
+        final int activeGeneration = currentActive == null ? -1 : currentActive.generation;
+        final Iterator<Map.Entry<Integer, SegmentState>> iterator = partitionGenerations.entrySet().iterator();
+        while (iterator.hasNext()) {
+            final Map.Entry<Integer, SegmentState> candidate = iterator.next();
+            if (candidate.getKey() == activeGeneration || referenced.contains(candidate.getKey())) {
+                continue;
+            }
+            final SegmentState state = candidate.getValue();
+            if (state.channel.isOpen()) {
                 try {
                     state.channel.close();
-                } catch (IOException ignore) {
-                    // Best-effort cleanup of a half-rotated set; old segment stays live.
+                } catch (IOException e) {
+                    LOGGER.warn("Failed to close unreferenced cold segment {}", state.file, e);
                 }
-                deleteQuietly(state.file);
             }
-            throw failure;
-        }
-        try {
-            old.channel.close();
-        } catch (IOException e) {
-            LOGGER.warn("Failed to close rotated-out cold segment {}", old.file, e);
-        }
-        deleteQuietly(old.file);
-        final Map<Integer, SegmentState> partitionGenerations =
-                generations.computeIfAbsent(partition, p -> new HashMap<>());
-        partitionGenerations.remove(old.generation);
-        for (final SegmentState state : written) {
-            partitionGenerations.put(state.generation, state);
-        }
-        final SegmentState next = written.get(written.size() - 1);
-        active.put(partition, next);
-        if (partitionIndex != null) {
-            for (final Map.Entry<String, IndexEntry> entry : rebuilt.entrySet()) {
-                partitionIndex.put(entry.getKey(), entry.getValue());
+            deleteQuietly(state.file);
+            iterator.remove();
+            final List<SegmentState> pending = pendingCompaction.get(partition);
+            if (pending != null) {
+                pending.removeIf(segment -> segment.generation == state.generation);
             }
-            // Live records of `old` that failed to decode or expired drop out.
-            partitionIndex.values().removeIf(entry -> entry.generation() == old.generation);
         }
-        return next;
     }
 
     private int allocateGeneration(int partition) {

@@ -410,13 +410,15 @@ public final class NodeMain {
             try {
                 LOGGER.info("hot/cold telemetry: hot={} entries ({} bytes), cold={} entries, "
                                 + "demotions={}, passes={}, maxPass={} ms, maxQueue={}, flushFailures={}, "
-                                + "rotations={}, maxRotation={} ms, maxCapture={} ms, maxColdCapture={} ms, "
+                                + "rotations={}, maxRotation={} ms, maxRotationLock={} ms, "
+                                + "maxCapture={} ms, maxColdCapture={} ms, "
                                 + "watermarkAttempts={}, watermarkHits={}, watermarkFallbacks={}, "
                                 + "maxInstall={} ms, maxInstallCommit={} ms",
                         tiered.hotEntryCount(), tiered.hotBytes(), tiered.coldEntryCount(),
                         demoter.demotions(), demoter.passes(), demoter.maxPassDurationMillis(),
                         demoter.maxQueueDepth(), demoter.flushFailures(),
                         fileColdStore.rotations(), fileColdStore.maxRotationMillis(),
+                        fileColdStore.maxRotationLockMillis(),
                         tiered.maxCaptureMillis(), tiered.maxColdCaptureMillis(),
                         tiered.watermarkCaptureAttempts(), tiered.watermarkCaptureHits(),
                         tiered.watermarkCaptureFallbacks(),

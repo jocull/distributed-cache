@@ -183,3 +183,14 @@ the endurance runs, `maxCapture` was 851 ms. Two-phase rotation
 same reason: it changes the index-swap atomicity the rotation
 currently gets for free, for a stall that only manifests at
 non-deployable volumes.
+
+**Annotated 2026-12-31:** the two-phase rotation was later
+implemented as P5 (`SNAPSHOT-CAPTURE-REDESIGN.md` §4), user-approved
+after that scope doc postdated this rejection. The index-swap
+atomicity concern is addressed rather than traded away: the swap is
+generation-guarded (a repoint only repoints entries still pointing at
+the sealed generation; overwrites during the window move entries to
+the fresh active generation and win), the sealed generation stays
+readable until the repoint lands, and a phase-3 reap keeps the cold
+directory bounded under overwrite churn. Capture stayed coupled (the
+decision above stands); P5 caps the rotation lock-holds independently.

@@ -1,12 +1,12 @@
 # Lock-light, background snapshot capture — scope
 
-**Status: scoped 2026-12-30, not implemented.** Follow-up to the
+**Status: P1–P5 implemented 2026-12-31.** Follow-up to the
 pressure campaign's 106 s stall attribution
 (`HOT-COLD-PRESSURE-2026-12-30.md`): capture cost is cold decode
 under the `PartitionMap` monitor (10,991 of 10,995 ms at 1 GB), and
 capture also runs on the leader's single raft executor. This document
-scopes a redesign that moves capture off the hot path with brief
-locks only. It changes no behavior until a phase lands.
+scoped a redesign that moves capture off the hot path with brief
+locks only. Implementation record: §7.
 
 ## 1. Invariants that must not break
 
@@ -200,3 +200,49 @@ Implement P1 + P2 first: they attack the measured bottleneck
 is mostly plumbing. Do not attempt the whole redesign in one
 change — the BUG-3/G8 history shows capture atomicity failures are
 silent and expensive.
+
+## 7. Implementation record
+
+All five phases landed 2026-12-31, each with tests green:
+
+- **P1** cold `entries()` lock-light — `bdce8e9`. Index snapshot
+  under the partition lock, decode + revalidation outside it; the
+  capture pin (`entries_concurrentWithRotationAndOverwrites_…`)
+  returns exactly the live set.
+- **P2** hot watermark capture — `2dfdceb`, with observability
+  `1cb56fa` and harness `ba315de`, `ce7f903`. Brief-monitor
+  watermark read → unlocked scans → brief-monitor re-check → locked
+  fallback; watermark attempt/hit/fallback counts are reported by
+  `TieredPressureTest`.
+- **P3** background capture thread — `f43f7ca`, re-seal after
+  consumption `2bcc208`, harness `4429ff7`. Sealed
+  (Snapshot, spool) pairs are produced off the raft executor; the
+  compaction and laggard gates consume the newest sealed pair
+  unchanged.
+- **P4** follower staged install — `6a2e752`
+  (`SnapshotStore.saveFrom`, file→file), `3590b68` (build off the
+  monitor, swap partitions briefly, boundary last).
+- Error resilience — `395ca99`: capture and flush-worker threads
+  survive `Error`s.
+- **P5** two-phase rotation — the commit carrying this record.
+  Phase 1 (swap + seal) and phase 3 (generation-guarded repoint of
+  entries still pointing at the sealed generation, plus a reap of
+  generations no index entry references) hold the partition lock;
+  the O(data) rewrite (phase 2) runs off it. The reap is what keeps
+  the cold directory bounded under overwrite churn: without it the
+  directory grew with total appends (+234 files per 5K rounds in a
+  probe); with it, 200K rounds × 64 keys over a 64 KB cap held the
+  file count constant at 2 with bytes oscillating ≤ ~1× cap.
+  `FileColdStoreTest` pins the bound (23/23 green). Telemetry:
+  `maxRotationLockMillis` is the availability metric (phase 1 +
+  phase 3 lock holds); `maxRotationMillis` now measures phase 1
+  only — comparisons against pre-P5 numbers are not like-for-like.
+
+P5 acceptance at 1 GB (`TieredPressureTest`, `-Xmx6g` G1, four
+runs): green — write max 91–169 ms, flushFailures=0, every read
+byte-exact. Rotation lock holds measured 15 ms on a quiet host and
+2.2–4.9 s on the contended shared host, where an interleaved HEAD
+run (whole rotation under the lock) measured 336 ms; wall-clock lock
+holds on this host are dominated by host contention, not by the phase
+split (per-phase GC totals ≤ 2.0 s rule out pauses as the source of
+the multi-second samples).

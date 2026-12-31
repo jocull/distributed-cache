@@ -345,13 +345,14 @@ class TieredPressureTest {
 
             System.out.printf("[tiering-pressure] summary: entries=%d, write max=%.1f ms, "
                             + "demoter passes=%d demotions=%d maxPass=%d ms maxQueue=%d flushFailures=%d, "
-                            + "cold rotations=%d maxRotation=%d ms, map maxCapture=%d ms (cold share %d ms), "
+                            + "cold rotations=%d maxRotation=%d ms maxRotationLock=%d ms, "
+                            + "map maxCapture=%d ms (cold share %d ms), "
                             + "watermarkAttempts=%d watermarkHits=%d watermarkFallbacks=%d%n",
                     expected.size(), Collections.max(writeLatencies) / 1_000_000.0,
                     demoter.passes(), demoter.demotions(), demoter.maxPassDurationMillis(),
                     demoter.maxQueueDepth(), demoter.flushFailures(),
-                    store.rotations(), store.maxRotationMillis(), map.maxCaptureMillis(),
-                    map.maxColdCaptureMillis(),
+                    store.rotations(), store.maxRotationMillis(), store.maxRotationLockMillis(),
+                    map.maxCaptureMillis(), map.maxColdCaptureMillis(),
                     map.watermarkCaptureAttempts(), map.watermarkCaptureHits(),
                     map.watermarkCaptureFallbacks());
             assertTrue(Collections.max(writeLatencies) < 120_000_000_000L, "no write stalled over 120 s");

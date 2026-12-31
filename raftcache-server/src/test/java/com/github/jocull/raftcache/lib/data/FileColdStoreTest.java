@@ -360,6 +360,34 @@ class FileColdStoreTest {
         }
     }
 
+    @Test
+    void overwriteChurn_keepsTheColdDirectoryBounded(@TempDir Path dir) throws IOException {
+        // Regression: two-phase rotation must not let the cold directory grow
+        // with total appends. Under pure overwrite churn every pack generation
+        // is orphaned the rotation after it is written; the phase-3 reap has
+        // to reclaim it, or the file count climbs linearly with the churn.
+        final long cap = 64L * 1024L;
+        try (FileColdStore store = new FileColdStore(dir, cap)) {
+            final int keys = 64;
+            final int rounds = 10_000;
+            for (int round = 1; round <= rounds; round++) {
+                for (int k = 0; k < keys; k++) {
+                    store.put(0, "k" + k, value(round, "data", new byte[]{(byte) round}));
+                }
+            }
+            final List<Path> files = segmentFiles(dir);
+            assertTrue(files.size() <= 16, "overwrite churn must not accumulate segments, got " + files.size());
+            long bytes = 0;
+            for (final Path file : files) {
+                bytes += Files.size(file);
+            }
+            assertTrue(bytes <= 8 * cap, "cold directory must stay near the cap under churn: " + bytes);
+            for (int k = 0; k < keys; k++) {
+                assertEquals(rounds, store.get(0, "k" + k).orElseThrow().getVersion());
+            }
+        }
+    }
+
     private static byte[] filled(int length, byte fill) {
         final byte[] bytes = new byte[length];
         Arrays.fill(bytes, fill);
