@@ -167,7 +167,35 @@ Single runs on a shared host — run-to-run churn variance is larger than
 the p50s (which sit at 0.00 ms in every phase), but the tail and
 rotation-lock deltas are consistent with the lock-topology change.
 
-(to be filled in: Jepsen runs)
+Jepsen `large-values` (2026-12-31, tree at C1+C2 `dc536c4`, tiering
+overlay, 5 nodes / 320 MB heaps / 40 MB hot budget, 128 KB payloads,
+`RAFT_JEPSEN_PAYLOAD_BYTES=131072`): **GREEN** —
+`:linearizability :valid? true` on all 20 keys; 297 data completions
+(158 read / 139 write), 0 `:fail`, 0 `:info`; throughput 1.60 ops/s;
+read p50 141.6 ms / p99 1.19 s / p999 1.40 s; write p50 12.6 s /
+p99 21.0 s. Raw history: `jepsen/jepsen-data/large-values/` (gitignored).
+
+Jepsen `large-endurance` (2026-12-31, tree at C1+C2 `dc536c4`, tiering
+overlay, 384 keys × 128 KB = 48 MB live state over the 40 MB hot budget,
+20 ops/s target, 30 nemesis cycles with 75 s holds, 3635 s): **GREEN** —
+WGL `:valid? true` overall and per key; 3,146 data completions (1,519
+read ok / 33 info; 1,523 write ok / 71 info), 0 `:fail`; throughput 0.87
+ops/s; 69 nemesis ops. Read p50 245 ms / p99 25.2 s / p999 34.2 s;
+write p50 13.2 s / p99 47.8 s. Final per-node hot/cold telemetry:
+cold=364 entries and flushFailures=0 on all five nodes; rotations 0–4.
+Observations, none C1/C2-shaped: one node's max rotation lock hold 13.5 s
+(the C4 residual class — C1/C2 only remove monitor waiters, there is no
+mechanism by which they lengthen a hold; the host has a documented
+106 s-stall history, HOT-COLD-PRESSURE-2026-12-30.md), max capture 34.3
+s (the documented capture residual — whole-state `byte[]` under the map
+monitor), and 7 snapshot-capture OOM lines on two nodes (the documented
+`serializeSnapshotPayload` behavior; the append fallback stayed intact).
+Raw history: `jepsen/jepsen-data/large-endurance/` (gitignored).
+
+Completion counts vary run-to-run on this shared host (2,835 / 3,146 /
+4,573 across the three most recent large-endurance runs) — 0 `:fail` and
+`:valid? true` in all of them; the latency percentiles above are this
+run's, not a trend.
 
 One flake observed during the first C1 full-suite run (828/829):
 `CacheVerbsScanStormTest`'s "no spurious election" bar failed once under
