@@ -55,6 +55,14 @@ mutation of the map.
   the lock), phase 3 repoint, and the `allLive` scan are O(index) work under
   the monitor per rotation. P5 (`9723e07`) already moved the rewrite I/O
   off-lock; what remains is small and bounded — recorded, not fixed.
+- **C5 (2027-01-01): demotion pass off the `PartitionMap` monitor.** The
+  measured telemetry of the 2026-12-31/2027-01-01 endurance runs put
+  demotion passes at 4.7–18 s (`maxPass`): the pass thread acquired the map
+  monitor ~160×/pass (`beginDemote` per candidate) and queued behind apply —
+  and apply queued behind the pass. `beginDemote` now registers the pending
+  flush through a CHM `putIfAbsent` with no monitor at all (§8). The
+  demote-vs-write ordering was never the monitor's job: the version guards in
+  `completeDemote`/`setData` carry it either way.
 
 ## 3. C1 — lock-light `get`
 
@@ -109,11 +117,15 @@ absent, not V1). C2 removes the cold-store lock, not the engine monitor hold.
 These stay coupled by design or by contract; C1/C2 remove the *cold-store*
 lock from them, but the `PartitionMap` monitor is still held across the work:
 
-- `beginDemote` (`PartitionMap`:321) → `coldStore.put` (:350): the
-  flush-on-evict contract requires `put` to return before the hot copy is
-  dropped, so the append (and any rotation) happens under the engine monitor.
-  Lock-free appends (C3) would shrink this but not remove it — the monitor
-  hold is the contract, not the lock.
+- ~~`beginDemote` (`PartitionMap`:321)~~ — **moved off the monitor by C5
+  (§8)**: the pending-flush registration is a CHM `putIfAbsent`, and the
+  demote-vs-write ordering is the version guards in `completeDemote` /
+  `setData`, which hold with or without the monitor. What remains on the
+  demote path under the monitor is `completeDemote`'s decide block (the G8
+  check-then-remove against `setData`) — brief holds, kept by contract.
+  Lock-free appends (C3) would still shrink the cold-store-side lock behind
+  `flushCold`, but that lock is per cold partition and off the engine monitor
+  already (P4); it gates flush workers, not apply.
 - `deleteData` (:482): `coldStore.get(...).isPresent()` inside the monitor —
   a positioned read of engine-mutation traffic. After C1 it no longer waits
   on the cold lock, but the disk read itself is still under the monitor. The
@@ -206,3 +218,121 @@ in the confirmation run (829/829). Recorded, not investigated — a repeat
 would earn its own postmortem.
 
 Full module suite at C1: 829/829 (confirmation run).
+## 8. C5 — demotion pass off the `PartitionMap` monitor (2027-01-01)
+
+### 8.1 What the endurance telemetry showed
+
+A `large-endurance` re-run (2026-12-31 21:02, killed mid-run at 21:58 by a
+harness restart; node logs + client history captured) plus the completed
+2026-12-31 run gave the first client-vs-node correlation of the tiering
+path, both timelines on wall clock:
+
+- **Client-observed write latency is flat across node-event contexts**:
+  p50 12.4 s (quiet) / 12.6 s (node down) / 12.9 s (down+catch-up) /
+  13.4 s (catch-up). Kills, restarts, and follower population do not move
+  the write p50 — the dominant term is steady-state saturation (20 ops/s
+  offered vs ~0.9 ops/s capacity), not node events. Reads stayed fast
+  (p50 84–176 ms in every context): C1/C2 took the read path off the
+  monitor and it shows.
+- **The client view is censored at its own 10 s request timeout**: zero
+  `:ok` writes under 5 s, dominant mass 13–15 s (one 10 s abandonment +
+  the idempotent retry). Server-side write stalls longer than 10 s are
+  invisible from the client; the node telemetry is the only window.
+- **Node-side holds were seconds, repeatedly**: `maxPass` 4.7–18 s on all
+  five nodes, `maxCapture` to 43.6 s (the documented snapshot-capture
+  residual — whole-state `byte[]` under the map monitor, not cold-store),
+  `maxRotationLock` to 24.5 s (C4, host-stall class). `flushFailures=0`
+  throughout.
+- **The 12,973 "no sealed background capture covers it yet" WARNs are the
+  saturation signature of the compaction gate, not a fault**: they arrive in
+  two bursts on the busy leaders (node5: 3,153 at 02:17–02:18 UTC, 2,204
+  at the kill minute), at the commit rate (~30/s during a burst). Under
+  sustained saturation every capture boundary is born behind the committed
+  point (committed advances while the capture runs), so the gate never
+  closes: each committed update logs the WARN and re-triggers a capture.
+  Each burst ends with exactly one successful compaction when the offered
+  load drops and a boundary finally covers committed. The log grows by the
+  burst size meanwhile — the RC8-class "log grows unbounded under load"
+  shape, in the documented snapshot-capture residual (whole-state capture
+  under the map monitor), not the cold-store path. Recorded, not fixed.
+- **The hot tier sits at ~20 entries (~2.6 MB) under this workload, far
+  below the 40 MB budget**: 384 keys at ~0.9 ops/s means ~440 s between
+  touches per key, so the overlay's 30 s idle policy (`idleSeconds`) is the
+  effective eviction rule and the watermark/budget never trips. Consequence,
+  by design: every write eventually demotes — the cold path *is* the write
+  path here, which is what makes C3/C4 worth doing eventually.
+
+### 8.2 The fix
+
+`maxPass` localized to the demotion pass thread: `beginDemote` was
+`synchronized` on the `PartitionMap` monitor — the same monitor `setData`
+(live writes), `deleteData`/`expireData`/`persistData`, and the capture
+blocks take. A pass acquired it ~160× (one per candidate) and queued
+behind apply; apply queued behind the pass.
+
+- `pendingFlushes`: `HashMap` → `ConcurrentHashMap`.
+- `beginDemote`: no monitor. The pending registration is a CHM
+  `putIfAbsent` (one flush in flight per key — the same contract the
+  monitor gave); the hot read is the KeyMap's own brief lock.
+- Demote-vs-write ordering is unchanged and was never the monitor's job:
+  `setData` clears the pending registration and invalidates cold under its
+  monitor hold; `completeDemote` drops the hot copy only on a version
+  match and reaps a stale cold copy via `invalidateIfVersion`. Every
+  beginDemote/setData/completeDemote interleaving lands on a version guard.
+- `completeDemote` stays `synchronized`: its check-then-remove must be
+  atomic against `setData` (G8). It holds briefly.
+
+### 8.3 Verification
+
+- Targeted: `HotTierDemoterAsyncTest` (8), `HotTierDemoterTest` (10),
+  `PartitionMapTieringTest` (15, incl. the resurrection regression),
+  `FileColdStoreTest` (24, incl. the put/invalidate/get churn test),
+  `PartitionMapTest` (28) — all green.
+- Full module suite (`mvn test -pl raftcache-server -am`): 827 tests,
+  0 failures, 0 errors — same count as the C1 verification run.
+- Jepsen `large-endurance` rerun (2027-01-01 02:20, tree at C5 `35cf80a`,
+  tiering overlay, 384 keys × 128 KB, 20 ops/s target, 35 nemesis ops,
+  3605 s): **GREEN** — WGL `:valid? true` on all 384 keys, `:failures []`;
+  2,317 data completions (1,041 read ok / 97 info; 1,053 write ok /
+  126 info), 0 `:fail`; throughput 0.64 ops/s; write p50 13.0 s (the same
+  13–15 s saturation mass as every prior run), read p50 232 ms.
+  Raw history: `jepsen/jepsen-data/large-endurance/` (gitignored).
+- **Attribution honesty**: this run landed in a markedly worse heap-pressure
+  regime than the 2026-12-31 runs — full GCs 3,826 vs 506 (node5: 1,778
+  full GCs, 47 s of pauses vs 6 s), capture-OOM lines 49 vs 8, and
+  `maxCapture` — a path C5 does not touch — 2–4× worse (91.8 s vs 43.6 s
+  max). The wall-clock holds are regime-dominated at 320 MB heaps with 48 MB
+  of live state and whole-state capture every 10 s; a single run pair cannot
+  attribute hold deltas to a lock-topology change. What C5 demonstrably did:
+  the demotion pass path now holds no `PartitionMap` monitor at all
+  (`hotCandidates` + CHM `putIfAbsent` + queue offer), verified by code and
+  the targeted churn/regression tests, with consistency invariants intact
+  (WGL valid, 0 fail). Clean before/after hold measurement needs either a
+  regime that does not thrash (larger heap / lower offered load) or several
+  samples per state.
+
+### 8.4 What remains, and what it can buy
+
+After C1/C2/C5, every client-facing cold path is lock-free or off the
+engine monitor: cold `get` (C1), cold invalidation (C2), the demotion pass
+(C5). The write request path (`setData` → hot tier + lock-free cold
+invalidate) touches no cold-store lock at all; the remaining cold-lock work
+— `put`'s append (C3) and the rotation/compaction holds (C4) — runs on the
+flush-worker/background path only, so it cannot move client request latency.
+The two constraints that do move it, both outside the cold-store lock
+topology:
+
+1. **Offered-load saturation**: 20 ops/s offered against ~0.6–0.9 ops/s
+   capacity pins the client view at its own 10 s request timeout + idempotent
+   retry (write p50 flat ~13 s in every run and every node-event context,
+   zero `:ok` writes under 5 s). No lock fix changes this; only capacity or
+   offered load does.
+2. **Heap regime**: 320 MB heaps holding 48 MB of live state plus whole-state
+   capture serialization every 10 s sit at the G1 edge — the validation run
+   full-GC'd 7.5× more than the previous night's (3,826 vs 506; 134 s vs 21
+   s of pauses), and every wall-clock hold (maxPass, maxCapture, the
+   no-sealed-pair WARN bursts, capture-OOM lines) stretched with it,
+   including the paths no lock change touched. The capture path (whole-state
+   `byte[]` under the map monitor) is the documented residual that drives
+   this regime; it is a deliberate decision, recorded in
+   `design/SNAPSHOT-CAPTURE-REDESIGN.md`, not a cold-store bug.
