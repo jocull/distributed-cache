@@ -34,8 +34,11 @@ public class PartitionMap {
     private final ColdStore coldStore;
     // P4: keys with a flush in flight (key -> version being flushed). Any
     // mutation clears the entry, so a late flush completion can tell the
-    // hot copy moved on and must not drop it. Guarded by this monitor.
-    private final Map<String, Long> pendingFlushes = new HashMap<>();
+    // hot copy moved on and must not drop it. A CHM, not the map monitor:
+    // beginDemote stays off the monitor so a demotion pass never queues
+    // behind apply; the demote-vs-write ordering is the version guards in
+    // completeDemote/setData, which hold either way.
+    private final Map<String, Long> pendingFlushes = new java.util.concurrent.ConcurrentHashMap<>();
     private final AtomicLong promotions = new AtomicLong();
     private final AtomicLong lastCaptureMillis = new AtomicLong();
     private final AtomicLong maxCaptureMillis = new AtomicLong();
@@ -317,19 +320,27 @@ public class PartitionMap {
      * {@link #flushCold} (off this monitor) and finishes with
      * {@link #completeDemote}. Empty when untiered, absent, expired, or a
      * flush for the key is already in flight.
+     *
+     * <p>Deliberately NOT on the map monitor: the pending registration is a
+     * CHM {@code putIfAbsent}, so a demotion pass never queues behind apply
+     * (and apply never behind the pass). The demote-vs-write ordering lives
+     * in the version guards of {@link #completeDemote} and {@link #setData},
+     * which hold with or without this monitor.
      */
-    public synchronized Optional<DataVersion> beginDemote(String key) {
+    public Optional<DataVersion> beginDemote(String key) {
         if (coldStore == null) {
             return Optional.empty();
         }
         if (key == null) {
             throw new IllegalArgumentException("key must not be null");
         }
-        if (pendingFlushes.containsKey(key)) {
+        final Optional<DataVersion> hot = partitionMap.get(getPartitionForKey(key)).getEntry(key);
+        if (hot.isEmpty()) {
             return Optional.empty();
         }
-        final Optional<DataVersion> hot = partitionMap.get(getPartitionForKey(key)).getEntry(key);
-        hot.ifPresent(value -> pendingFlushes.put(key, value.getVersion()));
+        if (pendingFlushes.putIfAbsent(key, hot.get().getVersion()) != null) {
+            return Optional.empty();
+        }
         return hot;
     }
 
