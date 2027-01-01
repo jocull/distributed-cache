@@ -412,6 +412,8 @@ public final class NodeMain {
                                 + "demotions={}, passes={}, maxPass={} ms, maxQueue={}, flushFailures={}, "
                                 + "rotations={}, maxRotation={} ms, maxRotationLock={} ms, "
                                 + "maxCapture={} ms, maxColdCapture={} ms, "
+                                + "coldCacheHits={}, coldCacheMisses={}, coldCacheEvictions={}, "
+                                + "coldCacheBytes={}, coldCacheMax={}, "
                                 + "watermarkAttempts={}, watermarkHits={}, watermarkFallbacks={}, "
                                 + "maxInstall={} ms, maxInstallCommit={} ms",
                         tiered.hotEntryCount(), tiered.hotBytes(), tiered.coldEntryCount(),
@@ -420,6 +422,9 @@ public final class NodeMain {
                         fileColdStore.rotations(), fileColdStore.maxRotationMillis(),
                         fileColdStore.maxRotationLockMillis(),
                         tiered.maxCaptureMillis(), tiered.maxColdCaptureMillis(),
+                        fileColdStore.decodedCacheHits(), fileColdStore.decodedCacheMisses(),
+                        fileColdStore.decodedCacheEvictions(),
+                        fileColdStore.decodedCacheBytes(), fileColdStore.decodedCacheMaxBytes(),
                         tiered.watermarkCaptureAttempts(), tiered.watermarkCaptureHits(),
                         tiered.watermarkCaptureFallbacks(),
                         tiered.maxInstallMillis(), tiered.maxInstallCommitMillis());

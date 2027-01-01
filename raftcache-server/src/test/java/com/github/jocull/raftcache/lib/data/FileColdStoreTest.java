@@ -1,5 +1,6 @@
 package com.github.jocull.raftcache.lib.data;
 
+import com.github.jocull.raftcache.lib.MutableClock;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
@@ -600,5 +601,194 @@ class FileColdStoreTest {
         assertThrows(IllegalStateException.class, () -> store.get(0, "key"));
         assertThrows(IllegalStateException.class, () -> store.put(0, "key", value(1L, "data", new byte[]{1})));
         assertThrows(IllegalStateException.class, store::entryCount);
+    }
+
+    // --- decoded-value cache -------------------------------------------------
+    //
+    // The cache memoizes validated reads: an IndexEntry is immutable, so while the
+    // index points at the same entry the decoded value cannot change. It must be
+    // transparent (identical values), bounded (byte cap), and dropped whenever the
+    // index moves (overwrite, invalidate, sweep).
+
+    private static final String CACHE_MAX_PROPERTY = "cache.coldDecodedCacheMaxBytes";
+
+    private static FileColdStore uncachedStore(Path dir) {
+        return new FileColdStore(dir, 16L * 1024 * 1024, java.time.Clock.systemUTC(), 0L);
+    }
+
+    @Test
+    void decodedCache_repeatedReadsMemoizeTheValidatedValue(@TempDir Path dir) throws IOException {
+        final FileColdStore store = new FileColdStore(dir, 16L * 1024 * 1024,
+                java.time.Clock.systemUTC(), 64L * 1024 * 1024);
+        try (store) {
+            store.put(0, "key", value(1L, "data", new byte[]{1, 2, 3}));
+
+            assertEquals(0L, store.decodedCacheHits(), "nothing cached before the first read");
+            assertDataEquals(value(1L, "data", new byte[]{1, 2, 3}), store.get(0, "key").orElseThrow());
+            assertEquals(0L, store.decodedCacheHits(), "the first read is a miss");
+            assertEquals(1L, store.decodedCacheMisses());
+
+            // The second read is served from the cache: same value, no re-read.
+            assertDataEquals(value(1L, "data", new byte[]{1, 2, 3}), store.get(0, "key").orElseThrow());
+            assertEquals(1L, store.decodedCacheHits());
+            assertEquals(3 + 128, store.decodedCacheBytes(), "payload + per-entry overhead");
+
+            // Memoization semantics: a value cached for an index entry survives
+            // corruption of the segment under that same entry — the cold tier is
+            // not a durability mechanism (it is rebuilt from the Raft log), so
+            // this is not a contract the store promises to police.
+            for (final Path segment : segmentFiles(dir)) {
+                Files.write(segment, new byte[]{9, 9, 9});
+            }
+            assertDataEquals(value(1L, "data", new byte[]{1, 2, 3}), store.get(0, "key").orElseThrow());
+            assertEquals(2L, store.decodedCacheHits());
+        }
+    }
+
+    @Test
+    void decodedCache_overwriteInvalidationAndSweepDropTheStaleValue(@TempDir Path dir) {
+        final FileColdStore store = new FileColdStore(dir, 16L * 1024 * 1024,
+                java.time.Clock.systemUTC(), 64L * 1024 * 1024);
+        try (store) {
+            store.put(0, "key", value(1L, "data", new byte[]{1}));
+            assertDataEquals(value(1L, "data", new byte[]{1}), store.get(0, "key").orElseThrow());
+            assertEquals(0L, store.decodedCacheHits(), "the first read misses");
+            assertDataEquals(value(1L, "data", new byte[]{1}), store.get(0, "key").orElseThrow());
+            assertEquals(1L, store.decodedCacheHits(), "the second read hits");
+
+            // Overwrite: the new index entry is a different tag, so the cached
+            // value is a miss and the new value is served and cached.
+            store.put(0, "key", value(2L, "data", new byte[]{2}));
+            assertDataEquals(value(2L, "data", new byte[]{2}), store.get(0, "key").orElseThrow());
+            assertDataEquals(value(2L, "data", new byte[]{2}), store.get(0, "key").orElseThrow());
+
+            // Invalidation drops the cached value.
+            store.invalidate(0, "key");
+            assertTrue(store.get(0, "key").isEmpty());
+            assertEquals(0L, store.decodedCacheBytes());
+
+            // A version-guarded invalidation does the same.
+            store.put(0, "key", value(3L, "data", new byte[]{3}));
+            store.get(0, "key");
+            assertTrue(store.invalidateIfVersion(0, "key", 3L));
+            assertTrue(store.get(0, "key").isEmpty());
+            assertEquals(0L, store.decodedCacheBytes());
+
+            // invalidateAll clears the whole cache.
+            store.put(0, "key", value(4L, "data", new byte[]{4}));
+            store.get(0, "key");
+            assertTrue(store.decodedCacheBytes() > 0);
+            store.invalidateAll();
+            assertEquals(0L, store.decodedCacheBytes());
+            assertTrue(store.get(0, "key").isEmpty());
+        }
+    }
+
+    @Test
+    void decodedCache_entriesSweepHitsOnTheSecondPass(@TempDir Path dir) {
+        final FileColdStore store = new FileColdStore(dir, 16L * 1024 * 1024,
+                java.time.Clock.systemUTC(), 64L * 1024 * 1024);
+        try (store) {
+            for (int i = 0; i < 16; i++) {
+                store.put(0, "k" + i, value(1L, "data", new byte[]{(byte) i}));
+            }
+
+            final Map<String, DataVersion> first = store.entries(0);
+            assertEquals(16, first.size());
+            assertEquals(0L, store.decodedCacheHits(), "a cold sweep misses everything");
+
+            final Map<String, DataVersion> second = store.entries(0);
+            assertEquals(16, second.size());
+            assertEquals(16L, store.decodedCacheHits(), "the second sweep is all hits");
+            assertEquals(16 * (1 + 128), store.decodedCacheBytes(), "16 cached values, nothing evicted");
+            for (final Map.Entry<String, DataVersion> entry : second.entrySet()) {
+                assertDataEquals(first.get(entry.getKey()), entry.getValue());
+            }
+        }
+    }
+
+    @Test
+    void decodedCache_staysWithinTheByteCap(@TempDir Path dir) {
+        // One cached entry costs payload (3 bytes) + the fixed overhead; cap the
+        // cache at three entries' worth and verify eviction keeps the bound while
+        // every read still returns the right value.
+        final long entryBytes = 3L + 128L;
+        final FileColdStore store = new FileColdStore(dir, 16L * 1024 * 1024,
+                java.time.Clock.systemUTC(), 3 * entryBytes);
+        try (store) {
+            assertEquals(3 * entryBytes, store.decodedCacheMaxBytes());
+            for (int i = 0; i < 8; i++) {
+                store.put(0, "k" + i, value(1L, "data", new byte[]{1, 2, 3}));
+                assertDataEquals(value(1L, "data", new byte[]{1, 2, 3}), store.get(0, "k" + i).orElseThrow());
+                assertTrue(store.decodedCacheBytes() <= 3 * entryBytes,
+                        "the bound holds after reading k" + i + ": " + store.decodedCacheBytes());
+            }
+            assertTrue(store.decodedCacheEvictions() >= 5,
+                    "eight entries through a three-entry cap evict: " + store.decodedCacheEvictions());
+            // Evicted keys re-read from disk correctly (a miss is never wrong).
+            for (int i = 0; i < 8; i++) {
+                assertDataEquals(value(1L, "data", new byte[]{1, 2, 3}), store.get(0, "k" + i).orElseThrow());
+            }
+        }
+    }
+
+    @Test
+    void decodedCache_disabledWhenTheCapIsZero(@TempDir Path dir) {
+        try (final FileColdStore store = uncachedStore(dir)) {
+            store.put(0, "key", value(1L, "data", new byte[]{1, 2, 3}));
+            assertDataEquals(value(1L, "data", new byte[]{1, 2, 3}), store.get(0, "key").orElseThrow());
+            assertDataEquals(value(1L, "data", new byte[]{1, 2, 3}), store.get(0, "key").orElseThrow());
+            assertEquals(0L, store.decodedCacheHits());
+            assertEquals(0L, store.decodedCacheMisses());
+            assertEquals(0L, store.decodedCacheBytes());
+            assertEquals(1, store.entries(0).size());
+            assertEquals(0L, store.decodedCacheHits(), "disabled caching never records a hit");
+        }
+    }
+
+    @Test
+    void decodedCache_sweepExpiredDropsTheCachedValue(@TempDir Path dir) {
+        final MutableClock clock = new MutableClock(java.time.Instant.ofEpochMilli(1_000_000L));
+        final FileColdStore store = new FileColdStore(dir, 16L * 1024 * 1024, clock, 64L * 1024 * 1024);
+        try (store) {
+            store.put(0, "doomed", new DataVersion(Map.of("data", new byte[]{1, 2, 3}), 1L, 2_000_000L));
+
+            // Cached while live...
+            assertDataEquals(new DataVersion(Map.of("data", new byte[]{1, 2, 3}), 1L, 2_000_000L),
+                    store.get(0, "doomed").orElseThrow());
+            assertEquals(3 + 128, store.decodedCacheBytes());
+
+            // ...then expired and swept: the index entry and its cached value
+            // both go, and the byte charge follows.
+            clock.set(java.time.Instant.ofEpochMilli(3_000_000L));
+            assertEquals(1, store.sweepExpired(clock.millis()));
+            assertEquals(0L, store.decodedCacheBytes());
+            assertTrue(store.get(0, "doomed").isEmpty());
+        }
+    }
+
+    @Test
+    void decodedCacheMaxBytes_readFromTheProperty(@TempDir Path dir) {
+        final String previous = System.getProperty(CACHE_MAX_PROPERTY);
+        try {
+            System.setProperty(CACHE_MAX_PROPERTY, "12345");
+            try (final FileColdStore store = new FileColdStore(dir)) {
+                assertEquals(12345L, store.decodedCacheMaxBytes());
+            }
+            System.setProperty(CACHE_MAX_PROPERTY, "not-a-number");
+            try (final FileColdStore store = new FileColdStore(dir)) {
+                assertEquals(64L * 1024 * 1024, store.decodedCacheMaxBytes(), "invalid falls back to the default");
+            }
+            System.clearProperty(CACHE_MAX_PROPERTY);
+            try (final FileColdStore store = new FileColdStore(dir)) {
+                assertEquals(64L * 1024 * 1024, store.decodedCacheMaxBytes());
+            }
+        } finally {
+            if (previous == null) {
+                System.clearProperty(CACHE_MAX_PROPERTY);
+            } else {
+                System.setProperty(CACHE_MAX_PROPERTY, previous);
+            }
+        }
     }
 }

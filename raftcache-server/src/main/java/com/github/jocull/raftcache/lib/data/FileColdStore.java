@@ -72,6 +72,12 @@ public class FileColdStore implements ColdStore {
     private static final byte VERSION = 1;
     private static final int HEADER_LENGTH = MAGIC.length + 1;
     private static final long DEFAULT_MAX_SEGMENT_BYTES = 16L * 1024 * 1024;
+    private static final String DECODED_CACHE_MAX_BYTES_PROPERTY = "cache.coldDecodedCacheMaxBytes";
+    private static final long DEFAULT_DECODED_CACHE_MAX_BYTES = 64L * 1024 * 1024;
+    // Rough per-entry charge on top of the payload bytes: the CacheKey/CachedValue
+    // records, the map node, and the DataVersion shell. The payload dominates, so
+    // an estimate is enough to bound the cache.
+    private static final int CACHE_ENTRY_OVERHEAD_BYTES = 128;
     // Bound on get's re-resolve loop: a closed-channel read means the segment
     // was retired mid-read, and the current index resolves to an open one —
     // the loop converges in a couple of iterations on a live store.
@@ -106,6 +112,27 @@ public class FileColdStore implements ColdStore {
         return partitionLocks.computeIfAbsent(partition, k -> new Object());
     }
 
+    // Memoized validated reads. An IndexEntry is an immutable record, so while
+    // the index maps key -> that same entry the on-disk record cannot have
+    // changed, and the decoded value is identical to what a re-read would
+    // produce: hand out the cached DataVersion instead of re-reading and
+    // re-decoding. Capture sweeps the whole cold store every snapshot interval
+    // (3 payload copies per record read), which is the largest allocator under
+    // saturation; the cache turns those into hits. Bounded by bytes so a
+    // memory-tight device can cap it (0 disables = uncached reads). A tag
+    // mismatch (write, rotation, invalidation) is a miss, so the cache can
+    // never serve a value the index no longer points at. DataVersion is treated
+    // as immutable everywhere (PartitionMap#capture relies on the same), so a
+    // cached value is safe to share.
+    private final long decodedCacheMaxBytes;
+    private final LinkedHashMap<CacheKey, CachedValue> decodedCache =
+            new LinkedHashMap<>(16, 0.75f, true);
+    private final Object decodedCacheLock = new Object();
+    private long decodedCacheBytes;
+    private final AtomicLong decodedCacheHits = new AtomicLong();
+    private final AtomicLong decodedCacheMisses = new AtomicLong();
+    private final AtomicLong decodedCacheEvictions = new AtomicLong();
+
     public FileColdStore(Path directory) {
         this(directory, DEFAULT_MAX_SEGMENT_BYTES, Clock.systemUTC());
     }
@@ -132,6 +159,14 @@ public class FileColdStore implements ColdStore {
      * and its cold store share one injectable clock in tests.
      */
     public FileColdStore(Path directory, long maxSegmentBytes, Clock clock) {
+        this(directory, maxSegmentBytes, clock, decodedCacheMaxBytesFromProperty());
+    }
+
+    /**
+     * Same as the three-argument constructor, but the decoded-value cache bound
+     * is explicit instead of read from {@code cache.coldDecodedCacheMaxBytes}.
+     */
+    FileColdStore(Path directory, long maxSegmentBytes, Clock clock, long decodedCacheMaxBytes) {
         if (directory == null) {
             throw new IllegalArgumentException("directory must not be null");
         }
@@ -139,6 +174,7 @@ public class FileColdStore implements ColdStore {
             throw new IllegalArgumentException("maxSegmentBytes must exceed the segment header length: " + maxSegmentBytes);
         }
         Objects.requireNonNull(clock, "clock must not be null");
+        this.decodedCacheMaxBytes = Math.max(0L, decodedCacheMaxBytes);
         this.directory = directory.toAbsolutePath().normalize();
         this.maxSegmentBytes = maxSegmentBytes;
         this.clock = clock;
@@ -220,6 +256,16 @@ public class FileColdStore implements ColdStore {
                 removeIfIndexedAt(partition, key, entry);
                 return Optional.empty();
             }
+            // Memoized read: the index still points at this exact record, so a
+            // cached value for it is identical to what the disk holds.
+            final DataVersion cached = cacheGet(partition, key, entry);
+            if (cached != null) {
+                if (cached.isExpired(clock.millis())) {
+                    removeIfIndexedAt(partition, key, entry);
+                    return Optional.empty();
+                }
+                return Optional.of(cached);
+            }
             final Optional<DataVersion> decoded;
             try {
                 decoded = readRecordChecked(state.channel, key, entry);
@@ -243,6 +289,7 @@ public class FileColdStore implements ColdStore {
                 removeIfIndexedAt(partition, key, entry);
                 return Optional.empty();
             }
+            cachePut(partition, key, entry, decoded.get());
             return decoded;
         }
     }
@@ -256,6 +303,144 @@ public class FileColdStore implements ColdStore {
         }
     }
 
+    private static long decodedCacheMaxBytesFromProperty() {
+        final String raw = System.getProperty(DECODED_CACHE_MAX_BYTES_PROPERTY, "")
+                .trim();
+        if (raw.isEmpty()) {
+            return DEFAULT_DECODED_CACHE_MAX_BYTES;
+        }
+        try {
+            return Math.max(0L, Long.parseLong(raw));
+        } catch (NumberFormatException e) {
+            LOGGER.warn("Invalid {} '{}'; using the default of {} bytes",
+                    DECODED_CACHE_MAX_BYTES_PROPERTY, raw, DEFAULT_DECODED_CACHE_MAX_BYTES);
+            return DEFAULT_DECODED_CACHE_MAX_BYTES;
+        }
+    }
+
+    private record CacheKey(int partition, String key) {
+    }
+
+    private record CachedValue(IndexEntry tag, DataVersion value, long bytes) {
+    }
+
+    /**
+     * The cached value for {@code key} iff the index still maps it to exactly
+     * {@code tag}; otherwise null (and any stale entry is dropped). A hit means
+     * the on-disk record is unchanged since it was validated, so the value is
+     * identical to a fresh read.
+     */
+    private DataVersion cacheGet(int partition, String key, IndexEntry tag) {
+        if (decodedCacheMaxBytes <= 0L) {
+            return null;
+        }
+        synchronized (decodedCacheLock) {
+            final CachedValue cached = decodedCache.get(new CacheKey(partition, key));
+            if (cached == null) {
+                decodedCacheMisses.incrementAndGet();
+                return null;
+            }
+            if (!cached.tag().equals(tag)) {
+                decodedCacheBytes -= cached.bytes();
+                decodedCache.remove(new CacheKey(partition, key));
+                decodedCacheMisses.incrementAndGet();
+                return null;
+            }
+            decodedCacheHits.incrementAndGet();
+            return cached.value();
+        }
+    }
+
+    private void cachePut(int partition, String key, IndexEntry tag, DataVersion value) {
+        if (decodedCacheMaxBytes <= 0L) {
+            return;
+        }
+        synchronized (decodedCacheLock) {
+            final CacheKey cacheKey = new CacheKey(partition, key);
+            final CachedValue previous = decodedCache.get(cacheKey);
+            final long bytes = decodedValueBytes(value);
+            if (previous != null) {
+                decodedCacheBytes -= previous.bytes();
+            }
+            decodedCache.put(cacheKey, new CachedValue(tag, value, bytes));
+            decodedCacheBytes += bytes;
+            while (decodedCacheBytes > decodedCacheMaxBytes && !decodedCache.isEmpty()) {
+                // accessOrder iteration: eldest first
+                final CacheKey victim = decodedCache.keySet().iterator().next();
+                final CachedValue evicted = decodedCache.remove(victim);
+                if (evicted != null) {
+                    decodedCacheBytes -= evicted.bytes();
+                    decodedCacheEvictions.incrementAndGet();
+                }
+            }
+        }
+    }
+
+    /** Drops the cached value for {@code key}, if any (index-change hygiene). */
+    private void cacheRemove(int partition, String key) {
+        if (decodedCacheMaxBytes <= 0L) {
+            return;
+        }
+        synchronized (decodedCacheLock) {
+            final CachedValue removed = decodedCache.remove(new CacheKey(partition, key));
+            if (removed != null) {
+                decodedCacheBytes -= removed.bytes();
+            }
+        }
+    }
+
+    /** Drops every cached value for {@code partition} (flush hygiene). */
+    private void cacheRemovePartition(int partition) {
+        if (decodedCacheMaxBytes <= 0L) {
+            return;
+        }
+        synchronized (decodedCacheLock) {
+            final var iterator = decodedCache.entrySet().iterator();
+            while (iterator.hasNext()) {
+                final Map.Entry<CacheKey, CachedValue> entry = iterator.next();
+                if (entry.getKey().partition() == partition) {
+                    decodedCacheBytes -= entry.getValue().bytes();
+                    iterator.remove();
+                }
+            }
+        }
+    }
+
+    private static long decodedValueBytes(DataVersion value) {
+        long bytes = CACHE_ENTRY_OVERHEAD_BYTES;
+        for (final byte[] field : value.getData().values()) {
+            bytes += field.length;
+        }
+        return bytes;
+    }
+
+    /** Cache hits (a validated read served without disk I/O). */
+    public long decodedCacheHits() {
+        return decodedCacheHits.get();
+    }
+
+    /** Cache misses, including stale-tag drops. */
+    public long decodedCacheMisses() {
+        return decodedCacheMisses.get();
+    }
+
+    /** Entries evicted to stay within the byte bound. */
+    public long decodedCacheEvictions() {
+        return decodedCacheEvictions.get();
+    }
+
+    /** Bytes currently charged to the decoded-value cache. */
+    public long decodedCacheBytes() {
+        synchronized (decodedCacheLock) {
+            return decodedCacheBytes;
+        }
+    }
+
+    /** The configured cache bound in bytes (0 = caching disabled). */
+    public long decodedCacheMaxBytes() {
+        return decodedCacheMaxBytes;
+    }
+
     @Override
     public void invalidate(int partition, String key) {
         ensureOpen();
@@ -266,6 +451,7 @@ public class FileColdStore implements ColdStore {
         final Map<String, IndexEntry> partitionIndex = index.get(partition);
         if (partitionIndex != null) {
             partitionIndex.remove(key);
+            cacheRemove(partition, key);
         }
     }
 
@@ -286,7 +472,11 @@ public class FileColdStore implements ColdStore {
         }
         // remove(key, value) fails if a concurrent put repointed the entry, so
         // a flush completion can never reap a newer cold copy.
-        return partitionIndex.remove(key, current);
+        final boolean removed = partitionIndex.remove(key, current);
+        if (removed) {
+            cacheRemove(partition, key);
+        }
+        return removed;
     }
 
     @Override
@@ -308,6 +498,7 @@ public class FileColdStore implements ColdStore {
             synchronized (lockFor(partition)) {
                 ensureOpen();
                 index.remove(partition);
+                cacheRemovePartition(partition);
             }
         }
     }
@@ -342,13 +533,20 @@ public class FileColdStore implements ColdStore {
         final Map<String, DataVersion> live = new LinkedHashMap<>();
         for (final IndexedRecord record : snapshot) {
             final Optional<DataVersion> decoded;
-            try {
-                decoded = readRecordChecked(record.state().channel, record.key(), record.entry());
-            } catch (IOException e) {
-                // Segment rotated away (or truncated) mid-decode: the new
-                // index, if any, is the only source of truth left.
-                get(partition, record.key()).ifPresent(value -> live.put(record.key(), value));
-                continue;
+            // Memoized read: skip the positioned read + CRC validation when the
+            // index still points at the exact record that was validated before.
+            final DataVersion cached = cacheGet(partition, record.key(), record.entry());
+            if (cached != null) {
+                decoded = Optional.of(cached);
+            } else {
+                try {
+                    decoded = readRecordChecked(record.state().channel, record.key(), record.entry());
+                } catch (IOException e) {
+                    // Segment rotated away (or truncated) mid-decode: the new
+                    // index, if any, is the only source of truth left.
+                    get(partition, record.key()).ifPresent(value -> live.put(record.key(), value));
+                    continue;
+                }
             }
             if (decoded.isEmpty()) {
                 // Corrupt record: reap it only if the index still points at
@@ -369,6 +567,7 @@ public class FileColdStore implements ColdStore {
                 continue;
             }
             if (isIndexed(partition, record.key(), decoded.get().getVersion())) {
+                cachePut(partition, record.key(), record.entry(), decoded.get());
                 live.put(record.key(), decoded.get());
             } else {
                 get(partition, record.key()).ifPresent(value -> live.put(record.key(), value));
@@ -380,7 +579,11 @@ public class FileColdStore implements ColdStore {
     /** Drops the index entry only if it still is exactly {@code entry}. */
     private boolean removeIfIndexedAt(int partition, String key, IndexEntry entry) {
         final Map<String, IndexEntry> partitionIndex = index.get(partition);
-        return partitionIndex != null && partitionIndex.remove(key, entry);
+        final boolean removed = partitionIndex != null && partitionIndex.remove(key, entry);
+        if (removed) {
+            cacheRemove(partition, key);
+        }
+        return removed;
     }
 
     private record IndexedRecord(String key, IndexEntry entry, SegmentState state) {
@@ -399,8 +602,10 @@ public class FileColdStore implements ColdStore {
                 }
                 final Iterator<Map.Entry<String, IndexEntry>> iterator = partitionIndex.entrySet().iterator();
                 while (iterator.hasNext()) {
-                    if (iterator.next().getValue().expiresAt() <= nowEpochMillis) {
+                    final Map.Entry<String, IndexEntry> entry = iterator.next();
+                    if (entry.getValue().expiresAt() <= nowEpochMillis) {
                         iterator.remove();
+                        cacheRemove(partition, entry.getKey());
                         removed++;
                     }
                 }
@@ -479,6 +684,10 @@ public class FileColdStore implements ColdStore {
                 index.remove(partition);
                 pendingCompaction.remove(partition);
             }
+        }
+        synchronized (decodedCacheLock) {
+            decodedCache.clear();
+            decodedCacheBytes = 0L;
         }
     }
 
