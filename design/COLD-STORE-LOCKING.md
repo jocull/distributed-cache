@@ -336,3 +336,105 @@ topology:
    `byte[]` under the map monitor) is the documented residual that drives
    this regime; it is a deliberate decision, recorded in
    `design/SNAPSHOT-CAPTURE-REDESIGN.md`, not a cold-store bug.
+## 9. Allocation regime and the decoded-value cache (2027-01-01, `dea5662`)
+
+§8 recorded the heap regime as the binding constraint without pinning down
+*what* occupied the heap. JFR old-object sampling and allocation sampling on
+the 5-node probe (15-min `large-endurance`, 128 KB payloads,
+`-XX:StartFlightRecording=settings=profile`) answered it, and overturned one
+guess on the way.
+
+### 9.1 What the memory pressure actually was
+
+- **Old-gen live set ≈ 280 MB (87% of the 320 MB heap), stable across every
+  run, node, and time bucket** — structural, not a growth leak. Every
+  `jdk.OldObjectSample` on every node was a `byte[131072]`: the 128 KB
+  payload arrays, allocated by `WireCodec.fromProto` (wire decode) and
+  `FileColdStore.decodePayload` (cold-read decode).
+- **The cold-store read path was the largest allocator**: on the pre-fix
+  probe, `readRecordChecked` + `readExactly` + `ByteBuffer.allocate` +
+  `decodePayload` accounted for ~13.4 of 22.4 GB sampled allocation (60%)
+  across four nodes. Each cold read makes three payload copies (read buffer,
+  `readRecordChecked` copy, `decodePayload` copy), and every snapshot capture
+  re-reads the whole cold store — ~46 MB of fresh payload allocation per
+  capture, every 10 s, forever.
+- The ObjectOutputStream hypothesis (whole-state JDK serialization) was
+  measured and is minor: ~0.3–0.7 GB, already spooled to disk. Root cause
+  first: the heap is structurally over-committed for this workload, and the
+  cold re-decode is the largest churn feeding it.
+
+### 9.2 The fix: bounded decoded-value cache
+
+`FileColdStore` now memoizes validated reads (`dea5662`): an `IndexEntry` is
+an immutable record, so while the index maps key → that same entry the decoded
+value cannot change — hand out the cached `DataVersion` instead of re-reading
+and re-decoding. A tag mismatch (write, rotation, invalidation) is a miss and
+re-reads, so the cache can never serve a value the index no longer points at;
+every index-removal path also drops the cache entry. Bounded by bytes
+(`cache.coldDecodedCacheMaxBytes`, default 64 MiB, 0 disables = pre-fix
+behavior) so a memory-tight device can cap it; hits/misses/evictions/bytes are
+reported by the node telemetry line. `DataVersion` is treated as immutable
+everywhere already (`PartitionMap#capture` relies on the same), and the cold
+tier is not a durability mechanism (rebuilt from the Raft log), so sharing a
+cached value is safe.
+
+### 9.3 A/B measurement (15-min probes, same host, same workload)
+
+Cache ON (default 64 MiB) vs cache OFF (`cache.coldDecodedCacheMaxBytes=0`),
+same image, same 15-min `large-endurance` shape:
+
+| metric | cache ON | cache OFF |
+|---|---|---|
+| cold-read allocation sites (sampled) | 1.1 GB | 9.4 GB |
+| total sampled allocation (JFR) | 8.5 GB | 16.3 GB |
+| full GCs (node-log ground truth, 5 nodes) | 5 | 19 |
+| client write p50 / p99 | 13.10 s / 34.88 s | 13.32 s / 36.25 s |
+| client read p50 / p95 / p99 | 0.10 s / 0.40 s / 1.49 s | 0.15 s / 3.69 s / 19.26 s |
+| cache hits / misses (node1) | 20,318 / 461 (97–99% hit) | n/a (disabled) |
+| evictions | 0 (40 MB resident < 64 MiB cap) | n/a |
+
+The cache removes ~90% of the cold-read allocation and ~4× of the full-GC
+count, and it measurably tightens the client read tail. It does **not** move
+the client write p50 — that stays at the 10 s-timeout + retry signature
+(§8.4 constraint 1) in both arms; no allocation fix changes it, only capacity
+or offered load does.
+
+### 9.4 Tuning for memory-tight devices
+
+- `cache.coldDecodedCacheMaxBytes` is the knob: full-sweep hit rates need the
+  cap ≥ working-set payload bytes; below that the LRU degrades gracefully to
+  re-reads (bounded-cache behavior is unit-tested). 0 restores pre-cache
+  behavior exactly.
+- After the cache, the top remaining allocator is the wire path (protobuf
+  `ByteString.toByteArray` → `Arrays.copyOfRange`, socket `readFrame` —
+  ~4–5 GB per 15-min probe). That is the next allocation target if pressure
+  demands it; it is a wire-contract-adjacent change and was not made here.
+- GC choice (G1 vs ZGC): measured, deferred. The root cause here was an
+  over-committed heap plus churn, addressed at the source (§9.2); switching
+  collectors would mask the regime, not remove it. Revisit only with evidence
+  that the remaining churn still binds.
+### 9.5 Endurance validation (2027-01-01)
+
+Full `large-endurance` run with the cache on (default): 3,600 s budget,
+30 nemesis rotations, 384 keys × 128 KB.
+
+- **Consistency**: checker `:valid? true` on all 384 keys, `:failures []`;
+  2,650 data completions (1,323 write / 1,327 read), 0 `:fail`; throughput
+  0.74 ops/s.
+- **Client view**: write p50 12.23 s — the same 10 s-timeout + retry
+  signature as every pre-cache run (§8.4 constraint 1; the cache does not
+  and cannot move it). Read p50 0.16 s, p95 1.44 s.
+- **Regime**: 213 full GCs across the five nodes (pre-cache C5 run: 1,913
+  — ~9× fewer); **0** no-sealed-pair WARNs (C5 run: 16,762); 37 OOM lines
+  (C5 run: 49).
+- **Cache behavior**: 102,791 hits / 6,647 misses across nodes (93.9%
+  hit rate), 0 evictions, ~50 MB resident per node — the working set fits
+  the 64 MiB default, so the sweep is fully memoized after warm-up.
+- **Attribution honesty**: the residual regime concentrates on one node
+  (node1: 170 of the 213 full GCs, 35 of the 37 OOM lines — `socket-mw`
+  delivery threads as allocation-failure victims). Cold reads are memoized
+  (telemetry above), so the remaining churn is the documented whole-state
+  capture / wire path — `design/SNAPSHOT-CAPTURE-REDESIGN.md`'s tracked
+  residuals, not the cold store. A node-role breakdown of the residual was
+  not captured (no JFR on this run); the single-node concentration is
+  consistent with leader-side write/capture load but is not proven here.

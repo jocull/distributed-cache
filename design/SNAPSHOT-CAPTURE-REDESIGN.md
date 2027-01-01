@@ -246,3 +246,12 @@ run (whole rotation under the lock) measured 336 ms; wall-clock lock
 holds on this host are dominated by host contention, not by the phase
 split (per-phase GC totals ≤ 2.0 s rule out pauses as the source of
 the multi-second samples).
+
+Follow-up (2027-01-01, `dea5662`): the cold-tier allocation regime
+that §2 assesses was measured and fixed at the source — `FileColdStore`
+now memoizes validated reads (bounded decoded-value cache,
+`cache.coldDecodedCacheMaxBytes`), so the capture sweep's per-record
+disk re-read + 3-copy decode becomes a hit. A/B measurement and the
+tuning knobs: `design/COLD-STORE-LOCKING.md` §9. The capture-path
+residuals this document tracks (whole-state serialization, coordinate-
+driven capture) are unchanged and remain deliberate decisions.
