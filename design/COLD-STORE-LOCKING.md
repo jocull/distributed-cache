@@ -425,8 +425,29 @@ Full `large-endurance` run with the cache on (default): 3,600 s budget,
   signature as every pre-cache run (§8.4 constraint 1; the cache does not
   and cannot move it). Read p50 0.16 s, p95 1.44 s.
 - **Regime**: 213 full GCs across the five nodes (pre-cache C5 run: 1,913
-  — ~9× fewer); **0** no-sealed-pair WARNs (C5 run: 16,762); 37 OOM lines
-  (C5 run: 49).
+  — ~9× fewer); 56,668 compaction-gate skip WARNs ("no sealed background
+  capture covers it yet" — the C5 run's 16,762, the killed run's 12,965:
+  run-to-run regime variance, not a cache effect); 37 OOM lines (C5 run:
+  49). The 15-min probes saw zero gate-skip WARNs in both cache arms.
+- **Per-context client view** (invoke-time attribution against node events;
+  contexts: quiet / node-down = nemesis kill→start windows / rejoin = within
+  90 s of a restarted node's boot / gate-skip = within ±10 s of a compaction
+  -gate skip WARN — the snapshot-pressure marker; per-capture timestamps are
+  not logged, so the gate-skip windows stand in for "during snapshots"):
+
+  | context | write n | write p50 | write p99 | read n | read p50 | read p99 |
+  |---|---|---|---|---|---|---|
+  | quiet | 112 | 13.62 s | 37.33 s | 92 | 0.20 s | 4.38 s |
+  | node down | 1,175 | 12.13 s | 47.36 s | 1,196 | 0.15 s | 20.14 s |
+  | follower rejoin | 301 | 12.01 s | 31.91 s | 287 | 0.13 s | 10.14 s |
+  | gate-skip | 362 | 12.05 s | 56.66 s | 355 | 0.17 s | 16.54 s |
+
+  Write p50 is flat (12.0–13.6 s) in every context — node events do not move
+  it; the client's own 10 s timeout + idempotent retry pins it there (per
+  -process spread: write median 13.31 s across 42 writer processes, read
+  median 0.17 s across 41 readers). Node events move the read **tail** (p99
+  4.4 s quiet → 20.1 s during node-down), same shape as the pre-cache killed
+  run.
 - **Cache behavior**: 102,791 hits / 6,647 misses across nodes (93.9%
   hit rate), 0 evictions, ~50 MB resident per node — the working set fits
   the 64 MiB default, so the sweep is fully memoized after warm-up.
